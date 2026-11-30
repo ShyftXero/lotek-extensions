@@ -1,4 +1,4 @@
-"""Human-facing UI — a markdown editor, the author's own paste list, an authed owner preview, and the
+"""Human-facing UI, a markdown editor, the author's own paste list, an authed owner preview, and the
 PUBLIC GUID view + ``/raw``.
 
 Two surfaces, deliberately split by how a read is counted:
@@ -6,8 +6,8 @@ Two surfaces, deliberately split by how a read is counted:
 * **Owner surface** (``/``, ``/<paste_id>...``) is session-authed and keys on ``paste_id`` (the internal
   UUID PK). The owner previewing their own paste does NOT count as a read (#369: key on the unguessable
   GUID fetch, not an authed owner view).
-* **Public surface** (``/p/<guid>`` + ``/p/<guid>/raw``) is UNAUTHENTICATED — the GUID *is* the
-  credential — and every fetch that returns content runs the full access gate and counts as a read.
+* **Public surface** (``/p/<guid>`` + ``/p/<guid>/raw``) is UNAUTHENTICATED, the GUID *is* the
+  credential, and every fetch that returns content runs the full access gate and counts as a read.
 
 A paste the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle). An expired,
 over-limit, retired, or unknown GUID is an identical flat 404.
@@ -22,6 +22,7 @@ from flask import (
     Blueprint,
     Response,
     abort,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -34,22 +35,29 @@ from pastel.deps import (
     current_actor_is_admin,
     get_config,
     host_audit,
+    host_blobs,
     host_can_write,
     is_standalone,
 )
+from pastel.downloads import send_file as send_paste_file
 from pastel.models import MAX_BODY, MAX_TITLE, TTL_TOKENS
 from pastel.render_html import render_markdown
 from pastel.service import (
     Denied,
     Invalid,
+    PasteGone,
     PasswordRequired,
+    StorageError,
     adjust_access,
     create,
     delete_paste,
     fetch_for_read,
+    list_files,
+    load_file,
     load_own,
     maybe_purge,
     update_own,
+    upload_file,
     visible_pastes,
 )
 
@@ -60,12 +68,11 @@ bp = Blueprint("pastel", __name__, template_folder="templates")
 
 @bp.before_request
 def _purge_hook():
-    """No core reaper: purge expired pastes on page loads, throttled (service.maybe_purge). A failure
-    here must NEVER break the page it decorates — purging is housekeeping, not part of any response."""
+    """Throttled purge for expired pastes on page loads. Also cleans file blobs for purged pastes."""
     try:
         with get_config().session_factory() as db:
-            maybe_purge(db)
-    except Exception:  # noqa: BLE001 — housekeeping must never surface as a 500
+            maybe_purge(db, blobs=host_blobs())
+    except Exception:  # noqa: BLE001, housekeeping must never surface as a 500
         _log.warning("pastel: purge sweep failed", exc_info=True)
 
 
@@ -88,9 +95,6 @@ def _require_write():
 
 
 def _back(*, notice: str | None = None, error: str | None = None):
-    """PRG back to the list. ``notice``/``error`` are short CODES, not free text: the template maps a
-    known code to a fixed message and renders nothing for an unknown one, so a crafted ``?error=<x>``
-    link cannot reflect attacker text into the banner."""
     return redirect(url_for("pastel.index", notice=notice, error=error))
 
 
@@ -99,7 +103,6 @@ def _back(*, notice: str | None = None, error: str | None = None):
 
 @bp.get("/")
 def index():
-    """The editor plus the caller's own pastes (every paste, for an admin)."""
     actor_id, is_admin = current_actor_id(), current_actor_is_admin()
     with get_config().session_factory() as db:
         mine = visible_pastes(db, author_id=actor_id, is_admin=is_admin)
@@ -119,6 +122,9 @@ def create_paste():
                 password=request.form.get("password") or None,
                 expires_in=request.form.get("expires_in"),
                 max_reads=request.form.get("max_reads"),
+                allow_uploads=bool(request.form.get("allow_uploads")),
+                upload_only=bool(request.form.get("upload_only")),
+                max_uploads=request.form.get("max_uploads") or None,
                 host_audit=host_audit(),
             )
         except Invalid:
@@ -141,22 +147,26 @@ def _load_own_or_404(db, paste_id: uuid.UUID):
 
 @bp.get("/<uuid:paste_id>")
 def owner_view(paste_id: uuid.UUID):
-    """The author's own preview — rendered, with the shareable GUID link. Does NOT count as a read."""
+    """The author's own preview, rendered, with the shareable GUID link. Does NOT count as a read."""
     with get_config().session_factory() as db:
         paste = _load_own_or_404(db, paste_id)
+        files = list_files(db, paste.id)
         ctx = {
             "paste": paste,
             "body_html": render_markdown(paste.body),
             "share_url": url_for("pastel.public_view", guid=paste.guid),
             "raw_url": url_for("pastel.public_raw", guid=paste.guid),
             "owner": True,
+            "files": files,
+            "show_body": True,
+            "show_upload": paste.allow_uploads,
+            "upload_url": url_for("pastel.public_file_upload_post", guid=paste.guid),
         }
         return render_template("pastel/view.html", **ctx)
 
 
 @bp.post("/<uuid:paste_id>/update")
 def update(paste_id: uuid.UUID):
-    """The author edits their paste's text (title/body). Access-control settings are create-time only."""
     _require_write()
     with get_config().session_factory() as db:
         paste = _load_own_or_404(db, paste_id)
@@ -178,7 +188,6 @@ def update(paste_id: uuid.UUID):
 
 @bp.post("/<uuid:paste_id>/access")
 def adjust_paste_access(paste_id: uuid.UUID):
-    """Owner adjusts access controls: add reads, extend expiry (days from now), set/clear password."""
     _require_write()
 
     def _pos_int(name):
@@ -212,13 +221,14 @@ def adjust_paste_access(paste_id: uuid.UUID):
 @bp.post("/<uuid:paste_id>/delete")
 def delete(paste_id: uuid.UUID):
     _require_write()
+    blobs = host_blobs()
     with get_config().session_factory() as db:
         paste = _load_own_or_404(db, paste_id)
         try:
             delete_paste(
                 db, paste,
                 author_id=current_actor_id(), is_admin=current_actor_is_admin(),
-                host_audit=host_audit(),
+                host_audit=host_audit(), blobs=blobs,
             )
         except Denied as exc:
             abort(403, str(exc))
@@ -227,11 +237,9 @@ def delete(paste_id: uuid.UUID):
 
 @bp.post("/bulk-delete")
 def bulk_delete():
-    """Delete one or more of the caller's own pastes selected on the list page. Each id is gated the
-    same as single delete (load_own + delete_paste); unknown / not-owned / bad ids are skipped, so a
-    stale checkbox can never 403 the whole batch."""
     _require_write()
     author_id, is_admin = current_actor_id(), current_actor_is_admin()
+    blobs = host_blobs()
     with get_config().session_factory() as db:
         for raw in request.form.getlist("ids"):
             try:
@@ -245,6 +253,7 @@ def bulk_delete():
                 delete_paste(
                     db, paste,
                     author_id=author_id, is_admin=is_admin, host_audit=host_audit(),
+                    blobs=blobs,
                 )
             except Denied:
                 continue
@@ -255,8 +264,6 @@ def bulk_delete():
 
 
 def _challenge() -> Response:
-    """401 with an HTTP Basic challenge — the only non-404 a password-protected paste gives an
-    unauthenticated fetcher, so a legitimate reader's browser can prompt for the password."""
     return Response(
         "password required\n",
         status=401,
@@ -266,8 +273,6 @@ def _challenge() -> Response:
 
 
 def _basic_password() -> str | None:
-    """The password from an HTTP Basic header, if any. The username is ignored — a paste password is a
-    single secret, not a username/password pair."""
     auth = request.authorization
     if auth is not None and (auth.type or "").lower() == "basic":
         return auth.password
@@ -279,33 +284,157 @@ def public_view(guid: str):
     """Rendered public view. Runs the full access gate and COUNTS as a read."""
     with get_config().session_factory() as db:
         try:
-            paste = fetch_for_read(db, guid, password=_basic_password(), host_audit=host_audit())
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                blobs=host_blobs(),
+            )
         except PasswordRequired:
             return _challenge()
         if paste is None:
             abort(404)
+
+        # upload_only: hide paste body and file list from anonymous public viewers
+        is_upload_only = bool(paste.upload_only)
+        show_body = not is_upload_only
+        files = list_files(db, paste.id) if not is_upload_only else []
+
         ctx = {
             "paste": paste,
-            "body_html": render_markdown(paste.body),
+            "body_html": render_markdown(paste.body) if show_body else "",
             "raw_url": url_for("pastel.public_raw", guid=guid),
             "owner": False,
+            "files": files,
+            "show_body": show_body,
+            "show_upload": bool(paste.allow_uploads),
+            "upload_url": url_for("pastel.public_file_upload_post", guid=guid),
         }
         return render_template("pastel/view.html", **ctx)
 
 
 @bp.get("/p/<guid>/raw")
 def public_raw(guid: str):
-    """Raw markdown source as ``text/plain``. Runs the full access gate and COUNTS as a read (a ``/raw``
-    fetch that returns content is a read, same as the rendered view — #369)."""
+    """Raw markdown source. Runs the full access gate and COUNTS as a read."""
     with get_config().session_factory() as db:
         try:
-            paste = fetch_for_read(db, guid, password=_basic_password(), host_audit=host_audit())
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                blobs=host_blobs(), body_ok=False,
+            )
         except PasswordRequired:
             return _challenge()
         if paste is None:
             abort(404)
         return Response(
             paste.body, mimetype="text/plain; charset=utf-8",
-            # raw attacker-authored bytes: never let a sniffing client render them as HTML.
             headers={"X-Content-Type-Options": "nosniff"},
         )
+
+
+# --------------------------------------------------------------------------- file upload routes
+
+
+@bp.post("/p/<guid>/files")
+def public_file_upload_post(guid: str):
+    """Browser multipart file upload. Redirects on success."""
+    blobs = host_blobs()
+    if blobs is None:
+        abort(503)
+    file = request.files.get("file")
+    if file is None:
+        abort(400)
+    with get_config().session_factory() as db:
+        try:
+            upload_file(
+                db, blobs, guid,
+                stream=file.stream,
+                display_name=file.filename,
+                claimed_type=file.content_type,
+                password=_basic_password(),
+                host_audit=host_audit(),
+            )
+        except PasteGone:
+            abort(404)
+        except PasswordRequired:
+            return _challenge()
+        except Invalid:
+            abort(404)
+        except StorageError:
+            abort(503)
+    return redirect(url_for("pastel.public_view", guid=guid, notice="uploaded"))
+
+
+@bp.route("/p/<guid>/files", methods=["PUT"])
+def public_file_upload_put(guid: str):
+    """curl -T / stdin stream upload. Returns JSON.
+
+    ``?name=filename`` sets the display name. The request body is streamed directly, nothing is
+    buffered to disk.
+    """
+    blobs = host_blobs()
+    if blobs is None:
+        return jsonify({"error": "storage unavailable"}), 503
+    display_name = (
+        request.args.get("name")
+        or request.headers.get("X-File-Name")
+        or "file"
+    )
+    claimed_type = (request.content_type or "application/octet-stream").split(";")[0].strip()
+    with get_config().session_factory() as db:
+        try:
+            row = upload_file(
+                db, blobs, guid,
+                stream=request.stream,
+                display_name=display_name,
+                claimed_type=claimed_type,
+                password=_basic_password(),
+                host_audit=host_audit(),
+            )
+        except PasteGone:
+            return jsonify({"error": "not found"}), 404
+        except PasswordRequired:
+            return _challenge()
+        except Invalid:
+            return jsonify({"error": "not found"}), 404
+        except StorageError:
+            return jsonify({"error": "storage unavailable"}), 503
+        return jsonify({
+            "id": str(row.id),
+            "display_name": row.display_name,
+            "content_type": row.content_type,
+            "size": row.size,
+            "sha256": row.sha256,
+        }), 201
+
+
+# --------------------------------------------------------------------------- file download route
+
+
+@bp.get("/p/<guid>/files/<uuid:file_id>")
+def public_file_download(guid: str, file_id: uuid.UUID):
+    """Stream one file. Runs the full paste access gate and COUNTS as a read.
+
+    Note: blobs are NOT passed to fetch_for_read to avoid deleting a blob mid-stream on the
+    final read (the content is served first; cleanup happens via delete_paste / purge_expired).
+    """
+    blobs = host_blobs()
+    if blobs is None:
+        abort(503)
+    with get_config().session_factory() as db:
+        try:
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                body_ok=False,
+            )
+        except PasswordRequired:
+            return _challenge()
+        if paste is None:
+            abort(404)
+        row = load_file(db, file_id, paste.id)
+        if row is None:
+            abort(404)
+        try:
+            return send_paste_file(row, blobs)
+        except KeyError:
+            abort(404)
+        except StorageError:
+            abort(503)

@@ -56,6 +56,15 @@
   button{background:#16313b;color:#9fe9d7;border:1px solid #2a5566;border-radius:4px;padding:6px 12px;font-size:13px;cursor:pointer}
   .px-danger{color:#e0796f;border-color:#e0796f;background:transparent}
   form.px-inline{display:inline}
+  .px-filelist{list-style:none;padding:0;margin:0 0 16px}
+  .px-filelist li{display:flex;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid #1c2a35;font-size:13px}
+  .px-filelist li:last-child{border-bottom:none}
+  .px-filelink{color:#9fe9d7;text-decoration:none}
+  .px-filelink:hover{text-decoration:underline}
+  .px-upload{margin:16px 0 0;border:1px solid #1c2a35;border-radius:4px;padding:12px 16px;background:#0e151c}
+  .px-upload h3{margin:0 0 10px;font-size:13px;color:#8aa0b0}
+  .px-upload input[type=file]{color:#dfe9f0;font-size:13px;margin-right:8px}
+  .px-files{margin:16px 0 0}
 </style>
 {% endblock %}
 
@@ -64,7 +73,7 @@
   {% if owner %}
     <a href="{{ url_for('pastel.index') }}" class="px-back">← Back to Pastel</a>
     {% if request.args.get('notice') %}
-      <div class="px-muted">{{ {'created':'Pastel created — share the link below.','updated':'Pastel updated.'}.get(request.args.get('notice'),'') }}</div>
+      <div class="px-muted">{{ {'created':'Pastel created. Share the link below.','updated':'Pastel updated.','uploaded':'File uploaded.'}.get(request.args.get('notice'),'') }}</div>
     {% endif %}
     <div class="px-share">
       <div class="px-muted">Shareable link (the GUID is the credential):</div>
@@ -126,9 +135,59 @@
     {% else %}
     <div class="px-body">{{ body_html }}</div>
     {% endif %}
+    {# --- file list (owner always sees; public sees only when not upload_only) --- #}
+    {% if files %}
+    <div class="px-files">
+      <div class="px-muted" style="font-size:13px;margin:16px 0 6px">Attached files ({{ files|length }})</div>
+      <ul class="px-filelist">
+        {% for f in files %}
+        <li>
+          <a href="{{ url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id) }}" class="px-filelink">{{ f.display_name }}</a>
+          <span class="px-muted">{{ f.size }} B &middot; {{ f.content_type }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+    {% if show_upload %}
+    <div class="px-upload">
+      <h3>Drop a file</h3>
+      <form method="post" action="{{ upload_url }}" enctype="multipart/form-data">
+        {{ csrf() }}<input type="file" name="file" required>
+        <button type="submit">Upload</button>
+      </form>
+      <div class="px-muted" style="margin-top:6px;font-size:12px">or: <code>curl -T myfile '{{ url_for('pastel.public_file_upload_put', guid=paste.guid, _external=True) }}'</code></div>
+    </div>
+    {% endif %}
   {% else %}
+    {% if show_body %}
     <div class="px-tools"><a href="{{ raw_url }}">view raw</a></div>
     <div class="px-body">{{ body_html }}</div>
+    {% endif %}
+    {# file list hidden from public when upload_only (files will be []) #}
+    {% if files %}
+    <div class="px-files">
+      <div class="px-muted" style="font-size:13px;margin:16px 0 6px">Attached files</div>
+      <ul class="px-filelist">
+        {% for f in files %}
+        <li>
+          <a href="{{ url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id) }}" class="px-filelink">{{ f.display_name }}</a>
+          <span class="px-muted">{{ f.size }} B &middot; {{ f.content_type }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+    {% if show_upload %}
+    <div class="px-upload">
+      <h3>Drop a file</h3>
+      <form method="post" action="{{ upload_url }}" enctype="multipart/form-data">
+        {{ csrf() }}<input type="file" name="file" required>
+        <button type="submit">Upload</button>
+      </form>
+      <div class="px-muted" style="margin-top:6px;font-size:12px">or: <code>curl -T myfile '{{ url_for('pastel.public_file_upload_put', guid=paste.guid, _external=True) }}'</code></div>
+    </div>
+    {% endif %}
   {% endif %}
 </div>
 {% endblock %}

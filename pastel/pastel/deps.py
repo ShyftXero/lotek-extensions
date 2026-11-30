@@ -129,3 +129,10 @@ def host_audit():
     or None standalone. NOT swallowed: an audit failure must abort the action it records (INV-AUDIT-03),
     so the caller runs it inside the same transaction as the change."""
     return _extras().get("audit")
+
+
+def host_blobs():
+    """The host's per-extension blob surface (``extras['blobs']``), or ``None`` when no object store
+    is configured. Core hands each mounted extension a handle already bound to its own namespace
+    (``ext/pastel/``). Standalone / no-store: callers refuse uploads rather than silently losing bytes."""
+    return _extras().get("blobs")

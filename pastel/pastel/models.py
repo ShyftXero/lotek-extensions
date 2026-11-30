@@ -1,8 +1,8 @@
-"""PASTEL data model — one table, ``pastel_pastes``.
+"""PASTEL data model, one table, ``pastel_pastes``.
 
 A paste is markdown behind an unguessable GUID. The GUID (not the UUIDv7 PK) is what a reader's URL
-carries; the PK is internal and never published. Three optional access gates hang off the same row —
-expiry, a read-count limit, and a password — and they compose: a paste can be all three at once, and any
+carries; the PK is internal and never published. Three optional access gates hang off the same row.
+expiry, a read-count limit, and a password, and they compose: a paste can be all three at once, and any
 one failing fails the fetch CLOSED (see ``service.fetch_for_read``).
 """
 
@@ -12,10 +12,10 @@ import secrets
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, Text, Uuid
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
-from pastel.db import Base, TimestampMixin, UuidPk
+from pastel.db import Base, TimestampMixin, UuidPk, utcnow
 
 MAX_TITLE = 200
 MAX_BODY = 512 * 1024  # 512 KiB of markdown source; a paste is text, not a file dump.
@@ -30,7 +30,7 @@ TTL_TOKENS: dict[str, int] = {
     "30d": 30 * 86400,
 }
 
-# Retirement causes recorded on a retired row (the cause only — never content).
+# Retirement causes recorded on a retired row (the cause only, never content).
 CAUSE_EXPIRED = "expired"
 CAUSE_READ_LIMIT = "read_limit"
 CAUSE_DELETED = "deleted"
@@ -64,3 +64,50 @@ class Paste(UuidPk, TimestampMixin, Base):
     # oracle). ``retired_cause`` is for the audit trail only, never leaked to a fetcher.
     retired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     retired_cause: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    # --- file attachments (#398), additive columns, all with safe defaults for existing rows ---
+    allow_uploads: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    upload_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    max_uploads: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    upload_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+# --------------------------------------------------------------------------- file constants
+
+#: Per-file upload ceiling: 100 MiB (the current ExtensionBlobs.MAX_EXT_BLOB_BYTES ceiling).
+#: ponytail: raise in step with core once lotek#398-core raises MAX_EXT_BLOB_BYTES.
+MAX_FILE_BYTES = 100 * 1024 * 1024
+
+#: Content types served INLINE, raster images only, no SVG (SVG is script-capable).
+INLINE_SAFE_TYPES: dict[str, tuple[bytes, ...]] = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/webp": (b"RIFF",),  # plus "WEBP" fourcc at offset 8, checked in service._sniff
+}
+
+#: Everything else becomes this, served as attachment.
+DEFAULT_CONTENT_TYPE = "application/octet-stream"
+
+
+class PasteFile(UuidPk, Base):
+    """One uploaded file attached to a paste.
+
+    The object key in the blob store is derived from this row's UUID PK, never from the user-supplied
+    display_name. `display_name` goes only into Content-Disposition.
+    """
+
+    __tablename__ = "pastel_files"
+
+    paste_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("pastel_pastes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # object_key is what ExtensionBlobs.key(id) returned at upload time, stored for reference.
+    object_key: Mapped[str] = mapped_column(String(200), default="")
+    # display_name is ONLY for Content-Disposition. Never a path component.
+    display_name: Mapped[str] = mapped_column(String(255), default="file")
+    # BigInteger so a >2 GB file stores its true byte count (Integer is 32-bit, caps at ~2.1 GB).
+    size: Mapped[int] = mapped_column(BigInteger, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    content_type: Mapped[str] = mapped_column(String(160), default=DEFAULT_CONTENT_TYPE)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

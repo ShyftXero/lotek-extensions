@@ -257,7 +257,7 @@ def test_owner_preview_does_not_count_as_a_read(client, session_factory, hooks):
 def test_retirement_is_audited_with_cause_not_content(client, session_factory, audit_log):
     guid = _mk(session_factory, body="SECRET-BODY", max_reads=1)
     client.get(PW_URL.format(guid=guid))  # consumes the one read -> retire(read_limit)
-    retire_events = [e for e in audit_log.events if e["action"] == "retire"]
+    retire_events = [e for e in audit_log.events if e["action"] == "ext:pastel:retire"]
     assert retire_events, "a retirement must be audited"
     ev = retire_events[-1]
     assert ev["after"] == {"cause": CAUSE_READ_LIMIT}
