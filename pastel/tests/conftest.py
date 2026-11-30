@@ -14,9 +14,13 @@ Two identities on purpose:
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
+import io
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from flask import Flask, jsonify
@@ -89,6 +93,47 @@ def hooks(audit_log):
     }
 
 
+class FakeBlobs:
+    """In-memory stand-in for core's ``extras['blobs']`` (``ObjectStore.for_extension``).
+
+    Mirrors the real seam's contract: ``put`` consumes the stream so the service's size cap (which raises
+    mid-read) actually fires; ``open`` raises ``KeyError`` for bytes that are gone; ``delete`` is
+    idempotent; ``key`` returns the same ``ext/pastel/<id>`` pattern the real seam uses.
+    """
+
+    def __init__(self) -> None:
+        self.data: dict = {}
+
+    def put(self, blob_id, stream, *, content_type):
+        buf = b""
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+        self.data[blob_id] = buf
+        return SimpleNamespace(
+            sha256=hashlib.sha256(buf).hexdigest(), size=len(buf), content_type=content_type
+        )
+
+    @contextlib.contextmanager
+    def open(self, blob_id):
+        if blob_id not in self.data:
+            raise KeyError(blob_id)
+        yield io.BytesIO(self.data[blob_id])
+
+    def delete(self, blob_id):
+        self.data.pop(blob_id, None)
+
+    def key(self, blob_id) -> str:
+        return f"ext/pastel/{blob_id}"
+
+
+@pytest.fixture
+def blobs():
+    return FakeBlobs()
+
+
 def _wire_pat_hooks(cfg, hooks) -> None:
     """Install the three PAT capabilities the machine blueprint needs, the way lotek's
     ``app/extensions.py::_inject_host`` installs the real ones. ``require_pat_scope`` REALLY ENFORCES the
@@ -118,7 +163,7 @@ def _wire_pat_hooks(cfg, hooks) -> None:
 
 
 @pytest.fixture
-def app(tmp_path, hooks):
+def app(tmp_path, hooks, blobs):
     application = Flask(__name__)
     application.config["SECRET_KEY"] = "test"
     engine = create_engine(f"sqlite:///{tmp_path / 'pastel.db'}", future=True)
@@ -128,6 +173,8 @@ def app(tmp_path, hooks):
     cfg.extras["current_actor"] = lambda: hooks["actor"]
     cfg.extras["can_write"] = lambda: hooks["can_write"]
     cfg.extras["audit"] = hooks["audit"]
+    if blobs is not None:
+        cfg.extras["blobs"] = blobs
     _wire_pat_hooks(cfg, hooks)
     return application
 

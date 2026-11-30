@@ -29,7 +29,7 @@ docs_title = "Pastel (pastes)"
 # asserts they match. `retire` records an AUTOMATIC retirement (expiry or read-limit) without content;
 # `delete` records an explicit owner/admin delete.
 [audit]
-verbs = ["retire", "delete"]
+verbs = ["create", "adjust_access", "retire", "delete", "upload"]
 
 # Tables this extension OWNS. lotek's tests/test_extension_schema.py requires this block.
 [db]
