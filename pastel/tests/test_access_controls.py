@@ -262,3 +262,42 @@ def test_retirement_is_audited_with_cause_not_content(client, session_factory, a
     ev = retire_events[-1]
     assert ev["after"] == {"cause": CAUSE_READ_LIMIT}
     assert "SECRET-BODY" not in repr(ev)  # never the content
+
+
+# --------------------------------------------------------------------------- retirement is terminal
+
+
+def test_adjust_access_on_retired_paste_is_refused(session_factory):
+    """adjust_access must refuse a retired paste; it must not resurrect it."""
+    from pastel.service import Denied, adjust_access
+
+    guid = _mk(session_factory, max_reads=1)
+    # Exhaust the read and retire the paste.
+    with session_factory() as db:
+        fetch_for_read(db, guid)
+    # Now try to add reads to the retired paste.
+    with session_factory() as db:
+        from sqlalchemy import select
+        from pastel.models import Paste as P
+        paste = db.scalar(select(P).where(P.guid == guid))
+        assert paste.retired_at is not None, "paste should be retired"
+        with pytest.raises(Denied):
+            adjust_access(db, paste, author_id=paste.author_id, is_admin=False, add_reads=5)
+        db.refresh(paste)
+        assert paste.retired_at is not None, "paste must stay retired after refused adjust_access"
+
+
+def test_adjust_access_add_reads_on_live_paste_extends_budget(session_factory):
+    """add_reads on a live (unretired) paste increments max_reads and keeps the paste live."""
+    from pastel.service import adjust_access
+
+    guid = _mk(session_factory, max_reads=1)
+    with session_factory() as db:
+        from sqlalchemy import select
+        from pastel.models import Paste as P
+        paste = db.scalar(select(P).where(P.guid == guid))
+        assert paste.retired_at is None
+        adjust_access(db, paste, author_id=paste.author_id, is_admin=False, add_reads=4)
+        db.refresh(paste)
+        assert paste.max_reads == 5
+        assert paste.retired_at is None, "paste must stay live after extending read budget"
