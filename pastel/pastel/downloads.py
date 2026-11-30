@@ -27,10 +27,12 @@ _log = logging.getLogger(__name__)
 
 def _disposition(row: PasteFile) -> str:
     kind = "inline" if row.content_type in INLINE_SAFE_TYPES else "attachment"
-    ascii_name = row.display_name.encode("ascii", "replace").decode("ascii")
-    quoted = ascii_name.replace('"', "")
-    utf8 = quote(row.display_name, safe="")
-    return f"{kind}; filename=\"{quoted}\"; filename*=UTF-8''{utf8}"
+    # Strip path components and sanitize at serve time, independent of what was stored.
+    safe = row.display_name.replace("\\", "/").rsplit("/", 1)[-1] or "file"
+    safe = safe[:200]
+    ascii_name = safe.encode("ascii", "replace").decode("ascii").replace('"', "")
+    utf8 = quote(safe, safe="")
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8}"
 
 
 def send_file(row: PasteFile, blobs, *, chunk_size: int = 65536) -> Response:

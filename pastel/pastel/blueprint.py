@@ -284,7 +284,10 @@ def public_view(guid: str):
     """Rendered public view. Runs the full access gate and COUNTS as a read."""
     with get_config().session_factory() as db:
         try:
-            paste = fetch_for_read(db, guid, password=_basic_password(), host_audit=host_audit())
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                blobs=host_blobs(),
+            )
         except PasswordRequired:
             return _challenge()
         if paste is None:
@@ -313,7 +316,10 @@ def public_raw(guid: str):
     """Raw markdown source. Runs the full access gate and COUNTS as a read."""
     with get_config().session_factory() as db:
         try:
-            paste = fetch_for_read(db, guid, password=_basic_password(), host_audit=host_audit())
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                blobs=host_blobs(), body_ok=False,
+            )
         except PasswordRequired:
             return _challenge()
         if paste is None:
@@ -350,8 +356,8 @@ def public_file_upload_post(guid: str):
             abort(404)
         except PasswordRequired:
             return _challenge()
-        except Invalid as exc:
-            abort(400, str(exc))
+        except Invalid:
+            abort(404)
         except StorageError:
             abort(503)
     return redirect(url_for("pastel.public_view", guid=guid, notice="uploaded"))
@@ -387,8 +393,8 @@ def public_file_upload_put(guid: str):
             return jsonify({"error": "not found"}), 404
         except PasswordRequired:
             return _challenge()
-        except Invalid as exc:
-            return jsonify({"error": str(exc)}), 400
+        except Invalid:
+            return jsonify({"error": "not found"}), 404
         except StorageError:
             return jsonify({"error": "storage unavailable"}), 503
         return jsonify({
@@ -415,7 +421,10 @@ def public_file_download(guid: str, file_id: uuid.UUID):
         abort(503)
     with get_config().session_factory() as db:
         try:
-            paste = fetch_for_read(db, guid, password=_basic_password(), host_audit=host_audit())
+            paste = fetch_for_read(
+                db, guid, password=_basic_password(), host_audit=host_audit(),
+                body_ok=False,
+            )
         except PasswordRequired:
             return _challenge()
         if paste is None:

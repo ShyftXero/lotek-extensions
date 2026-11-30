@@ -118,7 +118,7 @@ def test_post_multipart_upload(client, session_factory, blobs):
 def test_upload_requires_allow_uploads(client, session_factory):
     guid, _ = _mk(session_factory, allow_uploads=False)
     r = _put(client, guid, data=b"x")
-    assert r.status_code == 400
+    assert r.status_code == 404  # collapsed to same surface as not-found
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +196,7 @@ def test_max_uploads_enforced(client, session_factory, blobs):
     guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True, max_uploads=2)
     assert _put(client, guid, data=b"a", name="a.txt").status_code == 201
     assert _put(client, guid, data=b"b", name="b.txt").status_code == 201
-    assert _put(client, guid, data=b"c", name="c.txt").status_code == 400
+    assert _put(client, guid, data=b"c", name="c.txt").status_code == 404  # limit reached → same surface as not-found
     assert len(_file_rows(session_factory, pid)) == 2
 
 
@@ -308,4 +308,75 @@ def test_delete_paste_removes_blobs(client, session_factory, blobs, hooks):
         paste = db.scalar(select(Paste).where(Paste.guid == guid))
         pid_int = paste.id
     client.post(f"/pastel/{pid_int}/delete")
+    assert fid not in blobs.data
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING 1: upload_only gates /raw and /files/<id> at the route level
+# ---------------------------------------------------------------------------
+
+def test_upload_only_raw_is_404(client, session_factory, blobs):
+    """GET /raw on an upload_only paste returns 404 — real gate, not just template hiding."""
+    guid, _ = _mk(session_factory, allow_uploads=True, upload_only=True)
+    r = client.get(f"/pastel/p/{guid}/raw")
+    assert r.status_code == 404
+
+
+def test_upload_only_file_download_is_404(client, session_factory, blobs):
+    """GET /files/<id> on upload_only paste returns 404 — file not served to anonymous."""
+    guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True)
+    _put(client, guid, data=b"secret")
+    fid = _file_rows(session_factory, pid)[0].id
+    r = _dl(client, guid, fid)
+    assert r.status_code == 404
+
+
+def test_upload_only_still_accepts_uploads(client, session_factory, blobs):
+    """upload_only blocks reads but must still accept uploads (the whole point of a drop box)."""
+    guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True)
+    r = _put(client, guid, data=b"drop")
+    assert r.status_code == 201
+    assert len(_file_rows(session_factory, pid)) == 1
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING 2: retiring a paste cleans blobs; purge_expired sweeps retired blobs
+# ---------------------------------------------------------------------------
+
+def test_read_limit_retire_cleans_blobs(client, session_factory, blobs):
+    """When a max_reads=1 paste exhausts its read count, its file blobs are removed."""
+    guid, pid = _mk(session_factory, allow_uploads=True, max_reads=1)
+    _put(client, guid, data=b"x")
+    fid = _file_rows(session_factory, pid)[0].id
+    assert fid in blobs.data
+    # First download retires the paste (read count hit).
+    client.get(f"/pastel/p/{guid}")
+    assert fid not in blobs.data
+
+
+def test_purge_expired_sweeps_retired_blobs(session_factory, blobs):
+    """purge_expired cleans file blobs for retired-at rows that slipped through without blob cleanup."""
+    from pastel.service import purge_expired
+
+    guid, pid = _mk(session_factory, allow_uploads=True)
+    # Upload without blobs (simulating the streaming-race path: no blobs passed to fetch_for_read).
+    with session_factory() as db:
+        from pastel.service import upload_file
+        upload_file(db, blobs, guid, stream=__import__("io").BytesIO(b"y"),
+                    display_name="f.txt", claimed_type="text/plain")
+    fid = _file_rows(session_factory, pid)[0].id
+    assert fid in blobs.data
+    # Manually retire the paste without blob cleanup (mimics the streaming download race path).
+    with session_factory() as db:
+        from sqlalchemy import update
+        from datetime import datetime, timezone
+        db.execute(update(Paste).where(Paste.guid == guid).values(
+            retired_at=datetime.now(timezone.utc).replace(tzinfo=None)
+        ))
+        db.commit()
+    # Blob still present (simulated orphan).
+    assert fid in blobs.data
+    # purge_expired should sweep it.
+    with session_factory() as db:
+        purge_expired(db, blobs=blobs)
     assert fid not in blobs.data

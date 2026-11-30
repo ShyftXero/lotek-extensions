@@ -28,7 +28,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from pastel.db import utcnow
@@ -380,21 +380,23 @@ _purge_lock = threading.Lock()
 
 
 def purge_expired(db, *, now: datetime | None = None, blobs=None) -> int:
-    """Hard-DELETE pastes whose expiry has passed. Cleans file blobs first if blobs is provided."""
+    """Hard-DELETE expired and retired pastes. Cleans file blobs first when blobs is provided."""
     now = now or _now()
+    expired_cond = and_(Paste.expires_at.is_not(None), Paste.expires_at < now)
+    retired_cond = Paste.retired_at.is_not(None)
     if blobs is not None:
-        # Collect file rows before the bulk delete removes them.
-        paste_id_subq = select(Paste.id).where(Paste.expires_at.is_not(None), Paste.expires_at < now)
-        file_rows = db.scalars(select(PasteFile).where(PasteFile.paste_id.in_(paste_id_subq))).all()
-    res = db.execute(delete(Paste).where(Paste.expires_at.is_not(None), Paste.expires_at < now))
-    db.commit()
-    if blobs is not None:
-        for row in file_rows:
+        file_ids = db.scalars(
+            select(PasteFile.id).join(Paste).where(or_(expired_cond, retired_cond))
+        ).all()
+        for fid in file_ids:
             try:
-                blobs.delete(row.id)
+                blobs.delete(fid)
             except Exception:  # noqa: BLE001
-                _log.warning("pastel: could not remove blob %s on purge", row.id, exc_info=True)
-    return res.rowcount or 0
+                _log.warning("pastel: could not remove blob %s on purge", fid, exc_info=True)
+    n = db.execute(delete(Paste).where(expired_cond)).rowcount or 0
+    n += db.execute(delete(Paste).where(retired_cond)).rowcount or 0
+    db.commit()
+    return n
 
 
 def maybe_purge(db, *, interval: float = PURGE_INTERVAL_SECONDS, blobs=None) -> int | None:
@@ -407,7 +409,7 @@ def maybe_purge(db, *, interval: float = PURGE_INTERVAL_SECONDS, blobs=None) -> 
     return purge_expired(db, blobs=blobs)
 
 
-def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None) -> Paste | None:
+def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None, body_ok: bool = True) -> Paste | None:
     """Resolve a PUBLIC GUID fetch to a servable paste, applying every access gate, or raise
     PasswordRequired, or return None (caller -> 404). This is the ONLY path that counts a read."""
     paste = db.scalar(select(Paste).where(Paste.guid == guid))
@@ -423,6 +425,10 @@ def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None)
     if paste.password_hash is not None:
         if not password or not check_password_hash(paste.password_hash, password):
             raise PasswordRequired()
+
+    # 2b. body gate — upload-only pastes refuse body/file reads before counting.
+    if not body_ok and paste.upload_only:
+        return None
 
     # 3. read-count — atomic conditional increment.
     if paste.max_reads is not None:

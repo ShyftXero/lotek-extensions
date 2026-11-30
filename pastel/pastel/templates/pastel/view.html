@@ -73,7 +73,7 @@
   {% if owner %}
     <a href="{{ url_for('pastel.index') }}" class="px-back">← Back to Pastel</a>
     {% if request.args.get('notice') %}
-      <div class="px-muted">{{ {'created':'Pastel created — share the link below.','updated':'Pastel updated.'}.get(request.args.get('notice'),'') }}</div>
+      <div class="px-muted">{{ {'created':'Pastel created — share the link below.','updated':'Pastel updated.','uploaded':'File uploaded.'}.get(request.args.get('notice'),'') }}</div>
     {% endif %}
     <div class="px-share">
       <div class="px-muted">Shareable link (the GUID is the credential):</div>
