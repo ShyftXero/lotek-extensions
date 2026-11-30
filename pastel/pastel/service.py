@@ -11,7 +11,7 @@ in order:
   3. password: if set, the fetcher must present the right one -> else PasswordRequired
   4. read-count: atomic conditional increment; cap already hit -> retire(read_limit), None
 
-Steps 2-4 fail CLOSED and are indistinguishable to the fetcher (a flat 404 — no existence oracle), with
+Steps 2-4 fail CLOSED and are indistinguishable to the fetcher (a flat 404, no existence oracle), with
 ONE exception: a password-protected paste answers 401 so a legitimate reader can authenticate. ORDER
 matters: a wrong password must NOT consume a read, so the password gate precedes the counting update.
 
@@ -50,7 +50,7 @@ _log = logging.getLogger(__name__)
 
 LIST_LIMIT = 200
 
-# Max files per paste — prevents per-file cap bypass via volume.
+# Max files per paste, prevents per-file cap bypass via volume.
 MAX_FILES_PER_PASTE = 100
 
 
@@ -71,7 +71,7 @@ class StorageError(Exception):
 
 
 class PasteGone(Exception):
-    """The paste GUID is unknown, retired, or expired on an upload request — opaque 404, same as text reads."""
+    """The paste GUID is unknown, retired, or expired on an upload request, opaque 404, same as text reads."""
 
 
 # --------------------------------------------------------------------------- time helpers
@@ -152,7 +152,7 @@ def _clean_password(password) -> str | None:
 def _clean_display_name(raw: object) -> str:
     """A display name for Content-Disposition. NEVER a path component.
 
-    The object key is derived from the row UUID, so a hostile filename has nowhere to go — this only
+    The object key is derived from the row UUID, so a hostile filename has nowhere to go, this only
     has to be safe to put in a header value.
     """
     name = str(raw or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
@@ -164,7 +164,7 @@ def _clean_display_name(raw: object) -> str:
 
 
 def _sniff(head: bytes, claimed: object) -> str:
-    """The content type we will SERVE this file as — never the uploader's claim.
+    """The content type we will SERVE this file as, never the uploader's claim.
 
     A claimed type is honoured only if it is in INLINE_SAFE_TYPES AND the file's magic bytes agree.
     Everything else becomes application/octet-stream. This stops evil.html labelled image/png from
@@ -249,7 +249,7 @@ def create(
     db.flush()
     if host_audit is not None:
         host_audit(
-            db, "create", subject_type="pastel_paste",
+            db, "ext:pastel:create", subject_type="pastel_paste",
             subject_id=str(paste.id), before=None, after={"guid": paste.guid},
         )
     db.commit()
@@ -331,7 +331,7 @@ def adjust_access(
         raise Invalid("nothing to change")
     if host_audit is not None:
         host_audit(
-            db, "adjust_access", subject_type="pastel_paste",
+            db, "ext:pastel:adjust_access", subject_type="pastel_paste",
             subject_id=str(paste.id), before=None, after=changed,
         )
     db.commit()
@@ -345,10 +345,10 @@ def delete_paste(db, paste: Paste, *, author_id, is_admin, host_audit=None, blob
         raise Denied("not your paste")
     if host_audit is not None:
         host_audit(
-            db, "delete", subject_type="pastel_paste", subject_id=str(paste.id),
+            db, "ext:pastel:delete", subject_type="pastel_paste", subject_id=str(paste.id),
             before={"guid": paste.guid}, after=None,
         )
-    # Clean blobs before deleting rows — after commit the ids are gone.
+    # Clean blobs before deleting rows, after commit the ids are gone.
     if blobs is not None:
         _delete_file_blobs(db, paste.id, blobs)
     db.delete(paste)
@@ -367,7 +367,7 @@ def _retire(db, paste: Paste, cause: str, *, host_audit=None, blobs=None) -> Non
         _delete_file_blobs(db, paste.id, blobs)
     if host_audit is not None:
         host_audit(
-            db, "retire", subject_type="pastel_paste", subject_id=str(paste.id),
+            db, "ext:pastel:retire", subject_type="pastel_paste", subject_id=str(paste.id),
             before=None, after={"cause": cause},
         )
     db.commit()
@@ -421,16 +421,16 @@ def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None,
         _retire(db, paste, CAUSE_EXPIRED, host_audit=host_audit, blobs=blobs)
         return None
 
-    # 2. password — BEFORE counting, so a wrong/absent password never consumes a read.
+    # 2. password, BEFORE counting, so a wrong/absent password never consumes a read.
     if paste.password_hash is not None:
         if not password or not check_password_hash(paste.password_hash, password):
             raise PasswordRequired()
 
-    # 2b. body gate — upload-only pastes refuse body/file reads before counting.
+    # 2b. body gate, upload-only pastes refuse body/file reads before counting.
     if not body_ok and paste.upload_only:
         return None
 
-    # 3. read-count — atomic conditional increment.
+    # 3. read-count, atomic conditional increment.
     if paste.max_reads is not None:
         res = db.execute(
             update(Paste)
@@ -493,14 +493,14 @@ def upload_file(
     """Store one uploaded file against a paste identified by its public GUID.
 
     Runs the same password + expiry gate as a text fetch (but does NOT count a read). Enforces
-    max_uploads. The cap is applied while streaming — never against Content-Length.
+    max_uploads. The cap is applied while streaming, never against Content-Length.
     """
     paste = db.scalar(select(Paste).where(Paste.guid == paste_guid))
     if paste is None or paste.retired_at is not None:
         raise PasteGone()
 
     if paste.expires_at is not None and _now() >= _naive_utc(paste.expires_at):
-        raise PasteGone()  # expired — same 404 surface as a text fetch
+        raise PasteGone()  # expired, same 404 surface as a text fetch
 
     if paste.password_hash is not None:
         if not password or not check_password_hash(paste.password_hash, password):
@@ -509,7 +509,7 @@ def upload_file(
     if not paste.allow_uploads:
         raise Invalid("this paste does not accept file uploads")
 
-    # Upload count gate — atomic increment to prevent races.
+    # Upload count gate, atomic increment to prevent races.
     if paste.max_uploads is not None:
         res = db.execute(
             update(Paste)
@@ -558,7 +558,7 @@ def upload_file(
 
     if host_audit is not None:
         host_audit(
-            db, "upload", subject_type="pastel_file",
+            db, "ext:pastel:upload", subject_type="pastel_file",
             subject_id=str(row.id),
             before=None,
             after={"paste_id": str(paste.id), "display_name": name, "size": ref.size},

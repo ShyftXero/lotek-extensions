@@ -1,4 +1,4 @@
-"""Serving a file we did not write — the ONE place download responses are built.
+"""Serving a file we did not write, the ONE place download responses are built.
 
 Both routes that serve a file (authenticated owner preview, unauthenticated public GUID surface) must
 come through here. Two builders would be two chances to forget a header.
@@ -7,9 +7,9 @@ Security contract (mirrors bugreport/downloads.py):
 - Content-Disposition: attachment unless the type is a verified raster image (INLINE_SAFE_TYPES).
   HTML, SVG, and anything else NEVER renders inline from lotek's origin.
 - X-Content-Type-Options: nosniff so a browser cannot decide our octet-stream is really HTML.
-- Content-Security-Policy: default-src 'none'; sandbox — defence in depth.
-- Referrer-Policy: no-referrer — the GUID is the credential; it must not leak in Referer.
-- Cache-Control: private, no-store — a capability URL must not be shared by a proxy.
+- Content-Security-Policy: default-src 'none'; sandbox, defence in depth.
+- Referrer-Policy: no-referrer, the GUID is the credential; it must not leak in Referer.
+- Cache-Control: private, no-store, a capability URL must not be shared by a proxy.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def send_file(row: PasteFile, blobs, *, chunk_size: int = 65536) -> Response:
     """Stream one file back with the full hardening header set.
 
     Opens the blob store EAGERLY (before returning) so a missing blob or unreachable store surfaces
-    as a catchable exception before any headers go out — not mid-stream where a 200 is already
+    as a catchable exception before any headers go out, not mid-stream where a 200 is already
     committed. Row attributes are captured before returning; the ORM session closes after the view
     returns, before Flask iterates the body generator.
     """
@@ -52,9 +52,9 @@ def send_file(row: PasteFile, blobs, *, chunk_size: int = 65536) -> Response:
         cm = blobs.open(blob_id)
         body = cm.__enter__()
     except KeyError:
-        raise  # bytes are gone — caller turns this into a 404
+        raise  # bytes are gone, caller turns this into a 404
     except Exception as exc:
-        _log.warning("pastel: blob open failed — storage unavailable", exc_info=True)
+        _log.warning("pastel: blob open failed, storage unavailable", exc_info=True)
         raise StorageError("file storage is unavailable") from exc
 
     def _stream():

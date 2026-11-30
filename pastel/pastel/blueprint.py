@@ -1,4 +1,4 @@
-"""Human-facing UI — a markdown editor, the author's own paste list, an authed owner preview, and the
+"""Human-facing UI, a markdown editor, the author's own paste list, an authed owner preview, and the
 PUBLIC GUID view + ``/raw``.
 
 Two surfaces, deliberately split by how a read is counted:
@@ -6,8 +6,8 @@ Two surfaces, deliberately split by how a read is counted:
 * **Owner surface** (``/``, ``/<paste_id>...``) is session-authed and keys on ``paste_id`` (the internal
   UUID PK). The owner previewing their own paste does NOT count as a read (#369: key on the unguessable
   GUID fetch, not an authed owner view).
-* **Public surface** (``/p/<guid>`` + ``/p/<guid>/raw``) is UNAUTHENTICATED — the GUID *is* the
-  credential — and every fetch that returns content runs the full access gate and counts as a read.
+* **Public surface** (``/p/<guid>`` + ``/p/<guid>/raw``) is UNAUTHENTICATED, the GUID *is* the
+  credential, and every fetch that returns content runs the full access gate and counts as a read.
 
 A paste the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle). An expired,
 over-limit, retired, or unknown GUID is an identical flat 404.
@@ -72,7 +72,7 @@ def _purge_hook():
     try:
         with get_config().session_factory() as db:
             maybe_purge(db, blobs=host_blobs())
-    except Exception:  # noqa: BLE001 — housekeeping must never surface as a 500
+    except Exception:  # noqa: BLE001, housekeeping must never surface as a 500
         _log.warning("pastel: purge sweep failed", exc_info=True)
 
 
@@ -147,7 +147,7 @@ def _load_own_or_404(db, paste_id: uuid.UUID):
 
 @bp.get("/<uuid:paste_id>")
 def owner_view(paste_id: uuid.UUID):
-    """The author's own preview — rendered, with the shareable GUID link. Does NOT count as a read."""
+    """The author's own preview, rendered, with the shareable GUID link. Does NOT count as a read."""
     with get_config().session_factory() as db:
         paste = _load_own_or_404(db, paste_id)
         files = list_files(db, paste.id)
@@ -367,7 +367,7 @@ def public_file_upload_post(guid: str):
 def public_file_upload_put(guid: str):
     """curl -T / stdin stream upload. Returns JSON.
 
-    ``?name=filename`` sets the display name. The request body is streamed directly — nothing is
+    ``?name=filename`` sets the display name. The request body is streamed directly, nothing is
     buffered to disk.
     """
     blobs = host_blobs()

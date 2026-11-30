@@ -70,19 +70,21 @@ def create_all(engine) -> None:
                 coltype = col.type.compile(dialect=engine.dialect)
                 # Include a DEFAULT clause so non-nullable columns can be added to populated tables.
                 default_clause = ""
+                not_null = " NOT NULL" if not col.nullable else ""
                 if col.server_default is not None:
                     default_clause = f" DEFAULT {col.server_default.arg}"
                 elif col.default is not None and hasattr(col.default, "arg"):
                     val = col.default.arg
                     if not callable(val):
                         if isinstance(val, bool):
-                            default_clause = f" DEFAULT {1 if val else 0}"
+                            # Postgres rejects DEFAULT 0/1 for BOOLEAN; use dialect literals.
+                            default_clause = f" DEFAULT {'true' if val else 'false'}"
                         elif isinstance(val, (int, float)):
                             default_clause = f" DEFAULT {val}"
                         elif isinstance(val, str):
                             safe = val.replace("'", "''")
                             default_clause = f" DEFAULT '{safe}'"
-                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {coltype}{default_clause}'))
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {coltype}{not_null}{default_clause}'))
                 have.add(col.name)
                 added = True
             if added:

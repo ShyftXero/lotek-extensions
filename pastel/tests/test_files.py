@@ -201,7 +201,7 @@ def test_max_uploads_enforced(client, session_factory, blobs):
 
 
 # ---------------------------------------------------------------------------
-# size cap (service layer — no need to send 100 MiB over HTTP)
+# size cap (service layer, no need to send 100 MiB over HTTP)
 # ---------------------------------------------------------------------------
 
 def test_size_cap_raises_invalid(session_factory, blobs):
@@ -316,14 +316,14 @@ def test_delete_paste_removes_blobs(client, session_factory, blobs, hooks):
 # ---------------------------------------------------------------------------
 
 def test_upload_only_raw_is_404(client, session_factory, blobs):
-    """GET /raw on an upload_only paste returns 404 — real gate, not just template hiding."""
+    """GET /raw on an upload_only paste returns 404, real gate, not just template hiding."""
     guid, _ = _mk(session_factory, allow_uploads=True, upload_only=True)
     r = client.get(f"/pastel/p/{guid}/raw")
     assert r.status_code == 404
 
 
 def test_upload_only_file_download_is_404(client, session_factory, blobs):
-    """GET /files/<id> on upload_only paste returns 404 — file not served to anonymous."""
+    """GET /files/<id> on upload_only paste returns 404, file not served to anonymous."""
     guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True)
     _put(client, guid, data=b"secret")
     fid = _file_rows(session_factory, pid)[0].id
