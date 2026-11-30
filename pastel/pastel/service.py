@@ -295,6 +295,9 @@ def adjust_access(
 ) -> Paste:
     if not (is_admin or (author_id is not None and paste.author_id == author_id)):
         raise Denied("not your paste")
+    # Retirement is terminal: purge_expired hard-deletes retired rows within ~60 s.
+    if paste.retired_at is not None:
+        raise Denied("paste is retired")
     changed: dict = {}
 
     if add_reads is not None:
@@ -304,9 +307,6 @@ def adjust_access(
             raise Invalid("cannot add reads to an unlimited paste")
         paste.max_reads = paste.max_reads + add_reads
         changed["add_reads"] = add_reads
-        if paste.retired_cause == CAUSE_READ_LIMIT and paste.read_count < paste.max_reads:
-            paste.retired_at = None
-            paste.retired_cause = None
 
     if extend_days is not None:
         if extend_days <= 0:
@@ -315,9 +315,6 @@ def adjust_access(
         base = cur if (cur is not None and cur > _now()) else _now()
         paste.expires_at = base + timedelta(days=extend_days)
         changed["extend_days"] = extend_days
-        if paste.retired_cause == CAUSE_EXPIRED:
-            paste.retired_at = None
-            paste.retired_cause = None
 
     if clear_password:
         if paste.password_hash is not None:
@@ -359,6 +356,8 @@ def delete_paste(db, paste: Paste, *, author_id, is_admin, host_audit=None, blob
 
 
 def _retire(db, paste: Paste, cause: str, *, host_audit=None, blobs=None) -> None:
+    """Mark a paste as retired. Retirement is terminal: purge_expired hard-deletes retired rows
+    (and their file blobs) within PURGE_INTERVAL_SECONDS. adjust_access refuses retired pastes."""
     if paste.retired_at is not None:
         return
     paste.retired_at = _now()
