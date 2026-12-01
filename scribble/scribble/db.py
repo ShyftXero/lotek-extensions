@@ -486,26 +486,21 @@ def _additive_column_sync(engine) -> None:
         before assuming this is cosmetic: without it, Postgres refuses EVERY insert into that table). No
         other declared-type change is retrofitted.
     """
-    from sqlalchemy import inspect, text
+    from sqlalchemy import Enum, inspect, text
 
     from scribble import models  # noqa: F401
 
-    # (`_rename_from_fraction` already ran in `run_migrations`, which is this function's only caller.)
-    pre_existing = set(inspect(engine).get_table_names())  # capture BEFORE create_all (post-rename)
-    # Only ensure the tables that ALREADY exist (a no-op — they're present — that lets the ADD COLUMN loop
-    # below add their missing columns). Do NOT create brand-new, post-baseline tables here: this runs on
-    # the adoption path against a LEGACY int-PK schema, and a new table declared with a UUID FK to
-    # scribble_report_boards.id (e.g. scribble_engagement_diagram, lotek#335) cannot be built while that
-    # parent PK is still INTEGER — Postgres rejects the mixed-type FK. New tables are created by the
-    # Alembic upgrade that runs straight after this, AFTER b1d4a7c9e250 converts the parent to UUID.
-    existing_tables = [t for t in Base.metadata.sorted_tables if t.name in pre_existing]
-    Base.metadata.create_all(engine, tables=existing_tables)  # no-ops existing; never creates new tables
-
-    insp = inspect(engine)  # fresh inspector reflecting the post-create_all schema
+    pre_existing = set(inspect(engine).get_table_names())
+    # Existing tables can still have integer primary keys during adoption. The historical chain
+    # creates new UUID-referencing tables after it converts those keys. Keep this prepass
+    # limited to columns on tables that are already present.
+    # Do not call model create_all here. Its metadata events create enum types even for excluded
+    # future tables. The historical revision then tries to create the same type and aborts adoption.
+    insp = inspect(engine)
     with engine.begin() as conn:
         for table in Base.metadata.sorted_tables:
             if table.name not in pre_existing:
-                continue  # freshly created by create_all above — already has all columns + indexes
+                continue  # The historical chain owns tables that are not present yet.
             have = {c["name"] for c in insp.get_columns(table.name)}
             added = False
             for col in table.columns:
@@ -513,6 +508,8 @@ def _additive_column_sync(engine) -> None:
                     continue
                 if not col.nullable and col.default is None and col.server_default is None:
                     continue  # can't safely add a NOT NULL column with no default to existing rows
+                if isinstance(col.type, Enum):
+                    col.type.create(bind=conn, checkfirst=True)
                 coltype = col.type.compile(dialect=engine.dialect)
                 conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {coltype}'))
                 have.add(col.name)
