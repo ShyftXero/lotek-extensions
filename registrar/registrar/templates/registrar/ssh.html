@@ -1,0 +1,91 @@
+{% extends registrar_base %}
+{% block title %}SSH — {{ server_name }}{% endblock %}
+{% block appbar_title %}SSH {{ server_name }}{% endblock %}
+{% block head_extra %}
+<style>
+  .ssh-wrap{max-width:1100px;margin:0 auto;padding:20px}
+  .ssh-bar{display:flex;gap:8px;align-items:center;margin:0 0 10px}
+  .ssh-bar button{padding:5px 12px;border:1px solid #24505a;background:#102028;color:#dfe9f0;border-radius:4px;cursor:pointer}
+  #ssh-screen{background:#000;border:1px solid #1c2a35;width:100%;height:70vh;position:relative;overflow:hidden}
+  #ssh-screen canvas{display:block}
+  body.popout .cr-appbar{display:none}
+  body.popout .ssh-wrap{max-width:none;padding:0}
+  body.popout #ssh-screen{height:100vh;border:0}
+</style>
+{% endblock %}
+{% block content %}
+<div class="ssh-wrap">
+  <div class="ssh-bar">
+    <strong>{{ server_name }}</strong>
+    <span style="color:#7f93a3;font-size:12px">{{ server_ip }}</span>
+    <button type="button" id="ssh-popout">{{ 'Open main' if popout else 'Pop out' }}</button>
+    <button type="button" id="ssh-full">Fullscreen</button>
+  </div>
+  <div id="ssh-screen" tabindex="0" role="application" aria-label="SSH session to {{ server_name }}">
+    <canvas id="ssh-canvas"></canvas>
+  </div>
+  <p style="color:#7f93a3;font-size:12px">
+    The session is bridged to guacd. A reload reconnects. Credentials never leave the handshake.
+  </p>
+</div>
+{% endblock %}
+{% block body_extra %}
+<script>
+(function () {
+  const popout = {{ 'true' if popout else 'false' }};
+  if (popout) document.body.classList.add('popout');
+  const screen = document.getElementById('ssh-screen');
+  const canvas = document.getElementById('ssh-canvas');
+  const ctx = canvas.getContext('2d');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = proto + '//' + location.host + {{ ws_path|tojson }};
+
+  function fit() {
+    canvas.width = screen.clientWidth;
+    canvas.height = screen.clientHeight;
+  }
+  fit();
+  window.addEventListener('resize', fit);
+
+  // Phase 1 draws the stream as text the tunnel forwards. guacamole-common-js replaces this canvas
+  // once the guacd display stream is wired; the socket, the pop out and the fullscreen stay.
+  const term = [];
+  function paint(line) {
+    term.push(line);
+    if (term.length > 200) term.shift();
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#dfe9f0';
+    ctx.font = '14px ui-monospace, monospace';
+    term.slice(-40).forEach((row, i) => ctx.fillText(row, 8, 20 + i * 16));
+  }
+
+  let socket = null;
+  function connect() {
+    const url = wsUrl + '?w=' + canvas.width + '&h=' + canvas.height;
+    socket = new WebSocket(url);
+    socket.addEventListener('open', () => paint('connected'));
+    socket.addEventListener('message', (ev) => paint(String(ev.data)));
+    socket.addEventListener('close', () => paint('disconnected'));
+  }
+  connect();
+
+  screen.addEventListener('keydown', (ev) => {
+    if (!socket || socket.readyState !== 1) return;
+    socket.send(ev.key.length === 1 ? ev.key : '');
+    ev.preventDefault();
+  });
+
+  document.getElementById('ssh-popout').addEventListener('click', () => {
+    const url = new URL(location.href);
+    if (popout) { url.searchParams.delete('popout'); location.href = url.toString(); return; }
+    url.searchParams.set('popout', '1');
+    window.open(url.toString(), 'registrar-ssh-' + {{ server_id|tojson }}, 'width=1100,height=760');
+  });
+  document.getElementById('ssh-full').addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else screen.requestFullscreen();
+  });
+})();
+</script>
+{% endblock %}

@@ -23,6 +23,7 @@ from registrar.deps import (
     host_can_write,
     host_is_interactive,
     host_visible_engagement_ids,
+    provider_secrets,
     resolve_staged_engagement,
 )
 from registrar.enums import Tier
@@ -147,7 +148,8 @@ def approve_staged(staged_id: uuid.UUID):
             result = approve(db, staged, confirmer_id=current_actor_id(),
                              confirmer_name=current_actor_username(),
                              is_interactive=host_is_interactive(), can_write=host_can_write(),
-                             can_operate_on=host_can_operate_on, host_audit=host_audit())
+                             can_operate_on=host_can_operate_on, host_audit=host_audit(),
+                             secrets=provider_secrets())
         except ApprovalDenied as e:
             abort(403, str(e))
         except ConfirmationRequired as e:

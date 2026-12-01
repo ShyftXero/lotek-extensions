@@ -39,6 +39,7 @@ def register(
     from registrar.api import api_bp
     from registrar.api_pat import machine_bp
     from registrar.blueprint import bp
+    from registrar.tunnel import register_ws, tunnel_bp
 
     inst = Path(instance_path) if instance_path else Path(app.instance_path)
     inst.mkdir(parents=True, exist_ok=True)
@@ -63,4 +64,8 @@ def register(
     # exempts this prefix from CSRF + its session gate (manifest [host] machine_prefix). Confirm-tier
     # execution (/approve) is deliberately NOT exposed here (INV-EXT-02: a PAT stages, a human approves).
     app.register_blueprint(machine_bp, url_prefix=f"{url_prefix}/machine")
+    # SSH access page + the guacd WebSocket tunnel. The page is tenancy-gated; the socket binds only
+    # when flask-sock imports. A connect is audited and never staged (it mutates no provider).
+    app.register_blueprint(tunnel_bp, url_prefix=url_prefix)
+    register_ws(app, url_prefix)
     return cfg
