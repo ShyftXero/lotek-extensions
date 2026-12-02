@@ -19,10 +19,16 @@ M = "/scribble/machine"
 
 # Valid double-brace tokens after seeding: the COMPANY_NAME builtin + the report-variable keys.
 KNOWN_TOKENS = {
-    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST",
+    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST", "TARGET_PORT",
     "MAX_SEVERITY", "AFFECTED_COUNT", "ACCOUNTS", "OBJECTS",
 }
 _DB_RE = re.compile(r"\{\{\s*([^{}]*?)\s*\}\}")
+
+# ext#313 Class A: scan-resolved author fill-ins that must NOT survive as single-brace literals.
+_CLASS_A_PLACEHOLDERS = {
+    "{url}", "{host}", "{hostname}", "{ip}", "{ip_address}", "{port}", "{domain}",
+    "{company_name}", "{company}", "{customer}", "{organization}",
+}
 
 BUCKETS = {
     "external-network": "external",
@@ -60,6 +66,43 @@ def test_no_seeded_template_has_an_unresolved_jinja_token(session_factory):
                 if key.upper() not in KNOWN_TOKENS:
                     offenders.append((tmpl.name, raw[:40]))
     assert offenders == [], f"unresolved jinja tokens in seeded templates: {offenders[:10]}"
+
+
+def test_no_seeded_template_has_a_class_a_placeholder(session_factory):
+    """ext#313: the scan-resolved fill-ins ({host}/{url}/{port}/{domain}/{company_name}/...) must render
+    as resolver tokens, never as single-brace literals that print as junk in the report."""
+    offenders: list[tuple[str, str]] = []
+    with session_factory() as db:
+        for tmpl in db.query(VulnerabilityTemplate).all():
+            blob = " ".join(str(v) for v in (tmpl.content_html or {}).values())
+            blob += " " + " ".join(str(v) for v in (tmpl.content_json or {}).values())
+            for ph in _CLASS_A_PLACEHOLDERS:
+                if ph in blob:
+                    offenders.append((tmpl.name, ph))
+    assert offenders == [], f"Class A placeholders survived seeding: {offenders[:10]}"
+
+
+def test_migration_rewrite_is_boundary_safe_and_idempotent():
+    """ext#313 data migration: {ip} must not match inside {ip_address}, and a second pass is a no-op."""
+    import importlib.util
+    from pathlib import Path
+
+    mig = Path(__file__).parent.parent / "scribble" / "migrations" / "versions" / \
+        "a3f1c9d4e072_vuln_template_class_a_resolver_vars.py"
+    spec = importlib.util.spec_from_file_location("_mig_313", mig)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    doc = {"d": {"t": "x {ip} y {ip_address} z {port} {company} {organization}"}}
+    new, changed = mod._rewrite(doc)
+    assert changed is True
+    assert new["d"]["t"] == "x {{TARGET_HOST}} y {{TARGET_HOST}} z {{TARGET_PORT}} {{COMPANY_NAME}} {{COMPANY_NAME}}"
+    # string-typed JSON column (sqlite) round-trips as a string
+    s_new, s_changed = mod._rewrite('{"t": "a {url} b"}')
+    assert s_changed and s_new == '{"t": "a {{TARGET_URL}} b"}'
+    # idempotent: a converted doc has nothing left to change
+    assert mod._rewrite(new) == (new, False)
+    assert mod._rewrite(None) == (None, False)
 
 
 def test_assessment_bucket_checklists_seed(session_factory):
