@@ -1,0 +1,121 @@
+"""Cloud-init render for a provisioned Linux box. Pure: fragments in, a user_data string out.
+
+No Flask, no provider, no secrets persisted. The injected value is an SSH *public* key. A caller
+hands the rendered string to ``create_node(user_data=...)`` and does not store it.
+
+Fragments compose under one ``#cloud-config`` document. Phase 1 ships the operator baseline
+(engagement user, injected key, host ufw, tmux/herdr, nano, zsh + oh-my-zsh + powerlevel10k, mcfly).
+Desktop (xfce/xrdp/vnc) and the named templates (socat, Caddy, C2) are later phases; this module only
+renders the baseline plus whatever extra ``runcmd`` lines a caller passes.
+"""
+
+from __future__ import annotations
+
+# Default inbound posture, also the provider-firewall default (acceptance: closed except these).
+DEFAULT_INBOUND_PORTS: tuple[int, ...] = (22, 80, 443)
+
+# Operator baseline packages. oh-my-zsh, powerlevel10k and mcfly install from runcmd (they are not
+# distro packages on every image). herdr is a tmux config, written as a file.
+BASELINE_PACKAGES: tuple[str, ...] = (
+    "tmux", "nano", "zsh", "git", "curl", "ufw", "ca-certificates",
+)
+
+
+def render_cloud_init(
+    *,
+    username: str,
+    ssh_public_key: str,
+    guacd_source: str | None = None,
+    extra_packages: list[str] | None = None,
+    extra_runcmd: list[str] | None = None,
+    inbound_ports: tuple[int, ...] = DEFAULT_INBOUND_PORTS,
+) -> str:
+    """Render one ``#cloud-config`` document for a Linux image.
+
+    ``guacd_source`` (a host or CIDR) restricts ufw allows to that source. None allows the default
+    ports from anywhere: the provider firewall is the real restriction, ufw is defense in depth.
+    """
+    user = _safe_token(username) or "operator"
+    key = (ssh_public_key or "").strip()
+    packages = list(dict.fromkeys([*BASELINE_PACKAGES, *(extra_packages or [])]))
+    allow_from = f" from {guacd_source}" if guacd_source else ""
+    ufw_cmds = ["ufw --force reset", "ufw default deny incoming", "ufw default allow outgoing"]
+    ufw_cmds += [f"ufw allow{allow_from} proto tcp to any port {port}" for port in inbound_ports]
+    ufw_cmds.append("ufw --force enable")
+
+    runcmd = [
+        *ufw_cmds,
+        # zsh + oh-my-zsh + powerlevel10k for the engagement user. Idempotent: skip if present.
+        (
+            f"su - {user} -c '"
+            "test -d ~/.oh-my-zsh || "
+            "git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git ~/.oh-my-zsh'"
+        ),
+        (
+            f"su - {user} -c '"
+            "test -d ~/.oh-my-zsh/custom/themes/powerlevel10k || "
+            "git clone --depth 1 https://github.com/romkatv/powerlevel10k.git "
+            "~/.oh-my-zsh/custom/themes/powerlevel10k'"
+        ),
+        f"chsh -s /usr/bin/zsh {user} || true",
+        # mcfly: install the binary if the installer is reachable; never fail the boot on it.
+        (
+            "command -v mcfly >/dev/null 2>&1 || "
+            "curl -LSfs https://raw.githubusercontent.com/cantino/mcfly/master/ci/install.sh "
+            "| sh -s -- --git cantino/mcfly || true"
+        ),
+        *(extra_runcmd or []),
+    ]
+
+    lines: list[str] = ["#cloud-config", "package_update: true", "packages:"]
+    lines += [f"  - {pkg}" for pkg in packages]
+    lines += [
+        "users:",
+        f"  - name: {user}",
+        "    shell: /usr/bin/zsh",
+        "    sudo: ALL=(ALL) NOPASSWD:ALL",
+        "    groups: sudo",
+        "    ssh_authorized_keys:",
+    ]
+    if key:
+        lines.append(f"      - {key}")
+    lines += [
+        "write_files:",
+        "  - path: /etc/skel/.tmux.conf",
+        "    content: |",
+        "      set -g mouse on",
+        "      set -g history-limit 100000",
+        "      # herdr: a single shared session every login attaches to",
+        "      new-session -A -s herdr",
+        "  - path: " + f"/home/{user}/.zshrc",
+        "    owner: " + f"{user}:{user}",
+        "    content: |",
+        "      export ZSH=\"$HOME/.oh-my-zsh\"",
+        "      ZSH_THEME=\"powerlevel10k/powerlevel10k\"",
+        "      plugins=(git)",
+        "      [ -f \"$ZSH/oh-my-zsh.sh\" ] && source \"$ZSH/oh-my-zsh.sh\"",
+        "      command -v mcfly >/dev/null 2>&1 && eval \"$(mcfly init zsh)\"",
+        "      if command -v tmux >/dev/null 2>&1 && [ -z \"$TMUX\" ]; then tmux new-session -A -s herdr; fi",
+        "runcmd:",
+    ]
+    lines += [f"  - {cmd}" for cmd in runcmd]
+    return "\n".join(lines) + "\n"
+
+
+def default_firewall_rules(*, source: str = "0.0.0.0/0",
+                           ports: tuple[int, ...] = DEFAULT_INBOUND_PORTS) -> list[dict]:
+    """The default inbound rule set every engagement firewall starts from.
+
+    Closed except tcp/22, tcp/80, tcp/443. Egress is implicit (the provider default allows it; this
+    list is inbound only). Any other port is an explicit addition the caller appends.
+    """
+    return [
+        {"direction": "inbound", "protocol": "tcp", "port": port, "source": source}
+        for port in ports
+    ]
+
+
+def _safe_token(value: str) -> str:
+    """A username safe to interpolate into cloud-init and a shell command. Drops anything else."""
+    cleaned = "".join(ch for ch in (value or "") if ch.isalnum() or ch in "-_")
+    return cleaned[:32]

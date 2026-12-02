@@ -165,6 +165,46 @@ def host_visible_engagement_ids():
         return frozenset()
 
 
+# Provider credential keys declared in lotek-extension.toml. Read through the host seam; never logged.
+_SECRET_KEYS = (
+    "digitalocean_key", "digitalocean_region",
+    "vultr_key", "aws_key", "aws_secret", "aws_region",
+    "azure_key", "azure_secret", "guacd_host", "guacd_port", "guacd_source",
+)
+
+
+def host_setting(key: str, default=None):
+    """One ADMIN-scope setting the host holds for Registrar, via ``extras['extension_setting']``.
+
+    The HOST owns the form, the admin gate, storage and the audit row. Registrar only reads.
+    Standalone (no host) and any error resolve to ``default``: a settings lookup must never be the
+    thing that breaks the request it configures. A secret value is returned to the caller and must
+    not be logged or written to a row.
+    """
+    hook = _extras().get("extension_setting")
+    if hook is None:
+        return default
+    try:
+        value = hook(key, default)
+    except Exception:  # noqa: BLE001 - a throwing host hook must not break the request it configures
+        return default
+    return default if value is None else value
+
+
+def provider_secrets() -> dict:
+    """The provider credential bundle for the driver factory. Empty when unset (env fallback then).
+
+    Only keys the manifest declares are read. Blank values are dropped so the driver falls through
+    to its environment variable instead of treating "" as a token.
+    """
+    out = {}
+    for key in _SECRET_KEYS:
+        value = host_setting(key, "")
+        if value:
+            out[key] = value
+    return out
+
+
 def host_audit():
     """The host's audited-write callable (``(db, action, *, subject_type, subject_id, before, after)``),
     or None standalone. NOT swallowed: an audit failure must abort the action (defensibility) — the
