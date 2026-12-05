@@ -235,19 +235,40 @@ def relay_connected(session) -> bool | None:
     Phase 2 asks the host: ``host_hook('exclusive_container_state')`` returns the container's view of its
     own connections (core owns the container, so core answers).
     """
-    probe = _extras().get("exclusive_container_state")
-    if probe is None:
-        return None
-    try:
-        state = probe(str(session.id))
-    except Exception:  # noqa: BLE001 — a probe failure must not block a kill
-        return None
+    state = _probe_container_state(session)
     if isinstance(state, bool):
         return state
     if isinstance(state, dict):
         legs = state.get("connected_legs")
+        if isinstance(legs, bool):  # bool is an int subclass — check it first
+            return legs
         if isinstance(legs, int):
             return legs > 0
-        if isinstance(legs, bool):
-            return legs
     return None
+
+
+def _probe_container_state(session):
+    """Raw host telemetry for this session's relay (``exclusive_container_state``), or ``None``.
+
+    The ONE call site for that seam: the kill-confirmation bool (:func:`relay_connected`) and the
+    per-side display (:func:`relay_sides`) read the SAME observation, so they cannot disagree. A probe
+    failure is swallowed to ``None`` — telemetry must never block a kill or 500 a render."""
+    probe = _extras().get("exclusive_container_state")
+    if probe is None:
+        return None
+    try:
+        return probe(str(session.id))
+    except Exception:  # noqa: BLE001 — a probe failure must not block a kill or a render
+        return None
+
+
+def relay_sides(session) -> dict:
+    """The relay's observed OPERATOR-side and TARGET-side connection state for this session.
+
+    ``{"operator": state, "target": state}`` with each state ``connected`` / ``disconnected`` /
+    ``unknown``. The interpretation lives in :func:`sshim.service.observed_sides` (pure, tested there)
+    so the rule has one home; this accessor only performs the host call. Every unavailable, unsupported,
+    stale or failed telemetry answer comes back ``unknown`` on both sides — see that function."""
+    from sshim import service  # local: deps is imported widely; keep its import graph leaf-ish
+
+    return service.observed_sides(_probe_container_state(session))
