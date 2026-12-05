@@ -1,5 +1,5 @@
 {% extends sshim_base %}
-{% from "sshim/_macros.html" import sortth, dt_filter %}
+{% from "sshim/_macros.html" import sortth, dt_filter, side_badge %}
 {% block title %}sshim — running pivots{% endblock %}
 {% block content %}{% include "sshim/_style.html" %}
 <div class="sshim">
@@ -45,6 +45,10 @@
           {# Lifecycle order, not alphabetical: active -> expired -> killed. The key comes from
              plan.status_rank (the one predicate), never a second copy in this template. #}
           {{ sortth("Status") }}
+          {# Observed connection state per side — SEPARATE columns from Status (lifecycle). Each refreshes
+             in place via _state_poll.html; unknown unless the relay names the side. #}
+          {{ sortth("Operator") }}
+          {{ sortth("Target") }}
           {# Sort on the ISO timestamp, NOT the rendered HH:MM:SS — a clock alone is wrong across days. #}
           {{ sortth("Expires") }}
           {{ sortth("Kill at") }}
@@ -68,6 +72,8 @@
             <td class="status-{{ s.status }}" data-sort-value="{{ s.status_rank }}">
               <span class="dot {{ 'dot-active' if s.status == 'active' else 'dot-dead' }}"></span>{{ s.status }}
             </td>
+            <td data-sort-value="{{ s.sides.operator }}">{{ side_badge('operator', s.sides.operator, r.id) }}</td>
+            <td data-sort-value="{{ s.sides.target }}">{{ side_badge('target', s.sides.target, r.id) }}</td>
             <td class="mono" data-sort-value="{{ r.expires_at.isoformat() }}">{{ r.expires_at.strftime('%H:%M:%S') }}</td>
             <td class="mono" data-sort-value="{{ r.kill_at.isoformat() if r.kill_at else '' }}">{{ r.kill_at.strftime('%H:%M:%S') if r.kill_at else '—' }}</td>
             <td><a href="{{ url_for('sshim.session_detail', session_id=r.id) }}">open →</a></td>
@@ -190,5 +196,6 @@
   reapply(); // seed from the server-rendered checked state (and set the zero-state button)
 })();
 </script>
+{% include "sshim/_state_poll.html" %}
 {% endif %}
 {% endblock %}

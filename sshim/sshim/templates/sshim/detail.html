@@ -1,4 +1,5 @@
 {% extends sshim_base %}
+{% from "sshim/_macros.html" import side_badge %}
 {% block title %}sshim — {{ row.profile_name or row.topology }}{% endblock %}
 {% block content %}{% include "sshim/_style.html" %}
 <div class="sshim" id="sshim-detail"
@@ -21,6 +22,17 @@
     {% else %}<strong>{{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }}</strong>
       <span class="sub">— external; this session's account must already exist there</span>
     {% endif %}
+  </p>
+
+  {# Observed connection state — a THIRD fact, kept apart from the lifecycle status (top) and the relay
+     mode (above): which LEG the relay actually sees dialled in right now. operator = your -L side,
+     target = the foothold's -R side. Unknown unless the relay names the side; refreshed in place by
+     _state_poll.html. #}
+  <p class="mono" style="font-size:12px;margin:2px 0 10px;color:var(--dim)">
+    observed connection —
+    operator side: {{ side_badge('operator', sides.operator, row.id) }}
+    · target side: {{ side_badge('target', sides.target, row.id) }}
+    <span class="sub">live from the relay · separate from lifecycle status and relay mode</span>
   </p>
 
   {# ── the one signature, in reading order: operator | relay | anchor.
@@ -165,4 +177,5 @@ renderAll();
   tick();
 })();
 </script>
+{% include "sshim/_state_poll.html" %}
 {% endblock %}

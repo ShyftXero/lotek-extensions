@@ -48,6 +48,12 @@
   .sshim .dot-dead{background:var(--border-2)}
   .sshim .status-active{color:var(--lime)}
   .sshim .status-expired,.sshim .status-killed{color:var(--dim)}
+  /* Observed connection state per side — DISTINCT from the lifecycle status above. connected is lime
+     (a live leg), disconnected amber (a leg the relay saw drop), unknown dim (no relay observation). */
+  .sshim .side{font-family:var(--mono);font-size:12px;white-space:nowrap}
+  .sshim .side-connected{color:var(--lime)}
+  .sshim .side-disconnected{color:#f5b23d}
+  .sshim .side-unknown{color:var(--dim)}
   .sshim .panes{display:grid;grid-template-columns:1fr 1fr;gap:16px}
   @media(max-width:860px){.sshim .panes{grid-template-columns:1fr}}
   .sshim .pane{border:1px solid var(--border);border-radius:6px;background:var(--panel);padding:16px}

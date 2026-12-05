@@ -1,0 +1,36 @@
+{# No-reload refresh of the observed connection-state badges, shared by the list and the detail page.
+   Polls /state.json (owner/admin-scoped, credential-free) and updates every [data-side-sid] badge in
+   place. Identical DOM contract on both pages, so one script serves both. A failed poll leaves the last
+   rendered state and never throws. Does nothing when there are no badges (e.g. an empty list). #}
+<script>
+(function () {
+  "use strict";
+  var URL = "{{ url_for('sshim.sessions_state') }}";
+  if (!document.querySelector("[data-side-sid]")) return;
+
+  function apply(map) {
+    document.querySelectorAll("[data-side-sid]").forEach(function (el) {
+      var row = map[el.getAttribute("data-side-sid")];
+      if (!row) return;                       // a row the poll no longer returns keeps its last state
+      var state = row[el.getAttribute("data-side-role")];
+      if (!state) return;
+      el.className = "side side-" + state;
+      el.setAttribute("data-sort-value", state);   // keep the sortable column key in sync
+      var dot = el.querySelector(".dot");
+      if (dot) dot.className = "dot " + (state === "connected" ? "dot-active" : "dot-dead");
+      var label = el.querySelector(".side-label");
+      if (label) label.textContent = state;
+    });
+  }
+
+  function poll() {
+    fetch(URL, { headers: { Accept: "application/json" }, credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (m) { if (m) apply(m); })
+      .catch(function () { /* a failed refresh leaves the last state on screen */ });
+  }
+
+  setInterval(poll, 5000);
+  poll();
+})();
+</script>

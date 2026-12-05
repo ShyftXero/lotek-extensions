@@ -31,6 +31,7 @@ from sshim.deps import (
     is_standalone,
     max_ttl_minutes,
     relay_connected,
+    relay_sides,
     secret_key_path,
 )
 from sshim.plan import (
@@ -151,8 +152,35 @@ def index():
                 # plan.status_rank so a second copy of this ordering cannot appear in a template.
                 "status_rank": status_rank(status),
                 "rendezvous_port": (r.params or {}).get("rendezvous_port"),
+                # Observed connection state per side (operator/target), SEPARATE from the lifecycle
+                # status above and from the relay mode — unknown unless the relay names a side. The
+                # /state.json poll refreshes these in place without a reload.
+                "sides": relay_sides(r),
             })
         return render_template("sshim/sessions.html", sessions=sessions, now=now)
+
+
+@bp.get("/state.json")
+def sessions_state():
+    """Observed connection state for every visible pivot — the no-reload refresh for the list and the
+    detail page.
+
+    Scoped through :func:`visible_sessions` (owner/admin only, same tenancy rule as every surface), and
+    carries NO credential: just the lifecycle ``status`` and the two observed sides. A caller polls this
+    and updates the badges in place, so the connection state refreshes without reloading the page.
+    """
+    now = now_utc()
+    with get_config().session_factory() as db:
+        rows = visible_sessions(db, **_actor_kw(), now=now)
+        state = {}
+        for r in rows:
+            sides = relay_sides(r)
+            state[str(r.id)] = {
+                "status": effective_status(r.status, r.expires_at, now=now, kill_at=r.kill_at),
+                "operator": sides["operator"],
+                "target": sides["target"],
+            }
+    return state
 
 
 # ── mint ───────────────────────────────────────────────────────────────────────
@@ -347,6 +375,7 @@ def _render_detail(db, row):
             now=now,
             dead_reason=str(exc),
             risk_notes=(),
+            sides=relay_sides(row),
             anchor_renderer=DEFAULT_ANCHOR_RENDERER,
             operator_renderer=DEFAULT_OPERATOR_RENDERER,
         )
@@ -357,6 +386,7 @@ def _render_detail(db, row):
         status=status,
         now=now,
         dead_reason=None,
+        sides=relay_sides(row),
         # Same predicate as the mint page, judged against the session's STORED profile snapshot.
         risk_notes=deviation_risks(rendered.session.profile),
         anchor_renderer=DEFAULT_ANCHOR_RENDERER,
