@@ -20,3 +20,10 @@
 {% macro dt_pager(table_id) -%}
   <div class="dt-pager" data-dt-pager="{{ table_id }}"></div>
 {%- endmacro %}
+
+{# One pivot SIDE's observed connection state (connected / disconnected / unknown). `role` is
+   operator|target, `state` the value from service.observed_sides. When `sid` is given the badge carries
+   data-side-sid/data-side-role so _state_poll.html can refresh it in place without a reload. #}
+{% macro side_badge(role, state, sid="") -%}
+  <span class="side side-{{ state }}"{% if sid %} data-side-sid="{{ sid }}" data-side-role="{{ role }}"{% endif %}><span class="dot {{ 'dot-active' if state == 'connected' else 'dot-dead' }}"></span><span class="side-label">{{ state }}</span></span>
+{%- endmacro %}

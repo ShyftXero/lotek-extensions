@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import uuid
 
-from flask import Blueprint, abort, redirect, render_template, request, url_for
+from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
 
 from sshim._version import __version__
 from sshim.deps import (
@@ -31,6 +31,7 @@ from sshim.deps import (
     is_standalone,
     max_ttl_minutes,
     relay_connected,
+    relay_sides,
     secret_key_path,
 )
 from sshim.plan import (
@@ -59,6 +60,7 @@ from sshim.service import (
     parse_kill_at,
     plan_for,
     profile_from_fields,
+    relay_mode,
     visible_profiles,
     visible_sessions,
 )
@@ -151,8 +153,45 @@ def index():
                 # plan.status_rank so a second copy of this ordering cannot appear in a template.
                 "status_rank": status_rank(status),
                 "rendezvous_port": (r.params or {}).get("rendezvous_port"),
+                # Observed connection state per side (operator/target), SEPARATE from the lifecycle
+                # status above and from the relay mode. Unknown unless the relay names a side. The
+                # /state.json poll refreshes these in place without a reload.
+                "sides": relay_sides(r),
+                "relay_mode": relay_mode(r.params),
             })
         return render_template("sshim/sessions.html", sessions=sessions, now=now)
+
+
+def _state_response(rows, *, now):
+    """Credential-free, non-cacheable telemetry for rows already authorized by the caller."""
+    state = {}
+    for row in rows:
+        state[str(row.id)] = {
+            "status": effective_status(row.status, row.expires_at, now=now, kill_at=row.kill_at),
+            **relay_sides(row),
+        }
+    response = jsonify(state)
+    response.headers["Cache-Control"] = "no-store, private"
+    response.vary.add("Cookie")
+    return response
+
+
+@bp.get("/state.json")
+def sessions_state():
+    """Refresh the list's observed sides, filtered by the same owner/admin visibility rule."""
+    now = now_utc()
+    with get_config().session_factory() as db:
+        rows = visible_sessions(db, **_actor_kw(), now=now)
+        return _state_response(rows, now=now)
+
+
+@bp.get("/sessions/<uuid:session_id>/state.json")
+def session_state(session_id: uuid.UUID):
+    """Refresh only the authorized detail session, including sessions outside the list grace window."""
+    now = now_utc()
+    with get_config().session_factory() as db:
+        row = _load_session_or_404(db, session_id)
+        return _state_response([row], now=now)
 
 
 # ── mint ───────────────────────────────────────────────────────────────────────
@@ -347,6 +386,7 @@ def _render_detail(db, row):
             now=now,
             dead_reason=str(exc),
             risk_notes=(),
+            sides=relay_sides(row),
             anchor_renderer=DEFAULT_ANCHOR_RENDERER,
             operator_renderer=DEFAULT_OPERATOR_RENDERER,
         )
@@ -357,6 +397,7 @@ def _render_detail(db, row):
         status=status,
         now=now,
         dead_reason=None,
+        sides=relay_sides(row),
         # Same predicate as the mint page, judged against the session's STORED profile snapshot.
         risk_notes=deviation_risks(rendered.session.profile),
         anchor_renderer=DEFAULT_ANCHOR_RENDERER,

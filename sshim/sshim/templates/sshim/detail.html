@@ -1,4 +1,5 @@
 {% extends sshim_base %}
+{% from "sshim/_macros.html" import side_badge %}
 {% block title %}sshim — {{ row.profile_name or row.topology }}{% endblock %}
 {% block content %}{% include "sshim/_style.html" %}
 <div class="sshim" id="sshim-detail"
@@ -7,6 +8,7 @@
   <div class="toolbar">
     <a class="btn btn-ghost" href="{{ url_for('sshim.index') }}">← pivots</a>
     <h1 style="margin:0">{{ row.profile_name or row.topology }}</h1>
+    <span class="mono">Session lifetime:</span>
     <span class="status-{{ status }} mono"><span class="dot {{ 'dot-active' if status == 'active' else 'dot-dead' }}"></span>{{ status }}</span>
   </div>
   <p class="sub mono">{{ row.topology }} · rendezvous {{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }} · SOCKS {{ row.socks_port }} · TTL {{ row.ttl_minutes }}min{% if row.kill_at %} · kill at {{ row.kill_at.strftime('%Y-%m-%d %H:%M') }} UTC{% endif %}</p>
@@ -15,12 +17,23 @@
 
   {% set _mode = (row.params or {}).get('relay_mode') %}
   <p class="mono" style="font-size:12px;margin:2px 0 8px;color:var(--dim)">
-    relay:
+    Relay mode:
     {% if _mode == 'container' %}<strong style="color:var(--lime-soft)">core-hosted single-use container</strong>
       <span class="sub">— this pivot's random user &amp; password are installed by that container</span>
     {% else %}<strong>{{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }}</strong>
       <span class="sub">— external; this session's account must already exist there</span>
     {% endif %}
+  </p>
+
+  {# Observed connection state: a THIRD fact, kept apart from the lifecycle status (top) and the relay
+     mode (above): which LEG the relay actually sees dialled in right now. operator = your -L side,
+     target = the foothold's -R side. Unknown unless the relay names the side; refreshed in place by
+     _state_poll.html. #}
+  <p class="mono" style="font-size:12px;margin:2px 0 10px;color:var(--dim)">
+    observed connection:
+    Operator side: {{ side_badge('operator', sides.operator, row.id) }}
+    · Target side: {{ side_badge('target', sides.target, row.id) }}
+    <span class="sub">refreshes every 5 seconds · unknown means no reliable side observation</span>
   </p>
 
   {# ── the one signature, in reading order: operator | relay | anchor.
@@ -165,4 +178,5 @@ renderAll();
   tick();
 })();
 </script>
+{% include "sshim/_state_poll.html" %}
 {% endblock %}
