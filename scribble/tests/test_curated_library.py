@@ -19,10 +19,16 @@ M = "/scribble/machine"
 
 # Valid double-brace tokens after seeding: the COMPANY_NAME builtin + the report-variable keys.
 KNOWN_TOKENS = {
-    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST",
+    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST", "TARGET_PORT",
     "MAX_SEVERITY", "AFFECTED_COUNT", "ACCOUNTS", "OBJECTS",
 }
 _DB_RE = re.compile(r"\{\{\s*([^{}]*?)\s*\}\}")
+
+# ext#313 Class A: scan-resolved author fill-ins that must NOT survive as single-brace literals.
+_CLASS_A_PLACEHOLDERS = {
+    "{url}", "{host}", "{hostname}", "{ip}", "{ip_address}", "{port}", "{domain}",
+    "{company_name}", "{company}", "{customer}", "{organization}",
+}
 
 BUCKETS = {
     "external-network": "external",
@@ -60,6 +66,96 @@ def test_no_seeded_template_has_an_unresolved_jinja_token(session_factory):
                 if key.upper() not in KNOWN_TOKENS:
                     offenders.append((tmpl.name, raw[:40]))
     assert offenders == [], f"unresolved jinja tokens in seeded templates: {offenders[:10]}"
+
+
+def test_no_seeded_template_has_a_class_a_placeholder(session_factory):
+    """ext#313: the scan-resolved fill-ins ({host}/{url}/{port}/{domain}/{company_name}/...) must render
+    as resolver tokens, never as single-brace literals that print as junk in the report."""
+    offenders: list[tuple[str, str]] = []
+    with session_factory() as db:
+        for tmpl in db.query(VulnerabilityTemplate).all():
+            blob = " ".join(str(v) for v in (tmpl.content_html or {}).values())
+            blob += " " + " ".join(str(v) for v in (tmpl.content_json or {}).values())
+            for ph in _CLASS_A_PLACEHOLDERS:
+                if ph in blob:
+                    offenders.append((tmpl.name, ph))
+    assert offenders == [], f"Class A placeholders survived seeding: {offenders[:10]}"
+
+
+def test_migration_rewrite_is_boundary_safe_and_idempotent():
+    """ext#313 data migration: {ip} must not match inside {ip_address}, and a second pass is a no-op."""
+    import importlib.util
+    from pathlib import Path
+
+    mig = Path(__file__).parent.parent / "scribble" / "migrations" / "versions" / \
+        "a3f1c9d4e072_vuln_template_class_a_resolver_vars.py"
+    spec = importlib.util.spec_from_file_location("_mig_313", mig)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    doc = {"d": {"t": "x {ip} y {ip_address} z {port} {company} {organization}"}}
+    new, changed = mod._rewrite(doc)
+    assert changed is True
+    assert new["d"]["t"] == "x {{TARGET_HOST}} y {{TARGET_HOST}} z {{TARGET_PORT}} {{COMPANY_NAME}} {{COMPANY_NAME}}"
+    # string-typed JSON column (sqlite) round-trips as a string
+    s_new, s_changed = mod._rewrite('{"t": "a {url} b"}')
+    assert s_changed and s_new == '{"t": "a {{TARGET_URL}} b"}'
+    # idempotent: a converted doc has nothing left to change
+    assert mod._rewrite(new) == (new, False)
+    assert mod._rewrite(None) == (None, False)
+
+
+def test_builder_normalize_braces_emits_resolver_not_class_a():
+    """ext#313 drift-guard: ``build_vuln_library.normalize_braces`` must emit the resolver token for every
+    Class A placeholder, so a seed REGEN reproduces the fix instead of silently reverting it to a
+    single-brace ``{host}`` literal. Red against a builder that still emits single-brace."""
+    import importlib.util
+    from pathlib import Path
+
+    bvl = Path(__file__).parent.parent.parent / "scripts" / "build_vuln_library.py"
+    spec = importlib.util.spec_from_file_location("_bvl_313", bvl)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert "TARGET_PORT" in mod.KNOWN_TOKENS
+
+    # every Class A fill-in, single-brace AND double-brace source form, must come out as a resolver token
+    expected = {
+        "{url}": "{{TARGET_URL}}", "{host}": "{{TARGET_HOST}}", "{hostname}": "{{TARGET_HOST}}",
+        "{ip}": "{{TARGET_HOST}}", "{ip_address}": "{{TARGET_HOST}}", "{port}": "{{TARGET_PORT}}",
+        "{domain}": "{{DOMAIN}}", "{company_name}": "{{COMPANY_NAME}}", "{company}": "{{COMPANY_NAME}}",
+        "{customer}": "{{COMPANY_NAME}}", "{organization}": "{{COMPANY_NAME}}",
+    }
+    for ph, tok in expected.items():
+        inner = ph.strip("{}")
+        out = mod.normalize_braces(f"the {ph} thing and {{{{{inner}}}}} too")
+        assert ph not in out, f"single-brace {ph} survived builder: {out}"
+        assert out == f"the {tok} thing and {tok} too", out
+
+    # boundary-safe: {ip} must not match inside {ip_address}
+    assert mod.normalize_braces("a {ip} b {ip_address} c") == "a {{TARGET_HOST}} b {{TARGET_HOST}} c"
+    # a literal {{TARGET_PORT}} in the source survives as a resolver token (not downgraded to {target_port})
+    assert mod.normalize_braces("p {{TARGET_PORT}} q") == "p {{TARGET_PORT}} q"
+
+
+def test_builder_and_migration_share_one_class_a_map():
+    """ext#313 single-source-of-truth: the builder and the migration load the SAME Class A map, so they
+    can never drift (the bug this guards is two hand-maintained copies going out of sync)."""
+    import importlib.util
+    from pathlib import Path
+
+    canon = Path(__file__).parent.parent / "scribble" / "seed" / "class_a_tokens.py"
+    spec = importlib.util.spec_from_file_location("_ca_313", canon)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bvl = Path(__file__).parent.parent.parent / "scripts" / "build_vuln_library.py"
+    bspec = importlib.util.spec_from_file_location("_bvl_map_313", bvl)
+    bmod = importlib.util.module_from_spec(bspec)
+    bspec.loader.exec_module(bmod)
+
+    from scribble.seed.class_a_tokens import CLASS_A_RESOLVER
+    assert bmod._CLASS_A_RESOLVER == CLASS_A_RESOLVER == mod.CLASS_A_RESOLVER
 
 
 def test_assessment_bucket_checklists_seed(session_factory):

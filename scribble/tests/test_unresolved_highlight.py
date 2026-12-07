@@ -106,6 +106,18 @@ def test_html_resolved_value_is_not_highlighted():
     assert "unresolved-var" not in html
 
 
+def test_html_variable_value_is_escaped_not_live_markup():
+    """ext#313 C2: a resolver token now carries attacker-influenceable scan values (a crafted
+    ``target_host``). ``render_block`` must html-escape the variable-node value, so a payload renders as
+    inert text, not live markup. Pins render_html.py:87 (the ``escape(value)`` on the VARIABLE branch)."""
+    payload = '<img src=x onerror=alert(1)>'
+    doc = _para({"type": schema.VARIABLE, "attrs": {"key": "TARGET_HOST"}})
+    html = render_block(doc, resolve_var=lambda _k: payload)
+    # the ``<`` is escaped, so no live <img> element is emitted — the payload is inert text
+    assert "<img src=x" not in html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+
+
 # --------------------------------------------------------------------------- DOCX rendering
 
 
