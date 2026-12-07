@@ -13,7 +13,9 @@ Real backends:
 OUTSIDE this instance is ``confirm``-tier and is never agent-autonomous. Read/inventory verbs are
 ``direct``. The host RESOLVES a verb's tier and fails closed: an unclassified verb is ``confirm``.
 
-Credentials come from environment variables (see each class's docstring for the exact names).
+Credentials come from the host settings seam first (``secrets=`` on the factory, filled from
+``extras['extension_setting']``) and fall back to environment variables for standalone/dev. See each
+class's docstring for the exact names. A secret never lands in a row or an audit detail.
 """
 
 from __future__ import annotations
@@ -34,6 +36,8 @@ try:
     _LIBCLOUD_COMPUTE = True
 except ImportError:
     _LIBCLOUD_COMPUTE = False
+    _lc_compute_driver = None  # patched in tests when libcloud is absent
+    _LC_Compute = None
 
 try:
     from libcloud.dns.providers import get_driver as _lc_dns_driver
@@ -71,7 +75,8 @@ class ComputeDriver(ABC):
     def list_nodes(self) -> list[NodeInfo]: ...
     @abstractmethod
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
-                    ssh_key_ids: list[str] | None = None) -> NodeInfo: ...
+                    ssh_key_ids: list[str] | None = None, image: str | None = None,
+                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo: ...
     @abstractmethod
     def destroy_node(self, provider_ref: str) -> bool: ...
     @abstractmethod
@@ -126,11 +131,20 @@ class NullCompute(ComputeDriver):
     def list_nodes(self) -> list[NodeInfo]:
         return list(self._nodes.values())
 
+    # Last rendered user_data and last applied firewall, kept in memory so a test can assert the
+    # provision path handed cloud-init and the default rule set through. Never persisted.
+    last_user_data: str | None = None
+    last_tags: list[str] = field(default_factory=list)
+    last_firewall: dict = field(default_factory=dict)
+
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
-                    ssh_key_ids: list[str] | None = None) -> NodeInfo:
+                    ssh_key_ids: list[str] | None = None, image: str | None = None,
+                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
         ref = f"null-{uuid.uuid4().hex[:12]}"
         info = NodeInfo(provider_ref=ref, name=name, ip="203.0.113.10", state="active")
         self._nodes[ref] = info
+        self.last_user_data = user_data
+        self.last_tags = list(tags or [])
         return info
 
     def destroy_node(self, provider_ref: str) -> bool:
@@ -160,7 +174,9 @@ class NullCompute(ComputeDriver):
         return {"id": key_id, "name": name}
 
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict:
-        return {"provider_ref": provider_ref, "rules_applied": len(rules)}
+        applied = {"provider_ref": provider_ref, "rules_applied": len(rules), "rules": list(rules)}
+        self.last_firewall = applied
+        return applied
 
 
 @dataclass
@@ -249,8 +265,11 @@ class IncusCompute(ComputeDriver):
         return nodes
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
-                    ssh_key_ids: list[str] | None = None) -> NodeInfo:
-        body = {"name": name, "source": {"type": "image", "alias": "ubuntu/22.04"}}
+                    ssh_key_ids: list[str] | None = None, image: str | None = None,
+                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
+        body = {"name": name, "source": {"type": "image", "alias": image or "ubuntu/22.04"}}
+        if user_data:
+            body["config"] = {"user.user-data": user_data}
         resp = self._req("POST", "/1.0/instances", body)
         if resp.get("type") == "async":
             self._wait_op(resp["operation"])
@@ -301,22 +320,36 @@ _LC_PROVIDER_MAP = {
 # Azure: KEY=tenant_id, SECRET=subscription_id (plus REGISTRAR_AZURE_APP_ID / _APP_SECRET)
 
 
+def _provider_secret(provider: str, field_name: str, secrets: dict | None) -> str:
+    """One provider credential. Host seam first (``secrets``), env fallback for standalone/dev.
+
+    ``secrets`` keys match the ``[[settings]]`` keys: ``<provider>_key``, ``<provider>_secret``,
+    ``<provider>_region``. An empty host value falls through to the env var so a mounted install
+    with the setting unset still works the way a standalone one does.
+    """
+    key = f"{provider}_{field_name}"
+    if secrets and secrets.get(key):
+        return str(secrets[key])
+    return os.environ.get(f"REGISTRAR_{provider.upper()}_{field_name.upper()}", "")
+
+
 class LibcloudCompute(ComputeDriver):
     """apache-libcloud compute driver (DigitalOcean, Vultr, AWS EC2, Azure ARM).
 
     Requires the ``providers`` extra (``pip install registrar[providers]``).
-    Env: REGISTRAR_<PROVIDER>_KEY, REGISTRAR_<PROVIDER>_SECRET, REGISTRAR_<PROVIDER>_REGION
+    Credentials: the host settings seam (``secrets=``) first, then
+    REGISTRAR_<PROVIDER>_KEY / _SECRET / _REGION for standalone.
     """
 
-    def __init__(self, provider: str):
+    def __init__(self, provider: str, secrets: dict | None = None):
         if not _LIBCLOUD_COMPUTE:
             raise RuntimeError("apache-libcloud not installed; pip install registrar[providers]")
         lc_name = _LC_PROVIDER_MAP.get(provider)
         if lc_name is None:
             raise ValueError(f"unsupported libcloud provider: {provider!r}")
-        key = os.environ.get(f"REGISTRAR_{provider.upper()}_KEY", "")
-        secret = os.environ.get(f"REGISTRAR_{provider.upper()}_SECRET", "")
-        region = os.environ.get(f"REGISTRAR_{provider.upper()}_REGION", "nyc1")
+        key = _provider_secret(provider, "key", secrets)
+        secret = _provider_secret(provider, "secret", secrets)
+        region = _provider_secret(provider, "region", secrets) or "nyc1"
         cls = _lc_compute_driver(getattr(_LC_Compute, lc_name))
         kw: dict = {}
         if provider == "aws":
@@ -343,17 +376,32 @@ class LibcloudCompute(ComputeDriver):
         return [self._to_info(n) for n in self._driver.list_nodes()]
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
-                    ssh_key_ids: list[str] | None = None) -> NodeInfo:
+                    ssh_key_ids: list[str] | None = None, image: str | None = None,
+                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
         sizes = {s.id: s for s in self._driver.list_sizes()}
         locations = {loc.id: loc for loc in self._driver.list_locations()}
         sz = sizes.get(size) or next(iter(sizes.values()))
         loc = locations.get(region) or next(iter(locations.values()))
         images = self._driver.list_images()
+        if image:
+            img = next((i for i in images if i.id == image or image.lower() in i.name.lower()), None)
+        else:
+            img = None
         # prefer ubuntu 22.04; fallback to first available
-        img = next((i for i in images if "ubuntu" in i.name.lower() and "22" in i.name), None) or images[0]
+        img = img or next(
+            (i for i in images if "ubuntu" in i.name.lower() and "22" in i.name), None
+        ) or images[0]
         kw: dict = {}
         if ssh_key_ids:
             kw["ex_ssh_key_ids"] = ssh_key_ids
+        if user_data:
+            # DigitalOcean takes ex_user_data; EC2 takes ex_userdata. Pass the one the driver has.
+            if self._provider == "aws":
+                kw["ex_userdata"] = user_data
+            else:
+                kw["ex_user_data"] = user_data
+        if tags:
+            kw["ex_tags"] = list(tags)
         node = self._driver.create_node(name=name, size=sz, image=img, location=loc, **kw)
         return self._to_info(node)
 
@@ -386,12 +434,55 @@ class LibcloudCompute(ComputeDriver):
         raise NotImplementedError(f"SSH key upload not supported for provider {self._provider!r}")
 
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict:
-        # Each provider exposes different firewall APIs; DO uses ex_create_firewall, EC2 uses security groups.
-        # ponytail: provider-specific firewall is the upgrade path; this surfaces the intent.
-        raise NotImplementedError(
-            f"set_firewall_rules not yet implemented for {self._provider!r}; "
-            "apply rules manually via the provider console or CLI"
-        )
+        """Apply an engagement firewall.
+
+        ``provider_ref`` is the engagement tag (``eng-<id>``), not a droplet id: DigitalOcean
+        firewalls attach by tag, so one update covers every droplet the engagement owns. EC2
+        security groups stay unimplemented until phase 4.
+        """
+        if self._provider != "digitalocean":
+            raise NotImplementedError(
+                f"set_firewall_rules not yet implemented for {self._provider!r}"
+            )
+        return apply_do_firewall(self._driver, tag=provider_ref, rules=rules)
+
+
+def _do_inbound(rules: list[dict]) -> list[dict]:
+    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects."""
+    inbound = []
+    for rule in rules:
+        if rule.get("direction", "inbound") != "inbound":
+            continue
+        inbound.append({
+            "protocol": rule.get("protocol", "tcp"),
+            "ports": str(rule.get("port", "")),
+            "sources": {"addresses": [rule.get("source", "0.0.0.0/0")]},
+        })
+    return inbound
+
+
+def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
+    """Create or update the one DigitalOcean firewall bound to ``tag``.
+
+    The firewall is named ``registrar-<tag>``. A later edit finds it and updates it in place, so the
+    change reaches every droplet carrying the tag at once. Egress is left at the provider default
+    (allow). Only inbound rules are written.
+    """
+    name = f"registrar-{tag}"[:255]
+    inbound = _do_inbound(rules)
+    existing = None
+    if hasattr(driver, "ex_list_firewalls"):
+        for fw in driver.ex_list_firewalls():
+            if getattr(fw, "name", None) == name:
+                existing = fw
+                break
+    if existing is not None and hasattr(driver, "ex_update_firewall"):
+        driver.ex_update_firewall(existing, inbound_rules=inbound)
+        return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": True}
+    if hasattr(driver, "ex_create_firewall"):
+        driver.ex_create_firewall(name, inbound_rules=inbound, tags=[tag])
+        return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": False}
+    raise NotImplementedError("this libcloud build has no DigitalOcean firewall methods")
 
 
 # ── libcloud-backed DNS (DigitalOcean, GoDaddy, Namecheap) ──────────────────────────────────────────
@@ -519,15 +610,21 @@ _COMPUTE: dict[str, type[ComputeDriver]] = {"null": NullCompute, "incus": IncusC
 _DNS: dict[str, type[DnsDriver]] = {"null": NullDns, "namecom": NameComDns}
 _SMS: dict[str, type[SmsDriver]] = {"null": NullSms}
 
-# Register libcloud-backed providers (present only when providers extra is installed).
-for _p in ("digitalocean", "vultr", "aws", "azure"):
-    _COMPUTE[_p] = lambda p=_p: LibcloudCompute(p)  # type: ignore[assignment]
+# Libcloud compute providers are resolved in get_compute so the host secrets dict can be threaded
+# in. They are intentionally NOT in _COMPUTE (a zero-arg factory cannot carry a secret).
 for _p in ("godaddy", "namecheap"):
     _DNS[_p] = lambda p=_p: LibcloudDns(p)  # type: ignore[assignment]
 _DNS["digitalocean"] = lambda: LibcloudDns("digitalocean")  # type: ignore[assignment]
 
 
-def get_compute(provider: str = "null") -> ComputeDriver:
+def get_compute(provider: str = "null", secrets: dict | None = None) -> ComputeDriver:
+    """Resolve a compute driver. ``secrets`` (host settings) is forwarded to drivers that take it.
+
+    The null and incus backends ignore it. A libcloud backend reads its token from ``secrets`` first
+    and falls back to the environment.
+    """
+    if provider in _LC_PROVIDER_MAP:
+        return LibcloudCompute(provider, secrets=secrets)
     fac = _COMPUTE.get(provider, NullCompute)
     return fac() if callable(fac) else fac()
 

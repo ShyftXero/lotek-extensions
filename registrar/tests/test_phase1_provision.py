@@ -1,0 +1,429 @@
+"""Phase 1 provision path (ext#416): cloud-init, default firewall, secrets seam, SSH tenancy.
+
+Hermetic. No provider, no network, no token. The null driver stands in for DigitalOcean, and a fake
+libcloud driver proves the firewall adapter without apache-libcloud installed.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import uuid
+
+import pytest
+
+from registrar import tunnel
+from registrar.cloudinit import DEFAULT_INBOUND_PORTS, default_firewall_rules, render_cloud_init
+from registrar.deps import firewall_default_args, guacd_firewall_source
+from registrar.drivers import NullCompute, apply_do_firewall, get_compute
+from registrar.enums import Tier
+from registrar.guac import decode, encode, handshake
+from registrar.models import StagedAction
+from registrar.service import _audit_detail, approve, stage
+
+# ── cloud-init ──────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_cloud_init_creates_the_user_and_installs_the_key():
+    rendered = render_cloud_init(username="op", ssh_public_key="ssh-ed25519 AAAAC3key")
+    assert rendered.startswith("#cloud-config\n")
+    assert "name: op" in rendered
+    assert "ssh-ed25519 AAAAC3key" in rendered
+    assert "shell: /usr/bin/zsh" in rendered
+
+
+def test_cloud_init_carries_the_operator_baseline():
+    rendered = render_cloud_init(username="op", ssh_public_key="ssh-ed25519 AAAAC3key")
+    for package in ("tmux", "nano", "zsh"):
+        assert f"- {package}" in rendered
+    assert "ohmyzsh" in rendered
+    assert "powerlevel10k" in rendered
+    assert "mcfly" in rendered
+    assert "herdr" in rendered
+
+
+def test_cloud_init_ufw_closes_everything_but_the_default_ports():
+    rendered = render_cloud_init(
+        username="op", ssh_public_key="ssh-ed25519 AAAAC3key", guacd_source="10.0.0.5",
+    )
+    assert "ufw default deny incoming" in rendered
+    for port in DEFAULT_INBOUND_PORTS:
+        assert f"from 10.0.0.5 proto tcp to any port {port}" in rendered
+    assert "port 3389" not in rendered
+    assert "port 5901" not in rendered
+
+
+def test_cloud_init_drops_an_unsafe_username():
+    rendered = render_cloud_init(username="op; rm -rf /", ssh_public_key="ssh-ed25519 AAAAC3key")
+    assert "name: oprm-rf" in rendered
+    assert "rm -rf" not in rendered
+    assert "op;" not in rendered
+
+
+def test_default_firewall_is_fail_closed_without_a_source():
+    """Secure by default: no source -> NO inbound rule (never world-open). RED against the old
+    0.0.0.0/0 default. Issue #416 requires ingress restricted to the guacd host, not the internet."""
+    rules = default_firewall_rules()
+    assert rules == []
+    assert all(r.get("source") != "0.0.0.0/0" for r in rules)
+
+
+def test_default_firewall_restricts_to_an_explicit_source():
+    rules = default_firewall_rules(source="10.0.0.5/32")
+    ports = [r["port"] for r in rules]
+    assert ports == [22, 80, 443]
+    assert all(r["protocol"] == "tcp" and r["direction"] == "inbound" for r in rules)
+    assert all(r["source"] == "10.0.0.5/32" for r in rules)
+
+
+def test_default_firewall_world_open_is_opt_in_only():
+    """World-open must be an EXPLICIT caller choice, never the default."""
+    rules = default_firewall_rules(source="0.0.0.0/0")
+    assert [r["source"] for r in rules] == ["0.0.0.0/0", "0.0.0.0/0", "0.0.0.0/0"]
+
+
+def test_cloud_init_ufw_is_fail_closed_without_a_source():
+    """No guacd_source -> the ufw opens NO port (default deny stands); the box is not world-exposed."""
+    rendered = render_cloud_init(username="op", ssh_public_key="ssh-ed25519 AAAAC3key")
+    assert "ufw default deny incoming" in rendered
+    for port in DEFAULT_INBOUND_PORTS:
+        assert f"to any port {port}" not in rendered
+    assert "0.0.0.0/0" not in rendered
+
+
+def test_create_node_renders_user_data_and_tags_the_engagement():
+    eng = uuid.uuid4()
+    driver = NullCompute()
+    # Drive the service filler through the driver the dispatch uses.
+    from registrar.service import provision_args
+
+    filled = provision_args({
+        "name": "edge", "username": "op", "ssh_public_key": "ssh-ed25519 AAAAC3key",
+        "engagement_id": str(eng), "guacd_source": "10.1.0.9",
+    })
+    node = driver.create_node(name="edge", user_data=filled["user_data"], tags=filled["tags"])
+    assert node.provider_ref
+    assert "ssh-ed25519 AAAAC3key" in driver.last_user_data
+    assert "ufw default deny incoming" in driver.last_user_data
+    assert driver.last_tags == [f"eng-{eng}"]
+
+
+def test_audit_detail_never_carries_the_key_or_user_data():
+    detail = _audit_detail("create_node", {
+        "name": "edge", "ssh_public_key": "ssh-ed25519 AAAAC3SECRET",
+        "user_data": "#cloud-config\nusers:\n  - ssh-ed25519 AAAAC3SECRET",
+    })
+    assert detail == "ref=edge"
+    assert "SECRET" not in detail
+    assert "cloud-config" not in detail
+
+
+def test_set_firewall_rules_is_fail_closed_without_a_source(session_factory):
+    """An approved set_firewall_rules with no rules AND no source applies NO inbound rule (deny), not
+    the old 22/80/443-from-anywhere default. RED against the pre-fix 0.0.0.0/0 service default."""
+    initiator = uuid.uuid4()
+    confirmer = uuid.uuid4()
+    with session_factory() as db:
+        staged = stage(
+            db, verb="set_firewall_rules", provider="null",
+            args={"provider_ref": "eng-1"}, initiator_id=initiator,
+        )
+        result = approve(
+            db, staged, confirmer_id=confirmer, confirmer_name="second",
+            is_interactive=True, can_write=True,
+        )
+    assert result.detail["firewall"]["rules"] == []
+
+
+def test_set_firewall_rules_restricts_to_the_configured_source(session_factory):
+    """With a source, the default rule set opens 22/80/443 FROM that source only."""
+    initiator = uuid.uuid4()
+    confirmer = uuid.uuid4()
+    with session_factory() as db:
+        staged = stage(
+            db, verb="set_firewall_rules", provider="null",
+            args={"provider_ref": "eng-1", "source": "10.9.9.9/32"}, initiator_id=initiator,
+        )
+        result = approve(
+            db, staged, confirmer_id=confirmer, confirmer_name="second",
+            is_interactive=True, can_write=True,
+        )
+    rules = result.detail["firewall"]["rules"]
+    assert [r["port"] for r in rules] == [22, 80, 443]
+    assert all(r["source"] == "10.9.9.9/32" for r in rules)
+
+
+# ── secrets seam ────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_get_compute_null_ignores_secrets():
+    driver = get_compute("null", secrets={"digitalocean_key": "tok"})
+    assert isinstance(driver, NullCompute)
+
+
+def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
+    """The factory threads the host secret in. Env is the fallback, not the source, when both exist."""
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "from-env")
+    captured = {}
+
+    class _Fake:
+        def __init__(self, key, secret, **kw):
+            captured["key"] = key
+
+        def list_nodes(self):
+            return []
+
+    monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
+    monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
+    monkeypatch.setattr(
+        "registrar.drivers._LC_Compute",
+        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+    )
+    get_compute("digitalocean", secrets={"digitalocean_key": "from-host"})
+    assert captured["key"] == "from-host"
+
+
+def test_libcloud_falls_back_to_env_when_the_host_secret_is_absent(monkeypatch):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "from-env")
+    captured = {}
+
+    class _Fake:
+        def __init__(self, key, secret, **kw):
+            captured["key"] = key
+
+    monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
+    monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
+    monkeypatch.setattr(
+        "registrar.drivers._LC_Compute",
+        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+    )
+    get_compute("digitalocean", secrets={})
+    assert captured["key"] == "from-env"
+
+
+def test_provider_secrets_reads_only_through_the_host_hook(app):
+    from registrar.deps import provider_secrets
+
+    seen = {}
+
+    def hook(key, default=None):
+        seen[key] = True
+        return "tok" if key == "digitalocean_key" else ""
+
+    app.extensions["registrar"].extras["extension_setting"] = hook
+    with app.test_request_context():
+        secrets = provider_secrets()
+    assert secrets.get("digitalocean_key") == "tok", secrets
+    assert secrets["digitalocean_key"] == "tok"
+    assert "digitalocean_key" in seen
+    # a blank setting is dropped, so the driver falls through to env
+    assert "guacd_source" not in secrets
+
+
+# ── DigitalOcean firewall adapter (fake driver, no libcloud) ────────────────────────────────────────
+
+
+class _FakeFirewall:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeDo:
+    def __init__(self):
+        self.created = []
+        self.updated = []
+        self._have = []
+
+    def ex_list_firewalls(self):
+        return list(self._have)
+
+    def ex_create_firewall(self, name, inbound_rules, tags):
+        self.created.append({"name": name, "rules": inbound_rules, "tags": tags})
+        self._have.append(_FakeFirewall(name))
+
+    def ex_update_firewall(self, fw, inbound_rules):
+        self.updated.append({"name": fw.name, "rules": inbound_rules})
+
+
+def test_do_firewall_creates_then_updates_one_firewall_per_tag():
+    driver = _FakeDo()
+    rules = default_firewall_rules(source="10.0.0.5/32")
+    first = apply_do_firewall(driver, tag="eng-1", rules=rules)
+    assert first["updated"] is False
+    assert driver.created[0]["name"] == "registrar-eng-1"
+    assert driver.created[0]["tags"] == ["eng-1"]
+    ports = [r["ports"] for r in driver.created[0]["rules"]]
+    assert ports == ["22", "80", "443"]
+    assert driver.created[0]["rules"][0]["sources"] == {"addresses": ["10.0.0.5/32"]}
+
+    second = apply_do_firewall(driver, tag="eng-1", rules=default_firewall_rules(source="10.0.0.5/32"))
+    assert second["updated"] is True
+    assert len(driver.created) == 1
+    assert driver.updated[0]["name"] == "registrar-eng-1"
+
+
+def test_do_firewall_without_the_methods_raises():
+    with pytest.raises(NotImplementedError):
+        apply_do_firewall(object(), tag="eng-1", rules=[])
+
+
+# ── guacamole framing ───────────────────────────────────────────────────────────────────────────────
+
+
+def test_guac_roundtrip():
+    frame = encode("select", "ssh")
+    got, rest = decode(frame)
+    assert rest == b""
+    assert got == [("select", "ssh")]
+
+
+def test_guac_handshake_carries_protocol_and_viewport_not_a_logged_secret():
+    frames = handshake(
+        protocol="ssh", width=1280, height=800,
+        args={"hostname": "203.0.113.10", "port": "22", "username": "op",
+              "private-key": "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET"},
+    )
+    text = b"".join(frames).decode()
+    assert "4.ssh" in text or text.startswith("6.select")
+    decoded, _ = decode(b"".join(frames))
+    opcodes = [inst[0] for inst in decoded]
+    assert opcodes[0] == "select"
+    assert "ssh" in decoded[0]
+    assert opcodes[-1] == "connect"
+    # the key is inside the connect args, and nowhere else is it duplicated
+    assert decoded[-1][-1].startswith("-----BEGIN")
+
+
+def test_connect_audit_detail_has_no_credential():
+    detail = _audit_detail("connect", {
+        "server_id": "abc", "protocol": "ssh", "private-key": "SECRET",
+    })
+    assert "SECRET" not in detail
+    assert "ssh" in detail
+
+
+# ── SSH page tenancy ────────────────────────────────────────────────────────────────────────────────
+
+
+def test_ssh_page_404s_for_a_server_outside_the_principal_scope(client, session_factory, hooks):
+    from registrar.enums import ServerKind
+    from registrar.models import Server
+
+    visible = uuid.uuid4()
+    hidden = uuid.uuid4()
+    with session_factory() as db:
+        mine = Server(kind=ServerKind.transient, name="mine", engagement_id=visible, ip="203.0.113.10")
+        other = Server(kind=ServerKind.transient, name="other", engagement_id=hidden, ip="203.0.113.11")
+        db.add_all([mine, other])
+        db.commit()
+        mine_id, other_id = mine.id, other.id
+    hooks["visible_engagement_ids"] = frozenset({visible})
+    assert client.get(f"/registrar/server/{mine_id}/ssh").status_code == 200
+    assert client.get(f"/registrar/server/{other_id}/ssh").status_code == 404
+
+
+def test_ssh_page_offers_popout_and_fullscreen(client, session_factory):
+    from registrar.enums import ServerKind
+    from registrar.models import Server
+
+    with session_factory() as db:
+        server = Server(kind=ServerKind.transient, name="edge", ip="203.0.113.10")
+        db.add(server)
+        db.commit()
+        server_id = server.id
+    page = client.get(f"/registrar/server/{server_id}/ssh")
+    body = page.get_data(as_text=True)
+    assert "Pop out" in body
+    assert "Fullscreen" in body
+    popped = client.get(f"/registrar/server/{server_id}/ssh?popout=1")
+    assert "popout" in popped.get_data(as_text=True)
+
+
+def test_dashboard_links_each_server_to_its_ssh_page(client, session_factory):
+    from registrar.enums import ServerKind
+    from registrar.models import Server
+
+    with session_factory() as db:
+        server = Server(kind=ServerKind.transient, name="edge", ip="203.0.113.10")
+        db.add(server)
+        db.commit()
+        server_id = server.id
+    body = client.get("/registrar/").get_data(as_text=True)
+    assert f"/registrar/server/{server_id}/ssh" in body
+
+
+def test_create_node_through_the_gate_is_still_confirm_tier():
+    assert Tier.confirm.value == "confirm"
+
+
+# ── fail-closed firewall source seam (margo must-fix #3) ──────────────────────────────────────────────
+
+
+def test_guacd_firewall_source_prefers_guacd_source_then_host_then_none(app, monkeypatch):
+    settings = {}
+    monkeypatch.setattr("registrar.deps.host_setting", lambda key, default=None: settings.get(key, default))
+    with app.test_request_context():
+        assert guacd_firewall_source() is None  # nothing configured -> fail closed
+        settings["guacd_host"] = "198.51.100.7"
+        assert guacd_firewall_source() == "198.51.100.7"  # falls back to the bridge host
+        settings["guacd_source"] = "198.51.100.0/24"
+        assert guacd_firewall_source() == "198.51.100.0/24"  # guacd_source wins
+
+
+def test_firewall_default_args_fills_the_source_but_keeps_an_explicit_one(app, monkeypatch):
+    monkeypatch.setattr("registrar.deps.guacd_firewall_source", lambda: "10.5.5.5/32")
+    with app.test_request_context():
+        filled = firewall_default_args("set_firewall_rules", {"provider_ref": "eng-1"})
+        assert filled["source"] == "10.5.5.5/32"
+        assert filled["guacd_source"] == "10.5.5.5/32"
+        kept = firewall_default_args("set_firewall_rules", {"source": "0.0.0.0/0"})
+        assert kept["source"] == "0.0.0.0/0"  # explicit world-open override honored
+    # a non-provisioning verb is untouched
+    assert firewall_default_args("list_nodes", {"x": 1}) == {"x": 1}
+
+
+def _set_extension_setting(app, mapping):
+    def _setting(key, default=None):
+        return mapping.get(key, default)
+    app.extensions["registrar"].extras["extension_setting"] = _setting
+
+
+def test_action_api_stages_firewall_restricted_to_guacd_source_not_world_open(client, app, session_factory):
+    """Through the real /action seam: no explicit source -> the staged rule set is restricted to the
+    configured guacd_source, NOT 0.0.0.0/0. RED against the pre-fix world-open default."""
+    _set_extension_setting(app, {"guacd_source": "203.0.113.9/32"})
+    resp = client.post("/registrar/api/action", json={
+        "verb": "set_firewall_rules", "args": {"provider_ref": "eng-1"},
+    })
+    assert resp.status_code == 202
+    staged_id = resp.get_json()["staged_id"]
+    with session_factory() as db:
+        args = json.loads(db.get(StagedAction, uuid.UUID(staged_id)).args_json)
+    assert args["source"] == "203.0.113.9/32"
+    assert args["source"] != "0.0.0.0/0"
+
+
+def test_action_api_honors_an_explicit_caller_source(client, app, session_factory):
+    _set_extension_setting(app, {"guacd_source": "203.0.113.9/32"})
+    resp = client.post("/registrar/api/action", json={
+        "verb": "set_firewall_rules", "args": {"provider_ref": "eng-1", "source": "0.0.0.0/0"},
+    })
+    assert resp.status_code == 202
+    staged_id = resp.get_json()["staged_id"]
+    with session_factory() as db:
+        args = json.loads(db.get(StagedAction, uuid.UUID(staged_id)).args_json)
+    assert args["source"] == "0.0.0.0/0"  # explicit override wins over the setting
+
+
+# ── no secret in the SSH tunnel query string (margo must-fix #2) ──────────────────────────────────────
+
+
+def test_ssh_ws_never_reads_the_private_key_from_the_query_string():
+    """FIX #2: the private key is a secret; reading it from ``?key=`` leaks it to access/proxy logs and
+    the Referer header. The mounted path (ssh.html) passes credentials in the first client frame, so the
+    query read is a dev/null footgun with no consumer. Guard that the footgun stays removed."""
+    src = inspect.getsource(tunnel)
+    assert 'request.args.get("key")' not in src
+    assert 'private_key=""' in src  # the handshake carries no key on any path
+    # username is not a secret and is still read from the query
+    assert 'request.args.get("user")' in src

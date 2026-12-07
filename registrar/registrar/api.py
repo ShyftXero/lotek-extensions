@@ -17,12 +17,14 @@ from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
+    firewall_default_args,
     get_config,
     host_audit,
     host_can_operate_on,
     host_can_write,
     host_is_interactive,
     host_visible_engagement_ids,
+    provider_secrets,
     resolve_staged_engagement,
 )
 from registrar.enums import Tier
@@ -95,6 +97,7 @@ def action():
         abort(400, "verb is required")
     provider = str(body.get("provider") or "null")
     args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    args = firewall_default_args(verb, args)  # fail-closed firewall source default (never world-open)
     cfg = get_config()
     with cfg.session_factory() as db:
         if tier_of(verb) is Tier.confirm:
@@ -147,7 +150,8 @@ def approve_staged(staged_id: uuid.UUID):
             result = approve(db, staged, confirmer_id=current_actor_id(),
                              confirmer_name=current_actor_username(),
                              is_interactive=host_is_interactive(), can_write=host_can_write(),
-                             can_operate_on=host_can_operate_on, host_audit=host_audit())
+                             can_operate_on=host_can_operate_on, host_audit=host_audit(),
+                             secrets=provider_secrets())
         except ApprovalDenied as e:
             abort(403, str(e))
         except ConfirmationRequired as e:
