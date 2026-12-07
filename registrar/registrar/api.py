@@ -17,6 +17,7 @@ from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
+    firewall_default_args,
     get_config,
     host_audit,
     host_can_operate_on,
@@ -96,6 +97,7 @@ def action():
         abort(400, "verb is required")
     provider = str(body.get("provider") or "null")
     args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    args = firewall_default_args(verb, args)  # fail-closed firewall source default (never world-open)
     cfg = get_config()
     with cfg.session_factory() as db:
         if tier_of(verb) is Tier.confirm:

@@ -191,6 +191,39 @@ def host_setting(key: str, default=None):
     return default if value is None else value
 
 
+# Verbs whose default inbound firewall source is filled from settings when the caller omits it.
+_FIREWALL_DEFAULT_VERBS = ("create_node", "set_firewall_rules")
+
+
+def guacd_firewall_source() -> str | None:
+    """The source new-box ingress is restricted to BY DEFAULT: the configured ``guacd_source``, else
+    the ``guacd_host`` the SSH bridge already reaches, else ``None``.
+
+    Never world-open. ``None`` tells the service to emit NO open inbound rule (fail closed), so a box is
+    world-exposed only when a caller passes ``source``/``guacd_source`` explicitly (including 0.0.0.0/0).
+    """
+    for key in ("guacd_source", "guacd_host"):
+        value = str(host_setting(key, "") or "").strip()
+        if value:
+            return value
+    return None
+
+
+def firewall_default_args(verb: str, args: dict) -> dict:
+    """Fill the default firewall source for a provisioning verb from settings, when the caller omitted it.
+
+    An explicit caller value (``source`` or ``guacd_source``, including ``0.0.0.0/0``) is preserved. When
+    neither is set and no setting is configured, both resolve to ``None`` and the service fails closed.
+    """
+    if verb not in _FIREWALL_DEFAULT_VERBS:
+        return args
+    out = dict(args)
+    source = guacd_firewall_source()
+    out.setdefault("source", source)
+    out.setdefault("guacd_source", source)
+    return out
+
+
 def provider_secrets() -> dict:
     """The provider credential bundle for the driver factory. Empty when unset (env fallback then).
 

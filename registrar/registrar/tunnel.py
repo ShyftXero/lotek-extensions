@@ -105,11 +105,12 @@ def register_ws(app, url_prefix: str) -> None:
                 ws.close()
                 return
             username = request.args.get("user") or "operator"
-            private_key = request.args.get("key") or ""
-            # The private key arrives on the query only for the null/dev path. A mounted host passes
-            # it through the first client frame instead; either way it stays in this local.
+            # The private key is NEVER read from the query string: a secret there leaks to access and
+            # proxy logs and the Referer header. The mounted host (ssh.html) passes credentials through
+            # the first client frame, forwarded raw to guacd in the loop below. The handshake carries no
+            # key, so the connect is secret-free on every path.
             args = ssh_connect_args(
-                hostname=server.ip, port=22, username=username, private_key=private_key,
+                hostname=server.ip, port=22, username=username, private_key="",
             )
             _audit_connect(db, server_id=server_id, protocol="ssh", result="open")
             db.commit()

@@ -32,15 +32,17 @@ def render_cloud_init(
 ) -> str:
     """Render one ``#cloud-config`` document for a Linux image.
 
-    ``guacd_source`` (a host or CIDR) restricts ufw allows to that source. None allows the default
-    ports from anywhere: the provider firewall is the real restriction, ufw is defense in depth.
+    ``guacd_source`` (a host or CIDR) restricts ufw allows to that source. ``None`` is FAIL CLOSED: no
+    inbound allow is written, the ``default deny incoming`` stands, and the box is reachable only once a
+    source is configured or passed. ufw is defense in depth; the provider firewall is the real gate.
     """
     user = _safe_token(username) or "operator"
     key = (ssh_public_key or "").strip()
     packages = list(dict.fromkeys([*BASELINE_PACKAGES, *(extra_packages or [])]))
-    allow_from = f" from {guacd_source}" if guacd_source else ""
     ufw_cmds = ["ufw --force reset", "ufw default deny incoming", "ufw default allow outgoing"]
-    ufw_cmds += [f"ufw allow{allow_from} proto tcp to any port {port}" for port in inbound_ports]
+    if guacd_source:
+        ufw_cmds += [f"ufw allow from {guacd_source} proto tcp to any port {port}" for port in inbound_ports]
+    # else: fail closed. No world-open allow; an unset source never opens the box to the internet.
     ufw_cmds.append("ufw --force enable")
 
     runcmd = [
@@ -102,13 +104,16 @@ def render_cloud_init(
     return "\n".join(lines) + "\n"
 
 
-def default_firewall_rules(*, source: str = "0.0.0.0/0",
+def default_firewall_rules(*, source: str | None = None,
                            ports: tuple[int, ...] = DEFAULT_INBOUND_PORTS) -> list[dict]:
-    """The default inbound rule set every engagement firewall starts from.
+    """The default inbound rule set an engagement firewall starts from.
 
-    Closed except tcp/22, tcp/80, tcp/443. Egress is implicit (the provider default allows it; this
-    list is inbound only). Any other port is an explicit addition the caller appends.
+    FAIL CLOSED: with no ``source``, return NO inbound rules, so the provider ``default deny`` stands and
+    the box is not world-exposed. A ``source`` (a host, a CIDR, or an explicit ``0.0.0.0/0`` the caller
+    chose) opens tcp/22, tcp/80, tcp/443 FROM that source only. Any other port is a caller addition.
     """
+    if not source:
+        return []
     return [
         {"direction": "inbound", "protocol": "tcp", "port": port, "source": source}
         for port in ports

@@ -129,7 +129,9 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
         if verb == "set_firewall_rules":
             rules = args.get("rules")
             if not rules:
-                rules = default_firewall_rules(source=args.get("source", "0.0.0.0/0"))
+                # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
+                # fills `source` from the configured guacd_source; an explicit caller value is honored.
+                rules = default_firewall_rules(source=args.get("source"))
             return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
         d = get_dns(provider)

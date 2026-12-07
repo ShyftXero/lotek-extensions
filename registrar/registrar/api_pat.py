@@ -27,6 +27,7 @@ from sqlalchemy import select
 from registrar import host
 from registrar.api_schemas import ActionRequest, request_body
 from registrar.deps import (
+    firewall_default_args,
     get_config,
     host_audit,
     host_visible_engagement_ids,
@@ -98,6 +99,7 @@ def action():
         return jsonify({"error": "bad_request", "detail": "verb is required"}), 400
     provider = str(body.get("provider") or "null")
     args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    args = firewall_default_args(verb, args)  # fail-closed firewall source default (never world-open)
     with get_config().session_factory() as db:
         if tier_of(verb) is Tier.confirm:
             try:
