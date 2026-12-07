@@ -317,6 +317,117 @@ def relay_handle(params: dict | None) -> str | None:
     return None
 
 
+# ── observed connection state: which pivot SIDE the relay actually sees dialled in ──────────────
+#
+# This is a THIRD, independent fact, deliberately kept apart from the other two a surface shows:
+#   1. lifetime   = plan.effective_status (active / expired / killed): is the SESSION still alive;
+#   2. relay mode = relay_mode (container / external): HOW the rendezvous is provided;
+#   3. THIS       = observed_sides: which LEG the relay can see attached right now.
+# A live, container-backed session can still have neither leg connected, so "active" must never be read
+# as "connected". Each fact is reported on its own.
+#
+# A side is CONNECTED/DISCONNECTED only from a relay observation that NAMES that side. A bare connection
+# count cannot say WHICH leg is up (the operator's -L and the target's -R each look like one ssh session
+# on the relay), so a count-only answer leaves BOTH sides unknown. Roles are never inferred from a number.
+
+SIDE_CONNECTED = "connected"
+SIDE_DISCONNECTED = "disconnected"
+SIDE_UNKNOWN = "unknown"
+SIDES = ("operator", "target")
+
+#: An observation older than this reads as unknown, not as live truth: the relay pushes a point-in-time
+#: view, and a stale one must not be presented as "connected right now".
+STATE_MAX_AGE_SECONDS = 30.0
+
+#: Spellings a relay may use for a side's state. Anything else is unknown, never guessed.
+_SIDE_UP = frozenset({"connected"})
+_SIDE_DOWN = frozenset({"disconnected"})
+
+
+def _one_side(value) -> str:
+    """One side's raw observation -> CONNECTED / DISCONNECTED / UNKNOWN.
+
+    Only an explicit bool or a known up/down word is a verdict; a missing key, ``None`` or any other
+    value is UNKNOWN. That is what keeps an UNOBSERVED leg from being reported as down."""
+    if isinstance(value, bool):
+        return SIDE_CONNECTED if value else SIDE_DISCONNECTED
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in _SIDE_UP:
+            return SIDE_CONNECTED
+        if v in _SIDE_DOWN:
+            return SIDE_DISCONNECTED
+    return SIDE_UNKNOWN
+
+
+def _is_stale(payload: dict, *, now: datetime, max_age: float) -> bool:
+    """Reject stale or unverifiable collection times, including missing and future timestamps.
+
+    A missing timestamp gives no freshness evidence. A future timestamp is not evidence either.
+    Use the producer's collection time, never the HTTP response time."""
+    if payload.get("stale") is True:
+        return True
+    ts = payload.get("observed_at")
+    if isinstance(ts, datetime):
+        seen = ts
+    elif isinstance(ts, str) and ts:
+        try:
+            seen = datetime.fromisoformat(ts)
+        except ValueError:
+            return True
+    else:
+        return True
+    if seen.tzinfo is not None:
+        seen = seen.astimezone(UTC).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(UTC).replace(tzinfo=None)
+    age = (now - seen).total_seconds()
+    return not 0 <= age <= max_age
+
+
+def observed_sides(
+    payload, *, now: datetime | None = None, max_age: float = STATE_MAX_AGE_SECONDS
+) -> dict:
+    """The relay's observed connection state per pivot side: ``{"operator": SIDE, "target": SIDE}``.
+
+    ``payload`` is whatever the host telemetry seam (``exclusive_container_state``) returned for this
+    session. Every not-really-an-answer collapses to UNKNOWN on BOTH sides, the honest default when the
+    relay cannot be asked:
+
+    * ``None``, non-dict, unsupported, unavailable, or failed telemetry -> both UNKNOWN;
+    * a STALE observation, missing/invalid collection time, or a future timestamp -> both UNKNOWN;
+      a point-in-time view that aged out is no longer "right now";
+    * a COUNT-ONLY answer (``connected_legs`` but no named sides) -> both UNKNOWN: a number cannot say
+      WHICH leg is up, and roles are never inferred from a count.
+
+    A side reads CONNECTED/DISCONNECTED only when the relay NAMES it (``operator``/``target``, or the
+    ``*_connected`` spellings, optionally nested under ``sides``); an unnamed side stays UNKNOWN.
+    """
+    unknown = {"operator": SIDE_UNKNOWN, "target": SIDE_UNKNOWN}
+    if not isinstance(payload, dict):
+        return unknown
+    if (
+        payload.get("supported") is False
+        or payload.get("available") is False
+        or payload.get("failed") is True
+        or payload.get("error") not in (None, "")
+    ):
+        return unknown
+    now = now or now_utc()
+    if _is_stale(payload, now=now, max_age=max_age):
+        return unknown
+    sides = payload["sides"] if isinstance(payload.get("sides"), dict) else payload
+    out = {}
+    for role in SIDES:
+        if role in sides:
+            out[role] = _one_side(sides[role])
+        elif f"{role}_connected" in sides:
+            out[role] = _one_side(sides[f"{role}_connected"])
+        else:
+            out[role] = SIDE_UNKNOWN
+    return out
+
+
 def mint_session(
     db,
     prof: plan.Profile,

@@ -1,0 +1,77 @@
+{# Refresh observed sides only. Failed, missing, or aged responses become unknown.
+   DataTables can detach paged rows, so include its row nodes rather than only the visible DOM. #}
+<script>
+(function () {
+  "use strict";
+  var URL = {{ (url_for('sshim.session_state', session_id=row.id) if row is defined else url_for('sshim.sessions_state')) | tojson }};
+  var table = document.getElementById("pivot-table");
+  var expiryTimer;
+
+  function dataTable() {
+    var $ = window.jQuery;
+    return table && $ && $.fn && $.fn.dataTable && $.fn.dataTable.isDataTable(table)
+      ? $(table).DataTable() : null;
+  }
+
+  function badges(dt) {
+    if (!dt) return Array.from(document.querySelectorAll("[data-side-sid]"));
+    var result = [];
+    dt.rows().nodes().toArray().forEach(function (tr) {
+      result = result.concat(Array.from(tr.querySelectorAll("[data-side-sid]")));
+    });
+    return result;
+  }
+
+  function apply(map) {
+    var dt = dataTable();
+    var changed = false;
+    badges(dt).forEach(function (el) {
+      var record = map && map[el.dataset.sideSid];
+      var raw = record && record[el.dataset.sideRole];
+      var state = raw === "connected" || raw === "disconnected" ? raw : "unknown";
+      var label = el.querySelector(".side-label");
+      if (!label || label.textContent === state) return;
+      changed = true;
+      el.className = "side side-" + state;
+      label.textContent = state;
+      var dot = el.querySelector(".dot");
+      if (dot) dot.className = "dot " + (state === "connected" ? "dot-active" : "dot-dead");
+      var td = el.closest("td");
+      if (td) td.setAttribute("data-sort-value", state);
+    });
+    if (dt && changed) dt.rows().invalidate("dom").draw(false);
+  }
+
+  if (!document.querySelector("[data-side-sid]")) return;
+
+  function unknown() { apply(null); }
+
+  function poll() {
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { unknown(); controller.abort(); }, 4000);
+    fetch(URL, {
+      headers: { Accept: "application/json" }, credentials: "same-origin",
+      cache: "no-store", signal: controller.signal
+    })
+      .then(function (response) {
+        if (!response.ok) throw new Error("telemetry unavailable");
+        return response.json();
+      })
+      .then(function (map) {
+        apply(map);
+        clearTimeout(expiryTimer);
+        expiryTimer = setTimeout(unknown, 30000);
+      })
+      .catch(unknown)
+      .finally(function () {
+        clearTimeout(timeout);
+        setTimeout(poll, 5000); // no overlapping requests
+      });
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) unknown(); // do not revive an old observation after a suspended tab
+  });
+  poll();
+})();
+</script>

@@ -251,3 +251,32 @@ def relay_connected(session) -> bool | None:
         if isinstance(legs, bool):
             return legs
     return None
+
+
+def relay_sides(session) -> dict:
+    """Read proposed scoped relay telemetry, with unknown as the fail-closed result.
+
+    Core telemetry injection and real role observations are tracked in lotek#2035.
+    The acquisition handle identifies the relay. The sshim session UUID does not.
+    External and direct sessions have no managed relay to inspect. This accessor
+    never changes lifetime, credentials, or the existing kill-confirmation behavior.
+    """
+    from sshim import service
+
+    unknown = service.observed_sides(None)
+    handle = service.relay_handle(session.params)
+    if (
+        service.relay_mode(session.params) != service.RELAY_CONTAINER
+        or session.topology not in service.RELAY_TOPOLOGIES
+        or handle is None
+    ):
+        return unknown
+    probe = host_hook("exclusive_container_state")
+    if not callable(probe):
+        return unknown
+    port = session.socks_port if session.topology == "relay_reverse_socks" else session.jump_port
+    try:
+        payload = probe(handle, topology=session.topology, forward_port=port)
+    except Exception:  # noqa: BLE001 telemetry must not fail a page or block teardown
+        return unknown
+    return service.observed_sides(payload)

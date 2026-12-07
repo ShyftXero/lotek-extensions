@@ -1,10 +1,10 @@
 {% extends sshim_base %}
-{% from "sshim/_macros.html" import sortth, dt_filter %}
+{% from "sshim/_macros.html" import sortth, dt_filter, side_badge %}
 {% block title %}sshim — running pivots{% endblock %}
 {% block content %}{% include "sshim/_style.html" %}
 <div class="sshim">
   <h1>sshim</h1>
-  <p class="sub mono">disposable SSH-only pivots · running list · Phase 1 (3rd-party rendezvous)</p>
+  <p class="sub mono">disposable SSH-only pivots · session lifetime is not connection state</p>
 
   <div class="toolbar">
     <a class="btn btn-lime" href="{{ url_for('sshim.mint_form') }}">+ Mint pivot</a>
@@ -12,8 +12,8 @@
   </div>
 
   {% if not sessions %}
-    <p class="note">No running pivots. Mint one — it points two ssh clients at a rendezvous box and
-      dies on TTL or disconnect. Nothing persists but shell history.</p>
+    <p class="note">No running pivots. Mint one to generate the SSH commands.
+      Session lifetime follows TTL or an explicit kill, not an observed disconnect.</p>
   {% else %}
   {{ dt_filter("pivot-table", "filter pivots — profile, host, user, status…") }}
 
@@ -44,7 +44,11 @@
           {{ sortth("SOCKS", numeric=true) }}
           {# Lifecycle order, not alphabetical: active -> expired -> killed. The key comes from
              plan.status_rank (the one predicate), never a second copy in this template. #}
-          {{ sortth("Status") }}
+          {{ sortth("Session lifetime") }}
+          {{ sortth("Relay mode") }}
+          {# Observed sides are separate from lifetime and provisioning. #}
+          {{ sortth("Operator side") }}
+          {{ sortth("Target side") }}
           {# Sort on the ISO timestamp, NOT the rendered HH:MM:SS — a clock alone is wrong across days. #}
           {{ sortth("Expires") }}
           {{ sortth("Kill at") }}
@@ -68,6 +72,9 @@
             <td class="status-{{ s.status }}" data-sort-value="{{ s.status_rank }}">
               <span class="dot {{ 'dot-active' if s.status == 'active' else 'dot-dead' }}"></span>{{ s.status }}
             </td>
+            <td>{{ s.relay_mode }}</td>
+            <td data-sort-value="{{ s.sides.operator }}">{{ side_badge('operator', s.sides.operator, r.id) }}</td>
+            <td data-sort-value="{{ s.sides.target }}">{{ side_badge('target', s.sides.target, r.id) }}</td>
             <td class="mono" data-sort-value="{{ r.expires_at.isoformat() }}">{{ r.expires_at.strftime('%H:%M:%S') }}</td>
             <td class="mono" data-sort-value="{{ r.kill_at.isoformat() if r.kill_at else '' }}">{{ r.kill_at.strftime('%H:%M:%S') if r.kill_at else '—' }}</td>
             <td><a href="{{ url_for('sshim.session_detail', session_id=r.id) }}">open →</a></td>
@@ -77,7 +84,8 @@
       </table>
     </div>
   </form>
-  <p class="sub mono" style="margin-top:12px">Active + recently-died pivots (a TTL death stays visible, not a 404).</p>
+  <p class="sub mono" style="margin-top:12px">Active + recently-died pivots. Relay mode describes provisioning,
+    not relay health. Unknown means telemetry cannot establish a side. Observed sides refresh every 5 seconds.</p>
   {% endif %}
 </div>
 {% endblock %}
@@ -190,5 +198,6 @@
   reapply(); // seed from the server-rendered checked state (and set the zero-state button)
 })();
 </script>
+{% include "sshim/_state_poll.html" %}
 {% endif %}
 {% endblock %}
