@@ -32,6 +32,7 @@ import argparse
 import collections
 import glob
 import html as html_mod
+import importlib.util as _ilu
 import json
 import os
 import re
@@ -39,8 +40,18 @@ import re
 # ---------------------------------------------------------------------------
 # token / brace normalization
 # ---------------------------------------------------------------------------
+# ext#313 Class A map: single source of truth shared with the alembic backfill. Path-load the package
+# module (scribble/scribble/seed/class_a_tokens.py) so this builder stays stdlib-only and runnable with
+# ``python3 -I`` without the scribble package on the path. One map, two importers (ponytail).
+_CA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "scribble", "scribble", "seed", "class_a_tokens.py")
+_ca_spec = _ilu.spec_from_file_location("_class_a_tokens", _CA_PATH)
+_ca_mod = _ilu.module_from_spec(_ca_spec)
+_ca_spec.loader.exec_module(_ca_mod)
+_CLASS_A_RESOLVER = _ca_mod.CLASS_A_RESOLVER
+
 KNOWN_TOKENS = {
-    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST",
+    "COMPANY_NAME", "AFFECTED", "DOMAIN", "TARGET_URL", "TARGET_HOST", "TARGET_PORT",
     "MAX_SEVERITY", "AFFECTED_COUNT", "ACCOUNTS", "OBJECTS",
 }
 _CLIENT_RE = re.compile(r"PLACEHOLDER:\s*CLIENT[\\_ ]*NAME", re.IGNORECASE)
@@ -85,6 +96,12 @@ def normalize_braces(text: str) -> str:
         if new == text:
             break
         text = new
+    # ext#313 Class A: a scan-resolved fill-in (``{host}``/``{url}``/``{port}``/...) must emit the resolver
+    # token, never a single-brace literal that prints as junk in the report. Same literal replace as the
+    # migration (keys end in ``}`` -> boundary-safe, ``{ip}`` never matches inside ``{ip_address}``), so a
+    # regen reproduces the seed fix instead of reverting it.
+    for k, v in _CLASS_A_RESOLVER.items():
+        text = text.replace(k, v)
     return text
 
 
