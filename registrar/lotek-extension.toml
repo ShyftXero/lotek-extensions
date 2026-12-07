@@ -31,6 +31,57 @@ machine_prefix = "/machine"
 docs = "docs/REGISTRAR.md"
 docs_title = "Registrar (offensive infra)"
 
+# ADMIN-scope provider credentials (lotek#485). The HOST owns the form, the admin gate, the
+# storage (`settings` row `ext:registrar:<key>`, a secret ciphered at rest) and the audit row.
+# Registrar only READS them, through deps.host_setting -> extras['extension_setting']. A blank
+# value falls through to the REGISTRAR_<PROVIDER>_* environment variable for standalone/dev.
+# A secret never carries a default and is never written back to a registrar_ row.
+[[settings]]
+key = "digitalocean_key"
+label = "DigitalOcean personal access token"
+type = "str"
+secret = true
+group = "Providers"
+help = """Token for the libcloud DigitalOcean driver. Used to provision, reboot, and destroy
+engagement droplets and to manage the per-engagement tag firewall. Leave blank to use the
+REGISTRAR_DIGITALOCEAN_KEY environment variable instead."""
+
+[[settings]]
+key = "digitalocean_region"
+label = "DigitalOcean default region"
+type = "str"
+default = "nyc1"
+group = "Providers"
+help = "Region slug used when a provision request does not name one."
+
+[[settings]]
+key = "guacd_host"
+label = "guacd host"
+type = "str"
+default = "127.0.0.1"
+group = "Access"
+help = """Host the Flask SSH tunnel dials for guacd. Run only the guacd daemon (Docker) on the
+relay host. Do not run the Tomcat web app."""
+
+[[settings]]
+key = "guacd_port"
+label = "guacd port"
+type = "int"
+default = 4822
+min = 1
+max = 65535
+group = "Access"
+help = "TCP port guacd listens on. 4822 is the daemon default."
+
+[[settings]]
+key = "guacd_source"
+label = "guacd source CIDR"
+type = "str"
+default = ""
+group = "Access"
+help = """Source address written into the host ufw fragment and offered as the firewall source,
+so SSH/RDP/VNC are reachable only from the relay. Blank leaves the provider default source."""
+
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]
 base = "registrar.models:Base"   # the module whose IMPORT registers the tables

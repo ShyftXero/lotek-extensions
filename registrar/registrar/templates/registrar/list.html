@@ -78,6 +78,7 @@
         {{ sortth("Provider") }}
         {{ sortth("IP") }}
         {{ sortth("Role") }}
+        <th></th>
       </tr></thead>
       <tbody>
       {% for s in servers %}
@@ -88,6 +89,7 @@
           <td>{{ s.provider }}</td>
           <td>{{ s.ip }}</td>
           <td>{{ s.role }}</td>
+          <td><a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH</a></td>
         </tr>
       {% endfor %}
       </tbody>

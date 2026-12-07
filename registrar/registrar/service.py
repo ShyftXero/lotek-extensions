@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from registrar.cloudinit import default_firewall_rules, render_cloud_init
 from registrar.drivers import get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, Domain, Server, StagedAction
@@ -41,6 +42,7 @@ def _audit_detail(verb: str, args: dict) -> str:
     if verb == "send_sms":
         return "to=<redacted> body=<redacted>"  # never store the recipient or the message
     if verb in ("create_node", "destroy_node", "start_node", "stop_node", "restart_node"):
+        # name/ref only. user_data and the injected SSH key never reach the audit (INV-SECRET-05).
         return f"ref={str(args.get('provider_ref', args.get('name', '')))[:64]}"
     if verb in ("upsert_record", "register_domain", "delete_record"):
         return f"domain={str(args.get('domain', args.get('name', '')))[:120]}"
@@ -48,6 +50,8 @@ def _audit_detail(verb: str, args: dict) -> str:
         return f"name={str(args.get('name', ''))[:64]}"  # never store the public key
     if verb == "set_firewall_rules":
         return f"ref={str(args.get('provider_ref', ''))[:64]} rules={len(args.get('rules', []))}"
+    if verb == "connect":
+        return f"server={str(args.get('server_id', ''))[:64]} proto={str(args.get('protocol', ''))[:8]}"
     return ""
 
 
@@ -70,19 +74,47 @@ class ActionResult:
     detail: dict
 
 
-def _dispatch(verb: str, provider: str, args: dict) -> dict:
+def provision_args(args: dict) -> dict:
+    """Fill the cloud-init and tag a ``create_node`` needs, without persisting any secret.
+
+    When the caller passes an engagement user and an SSH public key, render the operator-baseline
+    cloud-init and tag the node ``eng-<engagement_id>`` so the engagement firewall covers it. A
+    caller that passes ``user_data`` directly keeps it. The public key is the only key material that
+    reaches the render; it is not copied into the audit projection.
+    """
+    out = dict(args)
+    engagement_id = args.get("engagement_id")
+    if engagement_id and not out.get("tags"):
+        out["tags"] = [f"eng-{engagement_id}"]
+    if out.get("user_data"):
+        return out
+    username = args.get("username")
+    public_key = args.get("ssh_public_key")
+    if username and public_key:
+        out["user_data"] = render_cloud_init(
+            username=str(username), ssh_public_key=str(public_key),
+            guacd_source=args.get("guacd_source") or None,
+        )
+    return out
+
+
+def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
                 "start_node", "stop_node", "restart_node",
                 "upload_ssh_key", "set_firewall_rules"):
-        d = get_compute(provider)
+        d = get_compute(provider, secrets=secrets)
         if verb == "list_nodes":
             return {"nodes": [n.__dict__ for n in d.list_nodes()]}
         if verb == "create_node":
+            filled = provision_args(args)
             return {"node": d.create_node(
-                name=args.get("name", "node"),
-                size=args.get("size", "s-1vcpu-1gb"),
-                region=args.get("region", "nyc1"),
-                ssh_key_ids=args.get("ssh_key_ids"),
+                name=filled.get("name", "node"),
+                size=filled.get("size", "s-1vcpu-1gb"),
+                region=filled.get("region", "nyc1"),
+                ssh_key_ids=filled.get("ssh_key_ids"),
+                image=filled.get("image"),
+                user_data=filled.get("user_data"),
+                tags=filled.get("tags"),
             ).__dict__}
         if verb == "destroy_node":
             return {"destroyed": d.destroy_node(args.get("provider_ref", ""))}
@@ -95,8 +127,12 @@ def _dispatch(verb: str, provider: str, args: dict) -> dict:
         if verb == "upload_ssh_key":
             return {"key": d.upload_ssh_key(name=args.get("name", ""), public_key=args.get("public_key", ""))}
         if verb == "set_firewall_rules":
-            return {"firewall": d.set_firewall_rules(
-                args.get("provider_ref", ""), rules=args.get("rules", []))}
+            rules = args.get("rules")
+            if not rules:
+                # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
+                # fills `source` from the configured guacd_source; an explicit caller value is honored.
+                rules = default_firewall_rules(source=args.get("source"))
+            return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
         d = get_dns(provider)
         if verb == "list_records":
@@ -115,12 +151,12 @@ def _dispatch(verb: str, provider: str, args: dict) -> dict:
 
 
 def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
-                   actor: str | None = None, host_audit=None) -> ActionResult:
+                   actor: str | None = None, host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Run a DIRECT-tier (read/internal) verb inline. A confirm-tier verb must be staged, not run here."""
     args = args or {}
     if tier_of(verb) is not Tier.direct:
         raise ConfirmationRequired(f"verb '{verb}' is confirm-tier; it must be staged, not executed inline")
-    result = _dispatch(verb, provider, args)
+    result = _dispatch(verb, provider, args, secrets=secrets)
     record_audit(db, verb=verb, provider=provider, tier=Tier.direct, actor=actor, result="executed",
                  args=args, host_audit=host_audit)
     db.commit()
@@ -146,7 +182,7 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, host_audit=None) -> ActionResult:
+            can_operate_on=None, host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
     an interactive session, a confirmer different from the initiator, live write authz, AND — for an
     engagement-bound action — the confirmer's own operator capability on that engagement re-checked at
@@ -163,7 +199,7 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
     args = json.loads(staged.args_json or "{}")
-    result = _dispatch(staged.verb, staged.provider, args)
+    result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
     staged.status = "executed"
     staged.confirmed_by = confirmer_id
     staged.confirmed_at = datetime.now(UTC)

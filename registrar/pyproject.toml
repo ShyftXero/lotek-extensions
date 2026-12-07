@@ -13,6 +13,9 @@ dependencies = [
     # registrar.api_schemas declares the machine API's request bodies as pydantic models; the host's
     # OpenAPI generator hoists them into components.schemas so the spec documents real types.
     "pydantic>=2",
+    # The SSH tunnel (registrar/tunnel.py) bridges a browser WebSocket to guacd. Same package core
+    # uses for the runner terminal. Imported lazily so a host without it still mounts the REST API.
+    "flask-sock>=0.7.0",
 ]
 
 [project.optional-dependencies]
