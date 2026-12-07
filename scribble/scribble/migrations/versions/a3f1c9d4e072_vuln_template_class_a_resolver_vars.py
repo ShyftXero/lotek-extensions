@@ -17,11 +17,12 @@ Each key ends in ``}``, so a literal replace on the JSON-serialized column never
 (``{ip}`` never hits ``{ip_address}``). Idempotent: a re-run finds no Class A key. Reversal is lossy
 (two placeholders map to one token), so downgrade is a no-op by design.
 
-A fresh database never runs this -- it seeds the already-fixed library and stamps at head. This also
-MERGES the two open heads (``b5e2c8a1f730`` + ``e9c4a2b7f310``) back to a single head.
+A fresh database never runs this -- it seeds the already-fixed library and stamps at head. It chains
+after ``f4a7d2c9e601`` (lotek#2014), the empty merge that already joined the two open heads
+(``b5e2c8a1f730`` + ``e9c4a2b7f310``), so the graph stays single-headed.
 
 Revision ID: a3f1c9d4e072
-Revises: b5e2c8a1f730, e9c4a2b7f310
+Revises: f4a7d2c9e601
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "a3f1c9d4e072"
-down_revision: str | tuple[str, ...] | None = ("b5e2c8a1f730", "e9c4a2b7f310")
+down_revision: str | tuple[str, ...] | None = "f4a7d2c9e601"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
