@@ -32,26 +32,15 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
+from scribble.seed.class_a_tokens import CLASS_A_RESOLVER as _CLASS_A
+
 revision: str = "a3f1c9d4e072"
 down_revision: str | tuple[str, ...] | None = "f4a7d2c9e601"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# Class A: scan-resolved author fill-ins -> resolver builtin. Keep in lockstep with the seed file and
-# scripts/build_vuln_library.py _CLASS_A_RESOLVER.
-_CLASS_A = {
-    "{url}": "{{TARGET_URL}}",
-    "{host}": "{{TARGET_HOST}}",
-    "{hostname}": "{{TARGET_HOST}}",
-    "{ip}": "{{TARGET_HOST}}",
-    "{ip_address}": "{{TARGET_HOST}}",
-    "{port}": "{{TARGET_PORT}}",
-    "{domain}": "{{DOMAIN}}",
-    "{company_name}": "{{COMPANY_NAME}}",
-    "{company}": "{{COMPANY_NAME}}",
-    "{customer}": "{{COMPANY_NAME}}",
-    "{organization}": "{{COMPANY_NAME}}",
-}
+# Class A: scan-resolved author fill-ins -> resolver builtin. One shared map (scribble.seed.class_a_tokens)
+# drives this backfill AND scripts/build_vuln_library.py, so a seed regen cannot drift from the migration.
 
 _TABLES = ("scribble_vuln_templates", "scribble_findings")
 _COLS = ("content_json", "content_html")

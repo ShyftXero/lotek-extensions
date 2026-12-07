@@ -105,6 +105,59 @@ def test_migration_rewrite_is_boundary_safe_and_idempotent():
     assert mod._rewrite(None) == (None, False)
 
 
+def test_builder_normalize_braces_emits_resolver_not_class_a():
+    """ext#313 drift-guard: ``build_vuln_library.normalize_braces`` must emit the resolver token for every
+    Class A placeholder, so a seed REGEN reproduces the fix instead of silently reverting it to a
+    single-brace ``{host}`` literal. Red against a builder that still emits single-brace."""
+    import importlib.util
+    from pathlib import Path
+
+    bvl = Path(__file__).parent.parent.parent / "scripts" / "build_vuln_library.py"
+    spec = importlib.util.spec_from_file_location("_bvl_313", bvl)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert "TARGET_PORT" in mod.KNOWN_TOKENS
+
+    # every Class A fill-in, single-brace AND double-brace source form, must come out as a resolver token
+    expected = {
+        "{url}": "{{TARGET_URL}}", "{host}": "{{TARGET_HOST}}", "{hostname}": "{{TARGET_HOST}}",
+        "{ip}": "{{TARGET_HOST}}", "{ip_address}": "{{TARGET_HOST}}", "{port}": "{{TARGET_PORT}}",
+        "{domain}": "{{DOMAIN}}", "{company_name}": "{{COMPANY_NAME}}", "{company}": "{{COMPANY_NAME}}",
+        "{customer}": "{{COMPANY_NAME}}", "{organization}": "{{COMPANY_NAME}}",
+    }
+    for ph, tok in expected.items():
+        inner = ph.strip("{}")
+        out = mod.normalize_braces(f"the {ph} thing and {{{{{inner}}}}} too")
+        assert ph not in out, f"single-brace {ph} survived builder: {out}"
+        assert out == f"the {tok} thing and {tok} too", out
+
+    # boundary-safe: {ip} must not match inside {ip_address}
+    assert mod.normalize_braces("a {ip} b {ip_address} c") == "a {{TARGET_HOST}} b {{TARGET_HOST}} c"
+    # a literal {{TARGET_PORT}} in the source survives as a resolver token (not downgraded to {target_port})
+    assert mod.normalize_braces("p {{TARGET_PORT}} q") == "p {{TARGET_PORT}} q"
+
+
+def test_builder_and_migration_share_one_class_a_map():
+    """ext#313 single-source-of-truth: the builder and the migration load the SAME Class A map, so they
+    can never drift (the bug this guards is two hand-maintained copies going out of sync)."""
+    import importlib.util
+    from pathlib import Path
+
+    canon = Path(__file__).parent.parent / "scribble" / "seed" / "class_a_tokens.py"
+    spec = importlib.util.spec_from_file_location("_ca_313", canon)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bvl = Path(__file__).parent.parent.parent / "scripts" / "build_vuln_library.py"
+    bspec = importlib.util.spec_from_file_location("_bvl_map_313", bvl)
+    bmod = importlib.util.module_from_spec(bspec)
+    bspec.loader.exec_module(bmod)
+
+    from scribble.seed.class_a_tokens import CLASS_A_RESOLVER
+    assert bmod._CLASS_A_RESOLVER == CLASS_A_RESOLVER == mod.CLASS_A_RESOLVER
+
+
 def test_assessment_bucket_checklists_seed(session_factory):
     with session_factory() as db:
         for slug, category in BUCKETS.items():
