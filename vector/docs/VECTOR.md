@@ -296,3 +296,16 @@ disclosure bug.
   phases from top findings, **edges intentionally empty**) and drops you into the editor. The assembler
   and that route are core concerns — see the lotek core manual; Vector only owns the authoring and the
   model contract.
+
+### Manual data-flow diagrams
+
+In the editor's **Meta → Diagram mode**, choose **Data flow**. Use ordered Zones
+as pipeline stages (for example Source, Ingest, Process, Store, Consume), place
+Nodes in a stage and row, and connect them with Edges whose labels name the data.
+This adapts `/archify`'s stage/node/flow style to Vector's existing zone/node/edge
+model; it does not import Archify JSON or automatically generate a diagram.
+
+The preview and standalone HTML show all flows together in cyan, without attack
+states, attack legends, or phase playback. Existing phase, role, state, and edge
+kind fields remain saved: switch back to Attack path to restore the walkthrough.
+Save, JSON/HTML export, and Open use the same paths in both modes.
