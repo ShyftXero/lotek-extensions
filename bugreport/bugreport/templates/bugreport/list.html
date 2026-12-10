@@ -53,32 +53,36 @@
       "no_file": "No file was supplied.",
       "upload": "That file couldn’t be attached — it may be too large, or the report may have too many files."} %}
   {% set _n = _notices.get(request.args.get('notice')) %}
-  {% set _e = _errors.get(request.args.get('error')) %}
+  {% set _e = form_error or _errors.get(request.args.get('error')) %}
   {% if _n %}<p class="br-banner br-banner-ok">{{ _n }}</p>{% endif %}
   {% if _e %}<p class="br-banner br-banner-err">{{ _e }}</p>{% endif %}
   <h1>Bug reports</h1>
   <p class="br-muted">
-    Text-only capture. Nothing here is filed anywhere else — it lands in this list, an admin responds,
+    Reports stay in this list. An admin responds,
     and you see what they did.
     {% if standalone %} (standalone: no host identity, so every report is yours){% endif %}
   </p>
 
   {% if bugreport_can_write %}
   <h2>File a report</h2>
-  <form method="post" action="{{ url_for('bugreport.file_report') }}">
+  <form method="post" data-br-save action="{{ url_for('bugreport.file_report') }}">
     {{ csrf() }}
     <input type="text" name="title" placeholder="What is broken, in one line" required
-           maxlength="{{ bugreport_max_title }}">
-    <div class="lotek-reporting-editor-wrap br-editor" data-br-editor data-api-base="">
-      <script type="application/json" class="lotek-reporting-editor-doc-data">{"type":"doc","content":[]}</script>
+           maxlength="{{ bugreport_max_title }}" value="{{ draft.get('title', '') if not draft.get('report_id') else '' }}">
+    <div class="lotek-reporting-editor-wrap br-editor" data-br-editor data-api-base=""
+         data-image-upload-disabled-reason="Save this report before inserting images."
+         data-max-image-bytes="{{ bugreport_max_attachment_bytes }}">
+      <script type="application/json" class="lotek-reporting-editor-doc-data">{{ bugreport_body_doc(draft.get('body', '') if not draft.get('report_id') else '') | tojson }}</script>
     </div>
     {#- Progressive enhancement: this textarea IS the body field. With JS the editor mounts and hides
         it, writing its ProseMirror-JSON here on submit; with JS off it stays a working plain-text box,
         so a no-JS client can still file (and never submits an empty body). #}
     <textarea name="body" data-br-body class="br-fallback" rows="5" maxlength="{{ bugreport_max_body }}"
-              placeholder="What you did, what happened, what you expected."></textarea>
-    <p class="br-muted" style="font-size:12px;margin:4px 0 0">Rich text supported. To paste an image
-      into the body, file the report first, then edit it (images attach to a saved report).</p>
+              placeholder="What you did, what happened, what you expected.">{{ draft.get('body', '') if not draft.get('report_id') else '' }}</textarea>
+    <p class="br-muted" style="font-size:12px;margin:4px 0 0">Save this report before inserting images
+      or attaching files. Inline images: PNG, JPEG, GIF, or WebP. Files: any type, with other formats
+      downloaded rather than displayed. Limit: {{ bugreport_max_attachment_bytes // (1024 * 1024) }} MiB
+      per file and {{ bugreport_max_attachments }} attachments per report.</p>
     <button type="submit">File it</button>
   </form>
   {% else %}
@@ -99,22 +103,23 @@
         </p>
       {% endif %}
       {% if bugreport_can_write %}
-      <details>
+      <details{% if draft.get('report_id') == r.id|string %} open{% endif %}>
         <summary>Edit / delete</summary>
         {% if r.status.value != 'deleted' %}
-        <form method="post" action="{{ url_for('bugreport.update', report_id=r.id) }}"
+        <form method="post" data-br-save action="{{ url_for('bugreport.update', report_id=r.id) }}"
               style="margin-top:8px">
           {{ csrf() }}
-          <input type="text" name="title" value="{{ r.title }}" required
+          <input type="text" name="title" value="{{ draft.get('title') if draft.get('report_id') == r.id|string else r.title }}" required
                  maxlength="{{ bugreport_max_title }}">
           <div class="lotek-reporting-editor-wrap br-editor" data-br-editor
-               data-api-base="{{ bugreport_editor_api_base(r.id) }}">
-            <script type="application/json" class="lotek-reporting-editor-doc-data">{{ bugreport_body_doc(r.body) | tojson }}</script>
+               data-api-base="{{ bugreport_editor_api_base(r.id) }}"
+               data-max-image-bytes="{{ bugreport_max_attachment_bytes }}">
+            <script type="application/json" class="lotek-reporting-editor-doc-data">{{ bugreport_body_doc(draft.get('body') if draft.get('report_id') == r.id|string else r.body) | tojson }}</script>
           </div>
           {#- No-JS fallback + the submitted field (see the create form). Prefilled with the raw stored
               body so a no-JS edit round-trips it unchanged. #}
           <textarea name="body" data-br-body class="br-fallback" rows="4"
-                    maxlength="{{ bugreport_max_body }}">{{ r.body }}</textarea>
+                    maxlength="{{ bugreport_max_body }}">{{ draft.get('body') if draft.get('report_id') == r.id|string else r.body }}</textarea>
           <button type="submit">Save</button>
         </form>
         {% endif %}
@@ -156,7 +161,11 @@
           {% else %}
             <div class="br-muted">No files attached.</div>
           {% endfor %}
-          <form method="post" enctype="multipart/form-data" style="margin-top:6px"
+          <p class="br-muted">Attach any file type. PNG, JPEG, GIF, and WebP images can display inline.
+            Other formats download. Limit: {{ bugreport_max_attachment_bytes // (1024 * 1024) }} MiB per file,
+            {{ bugreport_max_attachments }} attachments per report.</p>
+          <form method="post" data-br-upload data-max-file-bytes="{{ bugreport_max_attachment_bytes }}"
+                enctype="multipart/form-data" style="margin-top:6px"
                 action="{{ url_for('bugreport.upload_attachment', report_id=r.id) }}">
             {{ csrf() }}<input type="file" name="file" required><button type="submit">Attach</button>
           </form>
@@ -225,24 +234,7 @@
   <link rel="stylesheet" href="{{ url_for('lotek_kit.static', filename='reporting-editor.css') }}">
   <script src="{{ url_for('lotek_kit.static', filename='reporting-outbox.js') }}"></script>
   <script src="{{ url_for('lotek_kit.static', filename='reporting-editor.js') }}"></script>
-  <script>
-    (function () {
-      document.querySelectorAll("[data-br-editor]").forEach(function (el) {
-        if (el.dataset.brMounted) return;
-        el.dataset.brMounted = "1";
-        var handle = window.LotekReportingEditor.mount(el);
-        var form = el.closest("form");
-        if (!form) return;
-        var hidden = form.querySelector("[data-br-body]");
-        if (hidden) {
-          hidden.style.display = "none";   // JS present: the rich editor is the input; hide the fallback
-          form.addEventListener("submit", function () {
-            hidden.value = JSON.stringify(handle.getDoc());
-          });
-        }
-      });
-    })();
-  </script>
+  <script src="{{ url_for('bugreport.static', filename='uploads.js') }}"></script>
   {% endif %}
 </div>
 {% endblock %}
