@@ -323,6 +323,7 @@ def _norm_meta(raw: Any) -> dict:
         "railLabels": [_s(x, _MED) for x in _list(d.get("railLabels"))[:MAX_RAIL_LABELS]],
         "intro": out_intro,
         **_tour_mode(d.get("mode")),
+        **({"diagramType": "dataflow"} if d.get("diagramType") == "dataflow" else {}),
     }
 
 
