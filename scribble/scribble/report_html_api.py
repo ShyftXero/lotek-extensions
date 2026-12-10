@@ -58,7 +58,7 @@ def _artifact_url_factory(
     # as a JSON string (a UUID string since lotek#335; historically a JSON int), while ``a.id`` is a
     # ``uuid.UUID``. A plain dict keyed by the UUID would miss the string every time, silently dropping
     # every inline image from the report. str() on both sides normalises int/str/UUID uniformly.
-    by_id = {str(a.id): a.storage_path for a in engagement.artifacts}
+    by_id = {str(a.id): a.storage_path for a in engagement.artifacts if a.include_in_report}
 
     def _url(artifact_id: int) -> str:
         return make_fn(by_id.get(str(artifact_id)) if artifact_id is not None else None)

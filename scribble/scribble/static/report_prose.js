@@ -1,13 +1,6 @@
-/* Report-prose editor (ext#346 item 4): mounts the SHARED kit reporting editor over each standing-prose
- * field in FORM-SUBMIT mode. The <textarea> stays the real posted field — hidden once the editor mounts,
- * filled with the editor's doc serialized back to plain text on submit, so the HTML/DOCX renderers (which
- * split methodology_text/scope_limitations_text on blank lines) and the save-path dedup
- * (scribble.prose.override_for_storage) are unchanged. With JS off, the textarea is a plain edit/save box.
- *
- * "Reset to standard" clears the field (Save then stores NULL = the standing text); "Rephrase with AI"
- * sends the current draft to the host AI hook and drops the rewrite back for the operator to review before
- * Save (never a silent overwrite). Both operate on the editor when it mounted, else on the textarea.
- * CSP-strict: external classic script, no inline handlers. */
+/* Report prose keeps the full editor document on save. Legacy text remains readable.
+ * Rich prose uses serialized ProseMirror JSON in the existing text columns.
+ * AI rephrase uses plain text and requires review before save. */
 (function () {
   "use strict";
   var form = document.querySelector("[data-prose-form]");
@@ -34,6 +27,16 @@
       content.push({ type: "paragraph", content: inline });
     });
     return { type: "doc", content: content.length ? content : [{ type: "paragraph", content: [] }] };
+  }
+
+  function storedToDoc(text) {
+    if ((text || "").trim().charAt(0) === "{") {
+      try {
+        var doc = JSON.parse(text);
+        if (doc && doc.type === "doc") return doc;
+      } catch (_error) { /* Keep malformed input visible for correction. */ }
+    }
+    return textToDoc(text);
   }
 
   function inlineText(node) {
@@ -67,13 +70,18 @@
       el.dataset.rpMounted = "1";
       var ta = el.parentNode.querySelector("[data-rp-body]");
       if (!ta) return;
-      var handle = Kit.mount(el, { doc: textToDoc(ta.value) });
+      var handle = Kit.mount(el, { doc: storedToDoc(ta.value) });
       ta.style.display = "none"; // JS present: the rich editor is the input; hide the fallback
       editors[ta.id] = { handle: handle, textarea: ta };
     });
-    form.addEventListener("submit", function () {
+    form.addEventListener("submit", function (ev) {
+      if (form.querySelector(".fr-inline-image-pending")) {
+        ev.preventDefault();
+        setStatus("Wait for the image upload before saving.");
+        return;
+      }
       Object.keys(editors).forEach(function (id) {
-        editors[id].textarea.value = docToText(editors[id].handle.getDoc());
+        editors[id].textarea.value = JSON.stringify(editors[id].handle.getDoc());
       });
     });
   }
@@ -100,7 +108,7 @@
     var reset = ev.target.closest ? ev.target.closest("[data-reset]") : null;
     if (reset) {
       setField(reset.getAttribute("data-reset"), "");
-      setStatus("Cleared — Save to use the standard text.");
+      setStatus("Cleared. Save to use the standard text.");
       return;
     }
     var button = ev.target.closest ? ev.target.closest("[data-rephrase]") : null;
@@ -124,7 +132,7 @@
       .then(function (res) {
         if (res.ok && res.j && res.j.text) {
           setField(id, res.j.text);
-          setStatus("Rephrased — review it, then Save.");
+          setStatus("Rephrased as plain text. Review formatting and images before Save.");
         } else {
           setStatus((res.j && res.j.detail) || "Rephrase failed.");
         }

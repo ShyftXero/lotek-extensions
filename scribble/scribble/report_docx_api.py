@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
-from flask import Response, abort
+from flask import Response, abort, request
 from sqlalchemy import select
 
 from scribble.artifacts_storage import artifact_bytes
@@ -51,7 +51,7 @@ def _artifact_url_factory(engagement: ReportBoard) -> Callable[[int], str]:
     # as a JSON string (a UUID string since lotek#335; historically a JSON int), while ``a.id`` is a
     # ``uuid.UUID``. A plain dict keyed by the UUID would miss the string every time, silently dropping
     # every inline image from the report. str() on both sides normalises int/str/UUID uniformly.
-    by_id = {str(a.id): a.storage_path for a in engagement.artifacts}
+    by_id = {str(a.id): a.storage_path for a in engagement.artifacts if a.include_in_report}
 
     def _url(artifact_id: int) -> str:
         return make_inline_artifact_url(by_id.get(str(artifact_id)) if artifact_id is not None else None)
@@ -97,9 +97,10 @@ def register(api_bp, bp) -> None:
                     _selected_theme(install_default, engagement.report_theme),
                     override_lookup=override_lookup,
                 )
+            composition = {key: request.args[key] for key in ("layout", "template") if request.args.get(key)}
             payload = render_report_docx(ctx, artifact_bytes=artifact_bytes,
                                          body_font=body_font, code_font=code_font,
-                                         theme=resolved_theme)
+                                         theme=resolved_theme, **composition)
             slug = _slugify(engagement.name)
 
         return Response(

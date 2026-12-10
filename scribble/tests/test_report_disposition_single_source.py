@@ -160,6 +160,9 @@ INCLUSION_ALLOWLIST = {
 
     # ── ARTIFACT / DIAGRAM / CHECKLIST level. Same: no `status` column, so nothing to AND with. ───
     ("reporting/context.py", "_artifact_ctxs", "a.include_in_report"),
+    # Inline prose resolves included report artifacts, not finding visibility.
+    ("report_html_api.py", "_artifact_url_factory", "a.include_in_report"),
+    ("report_docx_api.py", "_artifact_url_factory", "a.include_in_report"),
     ("reporting/context.py", "_diagram_ctxs", "d.include_in_report"),
     # An attack chain (#628) is a report SECTION assembled from steps; ``AttackChain`` carries
     # ``include_in_report`` but no ``status`` column, so there is no disposition to AND in.
