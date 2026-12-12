@@ -66,8 +66,8 @@ from __future__ import annotations
 import io
 import json
 import uuid
-from types import SimpleNamespace
 from datetime import date
+from types import SimpleNamespace
 
 from flask import abort, current_app, jsonify, redirect, render_template, request, send_file, url_for
 from sqlalchemy import select
@@ -1659,9 +1659,13 @@ def register(api_bp, bp) -> None:
             eng = db.get(ReportBoard, engagement_id)
             if eng is None:
                 abort(404)
-            eng.methodology_text = prose.override_for_storage(methodology, prose.methodology_default_text())
-            eng.scope_limitations_text = prose.override_for_storage(
-                scope, prose.scope_limitations_default_text())
+            try:
+                method_value = prose.override_for_storage(methodology, prose.methodology_default_text())
+                scope_value = prose.override_for_storage(scope, prose.scope_limitations_default_text())
+            except ValueError as exc:
+                abort(400, description=str(exc))
+            eng.methodology_text = method_value
+            eng.scope_limitations_text = scope_value
             db.commit()
         return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id))
 
