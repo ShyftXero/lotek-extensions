@@ -21,6 +21,13 @@
      data-dashboard="{{ url_for('vector.dashboard') }}"
      data-export-html-base="{{ export_html_base }}">
   <div class="ved-left">
+    <label class="ved-mode">Diagram mode
+      <select id="ved-mode" {{ 'disabled' if not vector_can_write else '' }}>
+        <option value="">Attack path</option>
+        <option value="dataflow">Data flow</option>
+        <option value="tour">Guided tour</option>
+      </select>
+    </label>
     <div class="ved-tabs" role="tablist">
       <button class="ved-tab active" data-tab="meta">Meta</button>
       <button class="ved-tab" data-tab="zones">Zones</button>

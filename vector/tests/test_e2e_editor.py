@@ -154,3 +154,114 @@ def test_malicious_style_cannot_inject(browser, tmp_path):
     page.wait_for_selector("svg.map g.node", state="attached")
     assert page.evaluate("() => window.__pwned") in (None, False)
     assert page.locator("svg.map img").count() == 0  # no injected element survived
+
+
+def test_manual_dataflow_save_import_export_and_open(server, browser, tmp_path):
+    """Hand-build a pipeline. Downloads and Open use the same complete shared viewer."""
+    import json
+    from pathlib import Path
+
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("dialog", lambda dialog: dialog.accept())
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{server}/vector/new?mode=dataflow")
+    assert page.locator("#ved-mode").input_value() == "dataflow"
+    assert page.locator('.ved-tab[data-tab="phases"]').is_hidden()
+    assert page.locator("[data-scrub]").is_hidden()
+    page.click('.ved-tab[data-tab="zones"]')
+    page.click('[data-action="add-zone"]')
+    page.fill('[data-bind="zones.0.title"]', "Sources")
+    page.locator('[data-bind="zones.0.title"]').press("Tab")
+    page.click('[data-action="add-zone"]')
+    page.fill('[data-bind="zones.1.title"]', "Store")
+    page.locator('[data-bind="zones.1.title"]').press("Tab")
+    zone_id = page.locator('[data-bind="zones.1.id"]').input_value()
+    page.click('.ved-tab[data-tab="nodes"]')
+    page.click('[data-action="add-node"]')
+    page.click('[data-action="add-node"]')
+    page.locator("[data-panel] details").evaluate_all("els => els.forEach(el => { el.open = true; })")
+    page.select_option('[data-bind="nodes.0.dataType"]', "source")
+    page.select_option('[data-bind="nodes.1.dataType"]', "store")
+    page.select_option('[data-bind="nodes.1.zone"]', zone_id)
+    page.click('.ved-tab[data-tab="edges"]')
+    page.click('[data-action="add-edge"]')
+    page.locator("[data-panel] details").evaluate_all("els => els.forEach(el => { el.open = true; })")
+    page.fill('[data-bind="edges.0.label"]', "Event records")
+    page.wait_for_selector(".ved-preview.vap-dataflow path.edge", state="attached")
+    page.wait_for_selector('.ved-preview .elabel:text-is("Event records")', state="attached")
+    assert page.locator(".ved-preview .data-node").count() == 2
+    assert page.locator(".ved-preview .elabel").text_content() == "Event records"
+    assert page.locator(".ved-preview .controls").is_hidden()
+    assert page.locator(".ved-preview .detail-tab").count() == 0
+    page.screenshot(path=str(tmp_path / "dataflow-editor.png"), full_page=True)
+
+    with page.expect_download() as download:
+        page.click("#ved-export-json")
+    doc = json.loads(Path(download.value.path()).read_text())
+    assert doc["meta"]["mode"] == "dataflow"
+    assert [n["dataType"] for n in doc["nodes"]] == ["source", "store"]
+    assert doc["edges"][0]["label"] == "Event records"
+    with page.expect_download() as download:
+        page.click("#ved-export-html")
+    html_path = tmp_path / "pipeline.html"
+    download.value.save_as(html_path)
+    exported = browser.new_page()
+    exported.goto(html_path.as_uri())
+    exported.wait_for_selector(".vap-dataflow path.edge", state="attached")
+    assert exported.locator(".data-node").count() == 2
+    assert exported.locator(".elabel").text_content() == "Event records"
+    exported.close()
+    with page.expect_popup() as popup:
+        page.click("#ved-open-html")
+    opened = popup.value
+    opened.wait_for_selector(".vap-dataflow path.edge", state="attached")
+    assert opened.locator(".elabel").text_content() == "Event records"
+    opened.close()
+    with page.expect_navigation():
+        page.click("#ved-save")
+    assert "/vector/edit/" in page.url
+    page.wait_for_selector(".vap-dataflow path.edge", state="attached")
+    assert page.locator("#ved-mode").input_value() == "dataflow"
+    page.goto(f"{server}/vector/")
+    page.set_input_files("#vec-import-file", {
+        "name": "pipeline.json", "mimeType": "application/json", "buffer": json.dumps(doc).encode(),
+    })
+    page.wait_for_selector('table.vec-tbl a:text-is("pipeline")')
+    page.click('table.vec-tbl a:text-is("pipeline")')
+    page.wait_for_selector(".vap-dataflow path.edge", state="attached")
+    assert page.locator("#ved-mode").input_value() == "dataflow"
+    assert errors == []
+    page.close()
+
+
+def test_mode_switch_is_nondestructive(server, browser):
+    import json
+    from pathlib import Path
+
+    page = browser.new_page()
+    page.goto(f"{server}/vector/")
+    page.click("table.vec-tbl tbody tr:first-child a")
+    page.wait_for_selector("#ved-mode")
+    # Use the seeded attack path, not a diagram another test created.
+    if page.locator("#ved-mode").input_value() != "":
+        page.goto(f"{server}/vector/")
+        page.locator("tr", has=page.locator(".vec-badge")).locator("td.vec-name a").first.click()
+    with page.expect_download() as download:
+        page.click("#ved-export-json")
+    attack = json.loads(Path(download.value.path()).read_text())
+    page.select_option("#ved-mode", "dataflow")
+    page.wait_for_selector(".vap-dataflow", state="attached")
+    assert page.locator('.ved-tab[data-tab="phases"]').is_hidden()
+    with page.expect_download() as download:
+        page.click("#ved-export-json")
+    dataflow = json.loads(Path(download.value.path()).read_text())
+    assert dataflow.pop("meta")["mode"] == "dataflow"
+    assert dataflow == {k: v for k, v in attack.items() if k != "meta"}
+    page.select_option("#ved-mode", "")
+    page.wait_for_function("() => !document.querySelector('.vap-dataflow')")
+    assert page.locator('.ved-tab[data-tab="phases"]').is_visible()
+    with page.expect_download() as download:
+        page.click("#ved-export-json")
+    assert json.loads(Path(download.value.path()).read_text()) == attack
+    page.close()

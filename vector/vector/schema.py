@@ -34,6 +34,7 @@ _MED = 400  # labels, titles, ips, domains, mitre
 _LONG = 4000  # descriptions, queries, notes, findings
 _ACCENTS = {"red", "orange", "cyan", "amber", "green", "violet", "slate"}
 _ROUTES = {"flow", "arcTop", "arcBot", "intra"}
+_DATA_TYPES = {"source", "process", "store", "consumer"}
 # Tour steps may carry an image + links. Both end up as src/href in the viewer, so only same-origin
 # targets survive: no scheme (javascript:, http:), no protocol-relative //host, no backslash, and no
 # whitespace/control chars a browser strips before it parses the scheme ("java\tscript:").
@@ -128,10 +129,10 @@ def _tour_links(v: Any) -> list[dict]:
             for d, tour_href in tour_links if tour_href]
 
 
-def _tour_mode(v: Any) -> dict:
-    """``meta.mode``: only ``"tour"`` is recorded; anything else is the default attack-path mode (omitted,
-    so every pre-existing document normalizes byte-for-byte as before)."""
-    return {"mode": "tour"} if _s(v, _SHORT).strip().lower() == "tour" else {}
+def _diagram_mode(v: Any) -> dict:
+    """Record tour or dataflow mode. Omit the default attack mode for legacy compatibility."""
+    mode = _s(v, _SHORT).strip().lower()
+    return {"mode": mode} if mode in {"tour", "dataflow"} else {}
 
 
 def _norm_state(raw: Any) -> dict | None:
@@ -201,6 +202,9 @@ def _norm_node(raw: Any, idx: int, zone_ids: set[str]) -> dict | None:
         "row": _i(d.get("row"), default=0, lo=0, hi=200),
         "context": _b(d.get("context")),
     }
+    data_type = _s(d.get("dataType"), _SHORT).strip().lower()
+    if data_type in _DATA_TYPES:
+        out["dataType"] = data_type
     role = _s(d.get("role"), _SHORT).strip()
     if role:
         out["role"] = role
@@ -222,7 +226,7 @@ def _norm_node(raw: Any, idx: int, zone_ids: set[str]) -> dict | None:
     return out
 
 
-def _norm_edge(raw: Any, idx: int, node_ids: set[str]) -> dict | None:
+def _norm_edge(raw: Any, idx: int, node_ids: set[str], *, default_kind: str = "attack") -> dict | None:
     d = _dict(raw)
     frm = _s(d.get("from"), _SHORT).strip()
     to = _s(d.get("to"), _SHORT).strip()
@@ -234,7 +238,7 @@ def _norm_edge(raw: Any, idx: int, node_ids: set[str]) -> dict | None:
         "id": _slug(d.get("id"), f"edge{idx}"),
         "from": frm,
         "to": to,
-        "kind": _slug(d.get("kind"), "attack"),
+        "kind": _slug(d.get("kind"), default_kind),
         "at": _i(d.get("at"), default=1, lo=0),
         "route": _route(d.get("route")),
     }
@@ -310,6 +314,7 @@ def _norm_phase(raw: Any, idx: int, node_ids: set[str]) -> dict:
 def _norm_meta(raw: Any) -> dict:
     d = _dict(raw)
     intro = _dict(d.get("intro"))
+    mode = _diagram_mode(d.get("mode"))
     out_intro = {
         "eyebrow": _s(intro.get("eyebrow"), _MED),
         "objective": _s(intro.get("objective"), _LONG),
@@ -317,18 +322,23 @@ def _norm_meta(raw: Any) -> dict:
         "note": _s(intro.get("note"), _LONG),
     }
     return {
-        "title": _s(d.get("title"), _MED, default="Untitled attack path"),
+        "title": _s(d.get("title"), _MED, default=(
+            "Untitled data flow" if mode.get("mode") == "dataflow"
+            else "Untitled attack path"
+        )),
         "subtitle": _s(d.get("subtitle"), _MED),
         "badge": _s(d.get("badge"), _MED),
         "railLabels": [_s(x, _MED) for x in _list(d.get("railLabels"))[:MAX_RAIL_LABELS]],
         "intro": out_intro,
-        **_tour_mode(d.get("mode")),
+        **mode,
     }
 
 
 def normalize(model: Any) -> dict:
     """Return a canonical, safe ``vector.attackpath/v1`` document. Never raises."""
     m = _dict(model)
+    meta = _norm_meta(m.get("meta"))
+    default_edge_kind = "data" if meta.get("mode") == "dataflow" else "attack"
 
     zones_raw = _list(m.get("zones"))[:MAX_ZONES]
     zones = [_norm_zone(z, i) for i, z in enumerate(zones_raw)]
@@ -353,7 +363,7 @@ def normalize(model: Any) -> dict:
     edges: list[dict] = []
     seen_edges: set[str] = set()
     for i, e in enumerate(_list(m.get("edges"))[:MAX_EDGES]):
-        edge = _norm_edge(e, i, node_ids)
+        edge = _norm_edge(e, i, node_ids, default_kind=default_edge_kind)
         if edge is None:
             continue
         if edge["id"] in seen_edges:
@@ -365,7 +375,7 @@ def normalize(model: Any) -> dict:
 
     out: dict[str, Any] = {
         "schema": SCHEMA_ID,
-        "meta": _norm_meta(m.get("meta")),
+        "meta": meta,
         "zones": zones,
         "boundaries": boundaries,
         "nodes": nodes,
@@ -378,11 +388,11 @@ def normalize(model: Any) -> dict:
     return out
 
 
-def blank_model(title: str = "Untitled attack path") -> dict:
+def blank_model(title: str = "Untitled attack path", *, mode: str = "") -> dict:
     """A minimal valid empty diagram (one intro phase, no zones/nodes yet)."""
     return normalize(
         {
-            "meta": {"title": title},
+            "meta": {"title": title, "mode": mode},
             "zones": [],
             "nodes": [],
             "edges": [],
