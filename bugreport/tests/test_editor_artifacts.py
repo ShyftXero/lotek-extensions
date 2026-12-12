@@ -61,10 +61,55 @@ def test_missing_file_is_a_400(client, session_factory, blobs):
     assert resp.status_code == 400
 
 
-def test_html_as_png_through_the_artifact_route_is_not_served_as_an_image(client, session_factory, blobs):
-    # evil.html labelled image/png lands as an opaque octet-stream (magic bytes decide), never an inline
-    # image — the same defence test_attachments pins for the manual upload, proven on the editor path.
+def test_html_as_png_is_rejected_before_creating_an_inline_attachment(client, session_factory, blobs):
+    from bugreport.models import Attachment
+
     rid = _report(client, session_factory)
-    aid = _post_artifact(client, rid, HTML, "evil.png", "image/png").get_json()["id"]
-    raw = client.get(f"/bugreport/{rid}/api/artifacts/{aid}/raw")
-    assert raw.headers["Content-Type"].startswith("application/octet-stream")
+    response = _post_artifact(client, rid, HTML, "evil.png", "image/png")
+    assert response.status_code == 400
+    assert "matching file content" in response.get_json()["error"]
+    with session_factory() as db:
+        assert db.query(Attachment).count() == 0
+    assert blobs.data == {}
+
+
+def test_upload_retry_uses_one_attachment_and_rejects_cross_report_reuse(client, session_factory, blobs):
+    from bugreport.models import Attachment
+
+    rid = _report(client, session_factory)
+    upload_id = str(uuid.uuid7())
+    responses = []
+    for _ in range(2):
+        responses.append(client.post(
+            f"/bugreport/{rid}/api/artifacts",
+            data={"file": (io.BytesIO(PNG), "shot.png", "image/png"), "upload_id": upload_id},
+        ))
+    assert [r.status_code for r in responses] == [200, 200]
+    assert responses[0].get_json() == responses[1].get_json()
+    assert responses[0].get_json()["id"] == upload_id
+    with session_factory() as db:
+        assert db.query(Attachment).count() == 1
+    assert len(blobs.data) == 1
+    client.post("/bugreport/", data={"title": "another", "body": "b"})
+    from bugreport.models import Report
+
+    with session_factory() as db:
+        other = db.query(Report).filter(Report.id != rid).one().id
+    response = client.post(
+        f"/bugreport/{other}/api/artifacts",
+        data={"file": (io.BytesIO(PNG), "shot.png", "image/png"), "upload_id": upload_id},
+    )
+    assert response.status_code == 403
+    assert client.get(f"/bugreport/{other}/api/artifacts/{upload_id}/raw").status_code == 404
+    assert len(blobs.data) == 1
+
+
+def test_invalid_upload_identifier_is_rejected_without_storage_writes(client, session_factory, blobs):
+    rid = _report(client, session_factory)
+    for upload_id in ("invalid", str(uuid.uuid4())):
+        response = client.post(
+            f"/bugreport/{rid}/api/artifacts",
+            data={"file": (io.BytesIO(PNG), "shot.png", "image/png"), "upload_id": upload_id},
+        )
+        assert response.status_code == 400
+    assert blobs.data == {}
