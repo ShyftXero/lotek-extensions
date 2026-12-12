@@ -1,33 +1,17 @@
-"""The ``attackpath/v1`` model — validation + normalization.
-
-Ported verbatim from ``vector/vector/schema.py`` (map #148, decision 13). It lives here, in a package
-neither lotek core nor any extension owns, so that core can emit a job-derived scaffold **without
-knowing that any consuming extension exists** — the coupling this library was created to dissolve.
+"""The shared ``attackpath/v1`` model : validation + normalization.
 
 One function matters: :func:`normalize`. It takes an arbitrary (possibly hostile, possibly
-browser-authored) dict and returns a clean, canonical document — coercing types, capping lengths,
+browser-authored) dict and returns a clean, canonical document : coercing types, capping lengths,
 dropping malformed entries, and filling defaults. It **never raises**: a bad field degrades to a default
 rather than breaking the store/render (the same "degrade gracefully" contract lotek's parser DSL uses),
 because this runs server-side on user-influenceable input and its output is embedded verbatim into an
 exported HTML deliverable.
 
-.. warning::
-   ``normalize`` is a NORMALIZER, not a validator. It coerces and caps; it never rejects. Do not put it
-   in front of a trust boundary and call it a gate — a whole-document replace filtered only by
-   ``normalize`` accepts any content the caps allow.
+Normalization raises only for contradictory semantic fields. It is not an authorization gate.
 
-**The schema id, and why the rename is staged.** ``SCHEMA_ID`` is the un-prefixed ``attackpath/v1``: the
-``vector.`` prefix names an extension that map #148 deletes. Documents carrying the old id are accepted
-on read (:data:`LEGACY_SCHEMA_IDS`) and ``normalize`` rewrites the id on the way out. **Nothing consumes
-this module yet, and that is deliberate** — while vector is still a mounted extension its own normalizer
-re-stamps ``vector.attackpath/v1`` (``vector/vector/schema.py:314``), so a core caller switched to this
-constant early would assert an id the production write path immediately discards. Core adopts it in the
-same change that retires vector (#159), not before.
-
-The visual *style* catalogs (edge kinds, node states, roles, tactic kinds) live in the JS runtime, which
-merges ``model.style`` over its baked-in defaults. Here we only sanity-check ``style`` is an object and
-pass it through — the renderer owns the vocabulary. Note that this makes ``style`` an unvalidated
-passthrough: a caller that must bound what a document can carry cannot rely on this module to do it.
+The visual *style* catalogs (edge kinds, node states, roles, tactic kinds) live in the JS runtime
+(``static/vector-viewer.js``), which merges ``model.style`` over its baked-in defaults. Here we only
+sanity-check ``style`` is an object and pass it through : the renderer owns the vocabulary.
 """
 
 from __future__ import annotations
@@ -36,14 +20,19 @@ import re
 from typing import Any
 
 SCHEMA_ID = "attackpath/v1"
-
-#: Ids from before the rename. Accepted on read so a stored document keeps loading; never emitted.
 LEGACY_SCHEMA_IDS = ("vector.attackpath/v1",)
-
-#: Every id :func:`normalize` will accept as "this is one of ours".
 SUPPORTED_SCHEMA_IDS = (SCHEMA_ID, *LEGACY_SCHEMA_IDS)
 
-# Bounds — keep an exported deliverable finite and a browser-authored doc from ballooning.
+
+class DiagramConflictError(ValueError):
+    """Two authored semantic fields disagree. Do not silently choose one."""
+
+
+def is_supported_schema_id(value: Any) -> bool:
+    return isinstance(value, str) and value in SUPPORTED_SCHEMA_IDS
+
+
+# Bounds : keep an exported deliverable finite and a browser-authored doc from ballooning.
 MAX_ZONES = 40
 MAX_NODES = 600
 MAX_EDGES = 1500
@@ -58,6 +47,7 @@ _MED = 400  # labels, titles, ips, domains, mitre
 _LONG = 4000  # descriptions, queries, notes, findings
 _ACCENTS = {"red", "orange", "cyan", "amber", "green", "violet", "slate"}
 _ROUTES = {"flow", "arcTop", "arcBot", "intra"}
+_DATA_TYPES = {"source", "process", "store", "consumer"}
 # Tour steps may carry an image + links. Both end up as src/href in the viewer, so only same-origin
 # targets survive: no scheme (javascript:, http:), no protocol-relative //host, no backslash, and no
 # whitespace/control chars a browser strips before it parses the scheme ("java\tscript:").
@@ -72,7 +62,7 @@ def _s(v: Any, cap: int = _MED, default: str = "") -> str:
     """Coerce to a length-capped string; None/non-scalar -> default."""
     if v is None:
         return default
-    if isinstance(v, bool):  # bool is an int subclass — never want "True"/"False" text here
+    if isinstance(v, bool):  # bool is an int subclass : never want "True"/"False" text here
         return default
     if not isinstance(v, (str, int, float)):
         return default
@@ -152,10 +142,10 @@ def _tour_links(v: Any) -> list[dict]:
             for d, tour_href in tour_links if tour_href]
 
 
-def _tour_mode(v: Any) -> dict:
-    """``meta.mode``: only ``"tour"`` is recorded; anything else is the default attack-path mode (omitted,
-    so every pre-existing document normalizes byte-for-byte as before)."""
-    return {"mode": "tour"} if _s(v, _SHORT).strip().lower() == "tour" else {}
+def _diagram_mode(v: Any) -> dict:
+    """Record tour or dataflow mode. Omit the default attack mode for legacy compatibility."""
+    mode = _s(v, _SHORT).strip().lower()
+    return {"mode": mode} if mode in {"tour", "dataflow"} else {}
 
 
 def _norm_state(raw: Any) -> dict | None:
@@ -164,7 +154,7 @@ def _norm_state(raw: Any) -> dict | None:
         return None
     at = _i(d.get("at"), default=-1, lo=0)
     if at < 0:
-        return None  # a state with no valid phase index is meaningless — drop it
+        return None  # a state with no valid phase index is meaningless : drop it
     out: dict[str, Any] = {"at": at}
     state = _s(d.get("state"), _SHORT).strip()
     if state:
@@ -225,6 +215,13 @@ def _norm_node(raw: Any, idx: int, zone_ids: set[str]) -> dict | None:
         "row": _i(d.get("row"), default=0, lo=0, hi=200),
         "context": _b(d.get("context")),
     }
+    canonical_type = _s(d.get("dataType"), _SHORT).strip().lower()
+    alias_type = _s(d.get("type"), _SHORT).strip().lower()
+    if "dataType" in d and "type" in d and canonical_type != alias_type:
+        raise DiagramConflictError(f"nodes[{idx}].dataType conflicts with nodes[{idx}].type")
+    data_type = canonical_type if "dataType" in d else alias_type
+    if data_type in _DATA_TYPES:
+        out["dataType"] = data_type
     role = _s(d.get("role"), _SHORT).strip()
     if role:
         out["role"] = role
@@ -246,11 +243,11 @@ def _norm_node(raw: Any, idx: int, zone_ids: set[str]) -> dict | None:
     return out
 
 
-def _norm_edge(raw: Any, idx: int, node_ids: set[str]) -> dict | None:
+def _norm_edge(raw: Any, idx: int, node_ids: set[str], *, default_kind: str = "attack") -> dict | None:
     d = _dict(raw)
     frm = _s(d.get("from"), _SHORT).strip()
     to = _s(d.get("to"), _SHORT).strip()
-    # An edge whose endpoints aren't real nodes can't be drawn — drop it rather than render a dangling
+    # An edge whose endpoints aren't real nodes can't be drawn : drop it rather than render a dangling
     # line (defensive: import from a hand-edited or partial doc).
     if frm not in node_ids or to not in node_ids:
         return None
@@ -258,7 +255,7 @@ def _norm_edge(raw: Any, idx: int, node_ids: set[str]) -> dict | None:
         "id": _slug(d.get("id"), f"edge{idx}"),
         "from": frm,
         "to": to,
-        "kind": _slug(d.get("kind"), "attack"),
+        "kind": _slug(d.get("kind"), default_kind),
         "at": _i(d.get("at"), default=1, lo=0),
         "route": _route(d.get("route")),
     }
@@ -296,8 +293,13 @@ def _norm_blue(raw: Any) -> dict | None:
 
 def _norm_phase(raw: Any, idx: int, node_ids: set[str]) -> dict:
     d = _dict(raw)
-    out: dict[str, Any] = {"n": _i(d.get("n"), default=idx, lo=0)}
-    if _b(d.get("intro")):
+    is_intro = _b(d.get("intro"))
+    # Non-intro phases must use n >= 1; n=0 is the intro slide's slot.
+    # Any saved n=0 on a non-intro phase is clamped to 1 on next normalize (repairs bad data).
+    lo = 0 if is_intro else 1
+    default_n = idx if is_intro else max(idx, 1)
+    out: dict[str, Any] = {"n": _i(d.get("n"), default=default_n, lo=lo)}
+    if is_intro:
         out["intro"] = True
     out["title"] = _s(d.get("title"), _MED)
     tactics = []
@@ -329,6 +331,12 @@ def _norm_phase(raw: Any, idx: int, node_ids: set[str]) -> dict:
 def _norm_meta(raw: Any) -> dict:
     d = _dict(raw)
     intro = _dict(d.get("intro"))
+    canonical_mode = _diagram_mode(d.get("mode"))
+    # #444 emits only diagramType="dataflow". Other values keep its legacy default.
+    alias_mode = {"mode": "dataflow"} if d.get("diagramType") == "dataflow" else {}
+    if "mode" in d and "diagramType" in d and canonical_mode != alias_mode:
+        raise DiagramConflictError("meta.mode conflicts with meta.diagramType")
+    mode = canonical_mode if "mode" in d else alias_mode
     out_intro = {
         "eyebrow": _s(intro.get("eyebrow"), _MED),
         "objective": _s(intro.get("objective"), _LONG),
@@ -336,36 +344,23 @@ def _norm_meta(raw: Any) -> dict:
         "note": _s(intro.get("note"), _LONG),
     }
     return {
-        "title": _s(d.get("title"), _MED, default="Untitled attack path"),
+        "title": _s(d.get("title"), _MED, default=(
+            "Untitled data flow" if mode.get("mode") == "dataflow"
+            else "Untitled attack path"
+        )),
         "subtitle": _s(d.get("subtitle"), _MED),
         "badge": _s(d.get("badge"), _MED),
         "railLabels": [_s(x, _MED) for x in _list(d.get("railLabels"))[:MAX_RAIL_LABELS]],
         "intro": out_intro,
-        **_tour_mode(d.get("mode")),
+        **mode,
     }
 
 
-def is_supported_schema_id(value: Any) -> bool:
-    """True when ``value`` names a document shape this module understands.
-
-    :func:`normalize` deliberately accepts anything and stamps :data:`SCHEMA_ID` over it, so it can
-    never tell a caller "that was not an attack path". A caller importing a foreign document needs to
-    make that distinction BEFORE normalizing, and this is how.
-
-    **Nothing calls this yet**, and that is a known state rather than an oversight: the import path
-    that needs it lands with the authoring UI (#154). It is here now because the legacy-id knowledge it
-    encodes belongs beside the constants, not scattered across whichever consumer needs it first.
-    """
-    return isinstance(value, str) and value in SUPPORTED_SCHEMA_IDS
-
-
 def normalize(model: Any) -> dict:
-    """Return a canonical, safe ``attackpath/v1`` document. Never raises.
-
-    The returned ``schema`` key is always :data:`SCHEMA_ID`, whatever the input claimed — including
-    a legacy ``vector.``-prefixed id, which is how a stored document migrates by being read.
-    """
+    """Return a canonical document. Raise DiagramConflictError for contradictory fields."""
     m = _dict(model)
+    meta = _norm_meta(m.get("meta"))
+    default_edge_kind = "data" if meta.get("mode") == "dataflow" else "attack"
 
     zones_raw = _list(m.get("zones"))[:MAX_ZONES]
     zones = [_norm_zone(z, i) for i, z in enumerate(zones_raw)]
@@ -390,7 +385,7 @@ def normalize(model: Any) -> dict:
     edges: list[dict] = []
     seen_edges: set[str] = set()
     for i, e in enumerate(_list(m.get("edges"))[:MAX_EDGES]):
-        edge = _norm_edge(e, i, node_ids)
+        edge = _norm_edge(e, i, node_ids, default_kind=default_edge_kind)
         if edge is None:
             continue
         if edge["id"] in seen_edges:
@@ -402,7 +397,7 @@ def normalize(model: Any) -> dict:
 
     out: dict[str, Any] = {
         "schema": SCHEMA_ID,
-        "meta": _norm_meta(m.get("meta")),
+        "meta": meta,
         "zones": zones,
         "boundaries": boundaries,
         "nodes": nodes,
@@ -415,11 +410,11 @@ def normalize(model: Any) -> dict:
     return out
 
 
-def blank_model(title: str = "Untitled attack path") -> dict:
+def blank_model(title: str = "Untitled attack path", *, mode: str = "") -> dict:
     """A minimal valid empty diagram (one intro phase, no zones/nodes yet)."""
     return normalize(
         {
-            "meta": {"title": title},
+            "meta": {"title": title, "mode": mode},
             "zones": [],
             "nodes": [],
             "edges": [],

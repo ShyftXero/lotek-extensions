@@ -204,3 +204,6 @@
   .vap .stage,.vap .brief-scroll{overflow:visible;max-height:none}
   .vap .map{break-inside:avoid;page-break-inside:avoid}
 }
+
+/* Data flows show the complete pipeline, not a phase walkthrough. */
+.vap.vap-dataflow .controls,.vap.vap-dataflow .rail,.vap.vap-dataflow .rail-labels{display:none}

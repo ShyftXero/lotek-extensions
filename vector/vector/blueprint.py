@@ -29,9 +29,15 @@ from vector.deps import (
 )
 from vector.models import Diagram, UserPref
 from vector.render import json_for_script
-from vector.schema import blank_model, normalize
+from vector.schema import DiagramConflictError, blank_model, normalize
 
 bp = Blueprint("vector", __name__, template_folder="templates", static_folder="static")
+
+
+@bp.errorhandler(DiagramConflictError)
+def conflicting_document(error):
+    return {"error": "conflicting_document", "detail": str(error)}, 400
+
 
 
 def api_base() -> str:
@@ -202,11 +208,13 @@ def dashboard():
 def new_diagram():
     if not host_can_write():
         return redirect(url_for("vector.dashboard"))
-    model = blank_model()
+    mode = "dataflow" if request.args.get("mode") == "dataflow" else ""
+    title = "Untitled data flow" if mode else "Untitled attack path"
+    model = blank_model(title, mode=mode)
     return render_template(
         "vector/editor.html",
         diagram_id="new",
-        diagram_name="Untitled attack path",
+        diagram_name=title,
         model_json=Markup(json_for_script(model)),
     )
 

@@ -108,6 +108,8 @@ _NAV_LABELS = {
     "methodology": "Methodology",
     "evidence": "Evidence",
     "activity_log": "Activity Log",
+    "host_appendix": "Host Appendix",
+    "severity_ratings": "Severity Ratings",
 }
 
 # Placeholder scheme baked into inline-image src by ``make_inline_artifact_url`` / resolved by
@@ -332,7 +334,7 @@ def _substitute_inline_placeholders(fragment: str, resolver: _AssetResolver) -> 
         resolved = resolver.resolve_inline(storage_path)
         if resolved is None:
             return _inline_missing_chip(storage_path)
-        start, end = src_match.span(1)
+        start, end = src_match.span(0)
         return tag[:start] + resolved + tag[end:]
 
     return _INLINE_IMG_TAG_RE.sub(_sub_tag, fragment)
@@ -1114,10 +1116,10 @@ def _overview_paragraph(ctx: ReportContext) -> str:
 
 
 def _prose_to_html(text: str) -> str:
-    """Operator free-text -> safe HTML paragraphs: escape, split on blank lines into ``<p>``, single
-    newlines become ``<br/>``. The one place a standing-prose override (#Q4) becomes markup."""
-    paras = [p for p in text.split("\n\n") if p.strip()]
-    return "".join(f"<p>{_esc(p.strip()).replace(chr(10), '<br/>')}</p>" for p in paras)
+    """Render legacy or rich prose through the shared safe content renderer."""
+    from scribble.prose import render_prose
+
+    return render_prose(text)
 
 
 def _render_front_matter(ctx: ReportContext) -> str:
@@ -1134,7 +1136,8 @@ def _render_front_matter(ctx: ReportContext) -> str:
     narrative = f'<p class="summary-narrative">{_esc(ctx.narrative)}</p>' if ctx.narrative else ""
     # Scope/limitations: the operator's per-report override (#Q4) as prose, else the standing bullet list.
     if ctx.scope_limitations_text:
-        limits_html = f'<div class="fm-limits">{_prose_to_html(ctx.scope_limitations_text)}</div>'
+        scope_html = ctx.scope_limitations_html or _prose_to_html(ctx.scope_limitations_text)
+        limits_html = f'<div class="fm-limits">{scope_html}</div>'
     else:
         bullets = "".join(f"<li>{_esc(text)}</li>" for text in _LIMITATIONS)
         limits_html = f'<ul class="fm-limits">{bullets}</ul>'
@@ -1607,8 +1610,9 @@ def _render_methodology(ctx: ReportContext) -> str:
     heading = _methodology_heading(ctx)
     # The operator's per-report Methodology override (#Q4) replaces the generated standing prose; the
     # coverage record (checklists) is engagement DATA, not standing prose, so it still renders below.
-    body = f'<article class="mth">{_prose_to_html(ctx.methodology_text)}</article>' \
-        if ctx.methodology_text else _methodology_prose(ctx)
+    method_html = ctx.methodology_html or _prose_to_html(ctx.methodology_text)
+    body = (f'<article class="mth">{method_html}</article>'
+            if ctx.methodology_text else _methodology_prose(ctx))
     if coverage:
         body += "".join(_render_checklist_coverage(c) for c in coverage)
     else:
@@ -2176,7 +2180,7 @@ def _render_block_by_key(
     if key == "toc":
         return _render_toc(ctx, blocks)
     if key == "summary":
-        return _render_summary(ctx)
+        return _substitute_inline_placeholders(_render_summary(ctx), resolver)
     if key == "severity_ratings":
         return _render_severity_ratings(ctx)
     if key == "rollups":
@@ -2196,7 +2200,7 @@ def _render_block_by_key(
     if key == "strategic":
         return _render_strategic_recommendations(ctx)
     if key == "methodology":
-        return _render_methodology(ctx)
+        return _substitute_inline_placeholders(_render_methodology(ctx), resolver)
     if key == "evidence":
         return _render_evidence_appendix(ctx, resolver)
     if key == "host_appendix":
@@ -3244,6 +3248,23 @@ _JS = """
   function setAllCollapsed(collapsed) {
     sections.forEach(function (sec) { sec.classList.toggle("collapsed", collapsed); });
   }
+  function revealAnchor(hash) {
+    var id;
+    hash = typeof hash === "string" ? hash : window.location.hash;
+    try { id = decodeURIComponent(hash.slice(1)); } catch (_error) { return; }
+    var target = document.getElementById(id);
+    if (!target) return;
+    for (var node = target; node; node = node.parentElement) {
+      if (node.classList && node.classList.contains("sec")) node.classList.remove("collapsed");
+      if (node.tagName === "DETAILS") node.open = true;
+    }
+  }
+  window.addEventListener("hashchange", revealAnchor);
+  document.addEventListener("click", function (ev) {
+    var link = ev.target.closest("a[href^='#']");
+    if (link) revealAnchor(link.getAttribute("href"));
+  });
+  revealAnchor();
   function openAllChildren() {
     document.querySelectorAll("details.children").forEach(function (d) { d.open = true; });
   }
