@@ -29,9 +29,15 @@ from vector.deps import (
 )
 from vector.models import Diagram, UserPref
 from vector.render import json_for_script
-from vector.schema import blank_model, normalize
+from vector.schema import DiagramConflictError, blank_model, normalize
 
 bp = Blueprint("vector", __name__, template_folder="templates", static_folder="static")
+
+
+@bp.errorhandler(DiagramConflictError)
+def conflicting_document(error):
+    return {"error": "conflicting_document", "detail": str(error)}, 400
+
 
 
 def api_base() -> str:

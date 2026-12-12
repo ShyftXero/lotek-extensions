@@ -31,9 +31,15 @@ from vector.deps import (
 )
 from vector.models import Diagram
 from vector.render import render_deliverable
-from vector.schema import normalize
+from vector.schema import DiagramConflictError, normalize
 
 api_bp = Blueprint("vector_api", __name__)
+
+
+@api_bp.errorhandler(DiagramConflictError)
+def conflicting_document(error):
+    return {"error": "conflicting_document", "detail": str(error)}, 400
+
 
 _NAME_CAP = 200
 

@@ -319,3 +319,19 @@ disclosure bug.
   phases from top findings, **edges intentionally empty**) and drops you into the editor. The assembler
   and that route are core concerns : see the lotek core manual; Vector only owns the authoring and the
   model contract.
+
+### Compatibility input and canonical output
+
+The **Diagram mode** control in the toolbar selects **Attack path**, **Tour**, or **Data flow**.
+Use ordered stages, positioned nodes, and labeled flows. This is manual authoring, not Archify JSON import or automatic generation.
+
+The shared `lotek_kit.attackpath.normalize` function owns normalization. Vector uses the same function and retains its `vector.attackpath/v1` output schema identifier. Kit emits `attackpath/v1`.
+
+Canonical fields are `meta.mode` and node `dataType`. Data-flow mode is `"dataflow"`. Tour mode is `"tour"`. The default attack mode omits `mode`.
+Node data types are `"source"`, `"process"`, `"store"`, and `"consumer"`.
+Compatible `meta.diagramType="dataflow"` and node `type` values normalize to those canonical fields. No other diagramType or node-type enum is mapped.
+
+When both semantic fields are present, they must agree. Contradictions raise `DiagramConflictError` with the field paths. Vector HTTP surfaces return 400 with `conflicting_document`. Unknown single-field values retain the legacy omission behavior.
+
+Preview, standalone HTML, and Open show all authored flows without attack playback. Data, batch, and sensitive flows retain their styles. Phases, timing, roles, states, activation, and re-IP events remain saved. Switching back restores attack or tour behavior.
+Save, load, import, duplicate, JSON export, HTML export, and Open use the same document contract.

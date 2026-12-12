@@ -274,12 +274,12 @@
   }
 
   function renderEdges() {
-    var out = [hint([t(isDataflow() ? "Flows carry named data assets between nodes. " : "Attacker actions between nodes. "), el("b", { text: "Route" }),
+    var out = [hint([t(isDataflow() ? "Flows carry named data assets (events, records, feature vectors) between nodes. " : "Attacker actions between nodes. "), el("b", { text: "Route" }),
       t(": flow (side curve), arcTop/arcBot (over/under), intra (same column).")])];
     var nOpts = nodeOptions();
     model.edges.forEach(function (e, i) {
-      var kinds = isDataflow() ? Object.keys(VV.DATAFLOW_STYLE.edgeKinds) : EDGE_KINDS;
-      if (isDataflow() && e.kind && kinds.indexOf(e.kind) < 0) kinds.push(e.kind);
+      var kinds = isDataflow() ? Object.keys(VV.DATAFLOW_STYLE.edgeKinds) : EDGE_KINDS.slice();
+      if (e.kind && kinds.indexOf(e.kind) < 0) kinds.push(e.kind);
       out.push(card(str(e.from || "?") + " → " + str(e.to || "?"), str(e.kind || "") + (isDataflow() ? "" : " @" + str(e.at || 0)), [
         fText("id", "edges." + i + ".id"),
         inline([fSelect("From", "edges." + i + ".from", nOpts), fSelect("To", "edges." + i + ".to", nOpts)]),
