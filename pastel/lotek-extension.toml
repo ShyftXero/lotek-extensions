@@ -7,8 +7,9 @@ entrypoint = "pastel"             # importable module exposing register(...)
 url_prefix = "/pastel"
 
 [[nav]]
-label = "Pastel"
+label = "Pastes"
 path = "/"
+group = "utility"
 icon = "📋"
 
 [host]

@@ -7,6 +7,7 @@
 # an [extension] header here would make tomllib raise and silently un-discover the whole extension.
 [mount]
 name = "cream"
+label = "CREAM"                # how lotek names it: sidebar codename, settings, docs
 entrypoint = "cream"          # importable module exposing register(...)
 url_prefix = "/cream"
 seed = "cream.seed:seed_defaults"   # module:callable run once after register() (idempotent)
@@ -15,13 +16,15 @@ seed = "cream.seed:seed_defaults"   # module:callable run once after register() 
 # appended verbatim to the generated extensions/cream/extension.toml, so the host renders exactly the
 # sidebar entries declared here. `path` is relative to the extension's url_prefix.
 [[nav]]
-label = "CREAM"
+label = "Quotes & invoices"
 path = "/"
+group = "report"
 icon = "$"
 
 [[nav]]
-label = "CREAM branding"
+label = "Quote branding"
 path = "/brand"
+group = "configure"
 icon = "*"
 
 # How this extension plugs into generic HOST surfaces. A NEW top-level table on purpose: the staging

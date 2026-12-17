@@ -10,6 +10,7 @@ url_prefix = "/bugreport"
 [[nav]]
 label = "Bug reports"
 path = "/"
+group = "configure"
 icon = "🐛"
 
 [host]

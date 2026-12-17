@@ -11,25 +11,32 @@ seed = "scribble.seed:seed_defaults"   # module:callable run once after register
 # What Scribble exposes to a host (e.g. lotek) beyond the basics. Read from the wheel-shipped manifest at
 # discovery time (importlib.resources), so the host renders exactly the sidebar entries the extension
 # declares here. `path` is relative to the extension's url_prefix; `icon` is an optional glyph. Order
-# here is the sidebar order.
+# here is the order within a sidebar group. `group` names the lotek sidebar group the entry sits in
+# (operate | utility | report | infrastructure | configure); a host that predates the key ignores it,
+# and one that does not know the value places the entry itself. The label names the function; lotek
+# shows the extension's own name beside it.
 [[nav]]
-label = "Scribble"
+label = "Report overview"
 path = "/"
+group = "report"
 icon = "◈"
 
 [[nav]]
-label = "Report Boards"
+label = "Report boards"
 path = "/engagements"
+group = "report"
 icon = "◆"
 
 [[nav]]
-label = "Vuln Library"
+label = "Vuln library"
 path = "/library"
+group = "report"
 icon = "▤"
 
 [[nav]]
-label = "Assessment Types"
+label = "Assessment types"
 path = "/assessment-types"
+group = "configure"
 icon = "⚙"
 
 # Report Themes (ext#113). Deliberately IS a sidebar entry rather than a link buried in the report
@@ -37,8 +44,9 @@ icon = "⚙"
 # report inherits), which is administration, not something you reach from inside one engagement's
 # report. The routes behind it are admin-gated regardless of who can see the link.
 [[nav]]
-label = "Report Themes"
+label = "Report themes"
 path = "/themes"
+group = "configure"
 icon = "◐"
 
 # What this Scribble checkout supports, for a host that FEATURE-DETECTS instead of hard-assuming
