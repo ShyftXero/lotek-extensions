@@ -13,8 +13,9 @@ url_prefix = "/registrar"
 
 # What Registrar exposes to a host (lotek). Appended verbatim to the generated extension.toml.
 [[nav]]
-label = "Registrar"
+label = "Offensive infra"
 path = "/"
+group = "utility"
 icon = "⌘"
 
 # How this extension plugs into generic HOST surfaces. A NEW top-level table on purpose: the staging

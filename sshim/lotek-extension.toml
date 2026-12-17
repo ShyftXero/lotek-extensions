@@ -4,12 +4,14 @@
 # sshim has NO seed step, so the `seed` key is omitted.
 [mount]
 name = "sshim"
+label = "sshim"                # how lotek names it: sidebar codename, settings, docs
 entrypoint = "sshim"              # importable module exposing register(...)
 url_prefix = "/sshim"
 
 [[nav]]
-label = "sshim"
+label = "Pivots"
 path = "/"
+group = "utility"
 icon = "🛰️"
 
 [host]

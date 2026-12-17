@@ -21,8 +21,9 @@ seed = "vector.seed:seed_defaults"   # module:callable run once after register()
 # of this one — it pointed operators at the identical page. `/diagrams` remains a live route (for
 # existing links/bookmarks); it just no longer gets its own sidebar entry.
 [[nav]]
-label = "Vector"
+label = "Attack paths"
 path = "/"
+group = "report"
 icon = "◭"
 
 # How this extension plugs into generic HOST surfaces. A NEW top-level table on purpose: the staging
