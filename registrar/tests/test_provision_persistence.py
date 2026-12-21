@@ -229,6 +229,78 @@ def test_approve_refuses_delete_record_with_traversal_record_id(session_factory)
                             is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
 
 
+def test_approve_refuses_unbound_delete_record_with_traversal_record_id(session_factory):
+    # Unbound (admin) DNS verbs must still pass input hygiene — the check is hoisted ahead of the
+    # unbound early-return, so an admin cannot smuggle a path-traversal record_id past it.
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "delete_record", {"domain": "example.com", "record_id": "../.."}, initiator)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+
+
+def test_approve_refuses_unbound_delete_record_with_traversal_domain(session_factory):
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "delete_record", {"domain": "evil/../x", "record_id": "abc"}, initiator)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+
+
+def test_visible_servers_surfaces_unbound_transient_to_admin_only(session_factory):
+    # An unbound (org-level) transient droplet must be visible to an admin and hidden from a plain
+    # operator — never invisible to everyone. Mounted lotek always passes a concrete frozenset, never None.
+    eng = uuid.uuid7()
+    with session_factory() as db:
+        db.add(Server(provider="digitalocean", provider_ref="do-unbound", name="orphan",
+                      state=ServerState.active, engagement_id=None))  # kind defaults to transient
+        db.commit()
+        admin_view = service.visible_servers(db, visible_engagement_ids=frozenset({eng}), is_admin=True)
+        op_view = service.visible_servers(db, visible_engagement_ids=frozenset({eng}), is_admin=False)
+    assert any(s.provider_ref == "do-unbound" for s in admin_view)
+    assert not any(s.provider_ref == "do-unbound" for s in op_view)
+
+
+def test_approve_dispatch_failure_marks_failed_and_blocks_reapprove(session_factory, monkeypatch):
+    # The row is claimed (pending->executing) and committed BEFORE the provider side-effect, so a failed
+    # dispatch leaves a non-re-approvable 'failed' row — never a pending row that re-provisions on retry.
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+
+    def boom(*a, **k):
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(service, "_dispatch", boom)
+    with session_factory() as db:
+        staged = _stage(db, "create_node", {"name": "box"}, initiator)
+        db.commit()
+        with pytest.raises(RuntimeError):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+        db.refresh(staged)
+        assert staged.status == "failed"
+        assert db.scalars(select(Server)).all() == []  # nothing persisted on failure
+        with pytest.raises(service.ConfirmationRequired):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+
+
+def test_approve_upload_ssh_key_requires_admin(session_factory):
+    # upload_ssh_key mutates the shared cloud account (org-level) -> admin approver only, even when bound.
+    eng = uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "upload_ssh_key", {"name": "k", "public_key": "ssh-ed25519 AAAA"},
+                        initiator, engagement_id=eng)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+
+
 def test_provision_form_renders(client):
     r = client.get("/registrar/provision")
     assert r.status_code == 200

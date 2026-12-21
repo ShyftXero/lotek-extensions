@@ -4,7 +4,7 @@ A driver is an ABC; concrete backends implement it. The MVP ships one **in-memor
 (``null``) so the whole gate/audit/staging machinery is exercised without any egress or credentials.
 
 Real backends:
-- ``LibcloudCompute``: DigitalOcean, Vultr, AWS, Azure via apache-libcloud (``providers`` extra).
+- ``LibcloudCompute``: DigitalOcean, Vultr, AWS, Azure via apache-libcloud (a hard dependency).
 - ``IncusCompute``: Incus VMs via the Incus REST API over a Unix socket (no extra dep).
 - ``LibcloudDns``: DigitalOcean DNS, GoDaddy, Namecheap via apache-libcloud DNS module.
 - ``NameComDns``: name.com REST API (no libcloud driver exists for name.com).
@@ -336,14 +336,14 @@ def _provider_secret(provider: str, field_name: str, secrets: dict | None) -> st
 class LibcloudCompute(ComputeDriver):
     """apache-libcloud compute driver (DigitalOcean, Vultr, AWS EC2, Azure ARM).
 
-    Requires the ``providers`` extra (``pip install registrar[providers]``).
+    Backed by apache-libcloud (a hard dependency of this extension).
     Credentials: the host settings seam (``secrets=``) first, then
     REGISTRAR_<PROVIDER>_KEY / _SECRET / _REGION for standalone.
     """
 
     def __init__(self, provider: str, secrets: dict | None = None):
         if not _LIBCLOUD_COMPUTE:
-            raise RuntimeError("apache-libcloud not installed; pip install registrar[providers]")
+            raise RuntimeError("apache-libcloud not installed (it is a hard dependency; run `uv sync`)")
         lc_name = _LC_PROVIDER_MAP.get(provider)
         if lc_name is None:
             raise ValueError(f"unsupported libcloud provider: {provider!r}")
@@ -497,13 +497,13 @@ _LC_DNS_MAP = {
 class LibcloudDns(DnsDriver):
     """apache-libcloud DNS driver (DigitalOcean, GoDaddy, Namecheap).
 
-    Requires the ``providers`` extra.
+    Backed by apache-libcloud (a hard dependency of this extension).
     Env: REGISTRAR_<PROVIDER>_KEY, REGISTRAR_<PROVIDER>_SECRET
     """
 
     def __init__(self, provider: str):
         if not _LIBCLOUD_DNS:
-            raise RuntimeError("apache-libcloud not installed; pip install registrar[providers]")
+            raise RuntimeError("apache-libcloud not installed (it is a hard dependency; run `uv sync`)")
         lc_name = _LC_DNS_MAP.get(provider)
         if lc_name is None:
             raise ValueError(f"unsupported libcloud DNS provider: {provider!r}")

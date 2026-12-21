@@ -97,7 +97,9 @@ def dashboard():
 def provision_form():
     """Human form to provision a server. Submitting STAGES a confirm-tier ``create_node`` — it does not
     provision immediately; a DIFFERENT interactive operator approves it on the dashboard (two-person
-    control, INV-EXT-02). A solo operator uses the PAT machine API to stage, then approves here."""
+    control, INV-EXT-02). There is no solo path: a PAT stages under the issuing user's id, so staging via
+    PAT and then approving in the browser is the same actor and ``approve`` refuses it (confirmer !=
+    initiator)."""
     if not host_can_write():
         abort(403)
     return render_template(
