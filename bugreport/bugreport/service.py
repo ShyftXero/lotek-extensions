@@ -21,6 +21,7 @@ import uuid
 from datetime import UTC, timedelta
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from bugreport.db import utcnow
@@ -319,6 +320,7 @@ def _clean_filename(raw: object) -> str:
 def attach(
     db: Session, blobs, report_id: uuid.UUID, *, actor_id: uuid.UUID | None, is_admin: bool,
     filename: object, claimed_type: object, stream, max_bytes: int = MAX_ATTACHMENT_BYTES,
+    inline_only: bool = False, attachment_id: uuid.UUID | None = None,
 ) -> Attachment:
     """Store one uploaded file against a report the caller may see.
 
@@ -333,6 +335,14 @@ def attach(
         raise Denied("no such report")
     if report.status is ReportStatus.deleted:
         raise Denied("this report was deleted by an admin and can no longer be changed")
+    if attachment_id is not None:
+        previous = db.get(Attachment, attachment_id)
+        if previous is not None:
+            if previous.report_id != report_id or previous.uploader_id != actor_id:
+                raise Denied("invalid upload identifier")
+            if inline_only and previous.content_type not in INLINE_SAFE_TYPES:
+                raise Invalid("Use a PNG, JPEG, GIF, or WebP image with matching file content.")
+            return previous
     existing = db.scalar(
         select(func.count()).select_from(Attachment).where(Attachment.report_id == report.id)
     )
@@ -341,14 +351,27 @@ def attach(
 
     head = stream.read(16) or b""
     serve_as = _sniff(head, claimed_type)
+    if inline_only and serve_as not in INLINE_SAFE_TYPES:
+        raise Invalid("Use a PNG, JPEG, GIF, or WebP image with matching file content.")
     row = Attachment(
+        id=attachment_id,
         report_id=report.id,
         uploader_id=actor_id,
         filename=_clean_filename(filename),
         content_type=serve_as,
     )
     db.add(row)
-    db.flush()  # assign the PK; the object key is derived from it
+    try:
+        db.flush()  # The object key is derived from the attachment ID.
+    except IntegrityError:
+        # Another request can finish this upload while this request waits for its insert lock.
+        db.rollback()
+        previous = db.get(Attachment, attachment_id) if attachment_id is not None else None
+        if previous is None or previous.report_id != report_id or previous.uploader_id != actor_id:
+            raise
+        if inline_only and previous.content_type not in INLINE_SAFE_TYPES:
+            raise Invalid("Use a PNG, JPEG, GIF, or WebP image with matching file content.") from None
+        return previous
     try:
         ref = blobs.put(row.id, _CappedHeadReader(head, stream, max_bytes), content_type=serve_as)
     except (Denied, Invalid):

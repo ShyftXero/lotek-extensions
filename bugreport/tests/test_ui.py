@@ -96,19 +96,19 @@ def test_a_read_only_account_cannot_write(client, hooks):
     assert loaded(client, rid).title == "filed while writable"
 
 
-def test_empty_and_oversized_text_shows_an_error_banner(client):
-    """Invalid INPUT now Post/Redirect/Gets back to the list with an inline error banner instead of a
-    bare 400 error page. (Authorization refusals stay hard 4xx — see the read-only + tombstone tests.)"""
+def test_empty_and_oversized_text_preserves_the_draft(client):
+    """Rejected form values stay in the response, not in a cookie or redirect query string."""
     for data in (
         {"title": "   ", "body": "x"},
         {"title": "a" * (MAX_TITLE + 1), "body": ""},
         {"title": "ok", "body": "b" * (MAX_BODY + 1)},
     ):
         resp = client.post("/bugreport/", data=data)
-        assert resp.status_code == 302
-        assert "error=" in resp.headers["Location"]
-        assert '<p class="br-banner br-banner-err">' in client.get(
-            resp.headers["Location"]).get_data(as_text=True)
+        assert resp.status_code == 400
+        html = resp.get_data(as_text=True)
+        assert '<p class="br-banner br-banner-err">' in html
+        assert data["body"] + "</textarea>" in html
+        assert "Set-Cookie" not in resp.headers
 
 
 def test_an_unknown_status_shows_an_error_banner(client, hooks):
