@@ -2,8 +2,8 @@
 
 Held on ``app.extensions['registrar']`` by ``register()`` so views can reach the session factory, injected
 host models/capabilities, and the base template. ``extras`` is the seam a host fills with its capability
-bundle (``extras['host']`` / ``current_actor`` / ``can_write`` / ``host_findings``); standalone leaves it
-empty and every accessor degrades safely.
+bundle (``extras['host']`` / ``current_actor`` / ``can_write`` / ``extension_setting`` / ``findings``);
+standalone leaves it empty and every accessor degrades safely.
 """
 
 from __future__ import annotations

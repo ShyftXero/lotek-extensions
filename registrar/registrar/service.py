@@ -98,6 +98,63 @@ def provision_args(args: dict) -> dict:
     return out
 
 
+def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
+                    engagement_id=None) -> None:
+    """Reflect an executed compute action into the ``registrar_servers`` inventory.
+
+    The dashboard and the SSH tunnel both read ``Server`` rows. Without this, an approved ``create_node``
+    would boot a droplet on the provider that NEVER appears in lotek — an invisible, billable orphan with
+    no SSH link and no reconcile anchor. Runs in the SAME transaction as the staged-status flip and the
+    audit (the caller commits once), so inventory, audit, and status land atomically; a failure here
+    aborts the whole action exactly like an audit failure does (INV-AUDIT-03 posture), rather than
+    silently diverging the inventory from reality.
+
+    Keyed on ``(provider, provider_ref)`` and idempotent, so a replayed execution never double-inserts.
+    """
+    if verb == "create_node":
+        node = (result or {}).get("node") or {}
+        ref = node.get("provider_ref")
+        if not ref:
+            return
+        existing = db.scalar(
+            select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+        )
+        if existing is None:
+            db.add(Server(
+                kind=ServerKind.transient,
+                state=ServerState.active,
+                name=str(node.get("name") or args.get("name") or "node")[:255],
+                provider=provider,
+                provider_ref=str(ref),
+                ip=node.get("ip"),
+                role=(str(args.get("role"))[:120] if args.get("role") else None),
+                engagement_id=engagement_id,
+            ))
+        else:
+            existing.state = ServerState.active
+            if node.get("ip"):
+                existing.ip = node.get("ip")
+    elif verb == "destroy_node":
+        ref = args.get("provider_ref")
+        if ref:
+            for s in db.scalars(
+                select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+            ).all():
+                s.state = ServerState.destroyed
+                s.destroyed_at = datetime.now(UTC)
+    elif verb in ("start_node", "restart_node"):
+        ref = args.get("provider_ref")
+        if ref:
+            s = db.scalar(
+                select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+            )
+            if s is not None:
+                s.state = ServerState.active
+                node = (result or {}).get("node") or {}
+                if node.get("ip"):
+                    s.ip = node.get("ip")
+
+
 def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
                 "start_node", "stop_node", "restart_node",
@@ -203,6 +260,10 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     staged.status = "executed"
     staged.confirmed_by = confirmer_id
     staged.confirmed_at = datetime.now(UTC)
+    # Reflect the executed action into the server inventory (same transaction) so a provisioned droplet
+    # actually shows up in lotek instead of running as an invisible orphan. See _persist_result.
+    _persist_result(db, verb=staged.verb, provider=staged.provider, args=args, result=result,
+                    engagement_id=staged.engagement_id)
     record_audit(db, verb=staged.verb, provider=staged.provider, tier=Tier.confirm, actor=confirmer_name,
                  result="executed", args=args, host_audit=host_audit, subject_id=staged.id)
     db.commit()

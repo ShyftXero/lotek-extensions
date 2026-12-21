@@ -13,6 +13,13 @@
   {% if request.args.get('notice') %}<div style="margin:0 0 14px;padding:9px 12px;border-radius:6px;background:#12341f;color:#8ff0b0;font-size:13px">{{ request.args.get('notice') }}</div>{% endif %}
   {% if request.args.get('error') %}<div style="margin:0 0 14px;padding:9px 12px;border-radius:6px;background:#3a1720;color:#ff9db0;font-size:13px">{{ request.args.get('error') }}</div>{% endif %}
 
+  {% if can_write %}
+  <div style="margin:0 0 18px">
+    <a href="{{ url_for('registrar.provision_form') }}"
+       style="display:inline-block;padding:8px 14px;border:1px solid #2f5a6b;background:#12283a;color:#8fd0f0;border-radius:6px;text-decoration:none;font-size:13px">+ Provision a server</a>
+  </div>
+  {% endif %}
+
   <h2 style="font-size:15px;margin:18px 0 6px">Staged actions <span style="color:#7f93a3;font-weight:400">(awaiting approval)</span></h2>
   <p style="color:#7f93a3;margin:0 0 8px;font-size:12px">
     Confirm-tier actions an agent staged. A different interactive user approves (two-person control) or

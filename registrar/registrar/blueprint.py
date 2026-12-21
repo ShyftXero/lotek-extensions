@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, abort, redirect, render_template, url_for
+from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
@@ -10,13 +10,16 @@ from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
+    firewall_default_args,
     get_config,
     host_audit,
     host_can_operate_on,
     host_can_write,
     host_is_interactive,
+    host_setting,
     host_visible_engagement_ids,
     provider_secrets,
+    resolve_staged_engagement,
 )
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
@@ -25,10 +28,15 @@ from registrar.service import (
     _scope_included,
     approve,
     reject,
+    stage,
     visible_domains,
     visible_servers,
     visible_staged,
 )
+
+# Compute providers offered in the provision form. "null" is the in-memory dry-run backend (no egress);
+# "digitalocean" is the real libcloud backend. Others land as their drivers are proven (phase 4: aws).
+_PROVISION_PROVIDERS = ("digitalocean", "null")
 
 bp = Blueprint("registrar", __name__, template_folder="templates")
 
@@ -82,6 +90,64 @@ def dashboard():
         ]
     return render_template("registrar/list.html", servers=servers, domains=domains, audit=audit,
                            staged=staged, can_write=host_can_write())
+
+
+@bp.get("/provision")
+def provision_form():
+    """Human form to provision a server. Submitting STAGES a confirm-tier ``create_node`` — it does not
+    provision immediately; a DIFFERENT interactive operator approves it on the dashboard (two-person
+    control, INV-EXT-02). A solo operator uses the PAT machine API to stage, then approves here."""
+    if not host_can_write():
+        abort(403)
+    return render_template(
+        "registrar/provision.html",
+        providers=_PROVISION_PROVIDERS,
+        default_region=str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
+    )
+
+
+@bp.post("/provision")
+def provision_submit():
+    """Stage a ``create_node`` from the form. Never executes here (confirm-tier) — approval is the gated,
+    two-person step. The provider firewall source defaults to the configured guacd source (fail closed,
+    never world-open) when the form leaves it blank."""
+    if not host_can_write():
+        abort(403)
+    f = request.form
+    name = (f.get("name") or "").strip()
+    if not name:
+        return redirect(url_for("registrar.provision_form", error="A server name is required."))
+    provider = (f.get("provider") or "null").strip()
+    if provider not in _PROVISION_PROVIDERS:
+        return redirect(url_for("registrar.provision_form", error=f"Unknown provider {provider!r}."))
+    args: dict = {
+        "name": name,
+        "size": (f.get("size") or "s-1vcpu-1gb").strip(),
+        "region": (f.get("region") or "nyc1").strip(),
+    }
+    for key in ("image", "username", "ssh_public_key", "role"):
+        val = (f.get(key) or "").strip()
+        if val:
+            args[key] = val
+    cfg = get_config()
+    with cfg.session_factory() as db:
+        try:
+            engagement_id = resolve_staged_engagement(f.get("engagement_id"))
+        except ValueError as e:
+            return redirect(url_for("registrar.provision_form", error=str(e)))
+        except PermissionError as e:
+            return redirect(url_for("registrar.provision_form", error=str(e)))
+        # Carry the engagement into the args too, so provision_args tags the droplet eng-<id> and the
+        # per-engagement tag firewall covers it (drivers attach firewalls by tag).
+        if engagement_id is not None:
+            args["engagement_id"] = str(engagement_id)
+        args = firewall_default_args("create_node", args)  # fail-closed firewall source (never world-open)
+        stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
+              engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
+    return redirect(url_for(
+        "registrar.dashboard",
+        notice="Provision staged. A different operator approves it below to create the server.",
+    ))
 
 
 def _load_visible_staged_or_404(db, staged_id):

@@ -770,6 +770,7 @@ name = "registrar"
 version = "0.1.0.dev0"
 source = { editable = "." }
 dependencies = [
+    { name = "apache-libcloud" },
     { name = "flask" },
     { name = "flask-sock" },
     { name = "flask-wtf" },
@@ -786,13 +787,12 @@ dev = [
     { name = "ruff" },
 ]
 providers = [
-    { name = "apache-libcloud" },
     { name = "twilio" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "apache-libcloud", marker = "extra == 'providers'", specifier = ">=3.8" },
+    { name = "apache-libcloud", specifier = ">=3.8" },
     { name = "flask", specifier = ">=3.0.0" },
     { name = "flask-sock", specifier = ">=0.7.0" },
     { name = "flask-wtf", specifier = ">=1.2.0" },
