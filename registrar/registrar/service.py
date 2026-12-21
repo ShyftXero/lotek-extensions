@@ -98,6 +98,45 @@ def provision_args(args: dict) -> dict:
     return out
 
 
+# Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
+# the ones that can cross tenancy if the ref is not checked against the action's engagement.
+_NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node")
+
+
+def _target_servers(db: Session, provider: str, ref, engagement_id):
+    """Inventory rows a by-ref action may touch. Scoped to the action's engagement when it is bound, so a
+    persist never mutates another engagement's server; unbound (admin) actions match by ref alone."""
+    stmt = select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+    if engagement_id is not None:
+        stmt = stmt.where(Server.engagement_id == engagement_id)
+    return db.scalars(stmt).all()
+
+
+def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, engagement_id) -> None:
+    """Refuse a by-ref action that targets infra outside the action's engagement (tenancy, INV-TENANCY).
+
+    The staging gate proves the initiator operates on ``staged.engagement_id`` and the approval gate
+    re-proves it for the confirmer — but neither checks that the ``provider_ref`` in the args actually
+    BELONGS to that engagement. Without this, an operator could stage e.g.
+    ``destroy_node(provider_ref=<another engagement's droplet>)`` bound to their OWN engagement, clear
+    both gates, and act on infrastructure they cannot see. An engagement-bound by-ref verb may only touch
+    a server tracked for that engagement. Unbound (``engagement_id is None``) actions are admin-only to
+    stage already, so they are not re-scoped here; ``create_node`` has no existing target and is exempt.
+    """
+    if verb not in _NODE_REF_VERBS or engagement_id is None:
+        return
+    ref = args.get("provider_ref")
+    if not ref:
+        return
+    server = db.scalar(
+        select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+    )
+    if server is None or server.engagement_id != engagement_id:
+        raise ApprovalDenied(
+            "target server is not tracked for this engagement (cross-engagement action refused)"
+        )
+
+
 def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
                     engagement_id=None) -> None:
     """Reflect an executed compute action into the ``registrar_servers`` inventory.
@@ -135,22 +174,21 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             if node.get("ip"):
                 existing.ip = node.get("ip")
     elif verb == "destroy_node":
+        # Only record a destroy the driver actually confirmed — a failed/again-billable droplet must not
+        # read as destroyed in the inventory (reconcile marks a truly-gone one `missing` separately).
+        if not (result or {}).get("destroyed"):
+            return
         ref = args.get("provider_ref")
         if ref:
-            for s in db.scalars(
-                select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
-            ).all():
+            for s in _target_servers(db, provider, ref, engagement_id):
                 s.state = ServerState.destroyed
                 s.destroyed_at = datetime.now(UTC)
     elif verb in ("start_node", "restart_node"):
         ref = args.get("provider_ref")
         if ref:
-            s = db.scalar(
-                select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
-            )
-            if s is not None:
+            node = (result or {}).get("node") or {}
+            for s in _target_servers(db, provider, ref, engagement_id):
                 s.state = ServerState.active
-                node = (result or {}).get("node") or {}
                 if node.get("ip"):
                     s.ip = node.get("ip")
 
@@ -256,6 +294,9 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
     args = json.loads(staged.args_json or "{}")
+    # Tenancy: a by-ref verb may only touch infra tracked for this action's engagement (INV-TENANCY).
+    _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
+                      engagement_id=staged.engagement_id)
     result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
     staged.status = "executed"
     staged.confirmed_by = confirmer_id

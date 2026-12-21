@@ -6,6 +6,7 @@ from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
+from registrar.cloudinit import _safe_public_key
 from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
@@ -125,10 +126,28 @@ def provision_submit():
         "size": (f.get("size") or "s-1vcpu-1gb").strip(),
         "region": (f.get("region") or "nyc1").strip(),
     }
-    for key in ("image", "username", "ssh_public_key", "role"):
+    for key in ("image", "role"):
         val = (f.get(key) or "").strip()
         if val:
             args[key] = val
+    # Username + a valid SSH key are REQUIRED: provision_args only renders the locked-down cloud-init
+    # (engagement user, injected key, ufw default-deny baseline) when BOTH are present, so a box provisioned
+    # without them would boot with no host firewall and rely solely on the separate provider-firewall
+    # action — fail-open. Requiring them here keeps every form-provisioned box fail-closed at first boot.
+    args["username"] = (f.get("username") or "operator").strip() or "operator"
+    pubkey = (f.get("ssh_public_key") or "").strip()
+    if not pubkey:
+        return redirect(url_for(
+            "registrar.provision_form",
+            error="An SSH public key is required — it is how you reach the box and what arms the "
+                  "locked-down cloud-init/ufw baseline.",
+        ))
+    if _safe_public_key(pubkey) == "":
+        return redirect(url_for(
+            "registrar.provision_form",
+            error="That is not a valid single-line SSH public key (expected: <type> <base64> [comment]).",
+        ))
+    args["ssh_public_key"] = pubkey
     cfg = get_config()
     with cfg.session_factory() as db:
         try:

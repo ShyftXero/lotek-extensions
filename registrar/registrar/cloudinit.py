@@ -11,6 +11,8 @@ renders the baseline plus whatever extra ``runcmd`` lines a caller passes.
 
 from __future__ import annotations
 
+import re
+
 # Default inbound posture, also the provider-firewall default (acceptance: closed except these).
 DEFAULT_INBOUND_PORTS: tuple[int, ...] = (22, 80, 443)
 
@@ -37,7 +39,7 @@ def render_cloud_init(
     source is configured or passed. ufw is defense in depth; the provider firewall is the real gate.
     """
     user = _safe_token(username) or "operator"
-    key = (ssh_public_key or "").strip()
+    key = _safe_public_key(ssh_public_key)
     packages = list(dict.fromkeys([*BASELINE_PACKAGES, *(extra_packages or [])]))
     ufw_cmds = ["ufw --force reset", "ufw default deny incoming", "ufw default allow outgoing"]
     if guacd_source:
@@ -124,3 +126,50 @@ def _safe_token(value: str) -> str:
     """A username safe to interpolate into cloud-init and a shell command. Drops anything else."""
     cleaned = "".join(ch for ch in (value or "") if ch.isalnum() or ch in "-_")
     return cleaned[:32]
+
+
+# The key types OpenSSH emits in an authorized_keys line. A value whose first field is not one of these
+# is not a public key we will write.
+_SSH_KEY_TYPES: frozenset[str] = frozenset({
+    "ssh-rsa", "ssh-ed25519", "ssh-dss",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+})
+
+# A plausible base64 blob: the base64 charset, optional trailing padding, nothing else.
+_SSH_KEY_BLOB = re.compile(r"\A[A-Za-z0-9+/]+={0,3}\Z")
+
+
+def _safe_public_key(value: str) -> str:
+    """An SSH public key safe to interpolate into cloud-init. Returns a normalized ``<type> <base64>``
+    line, or "" for anything that is not a well-formed single-line key.
+
+    SECURITY (ext#433 + residual review): the key is written under ``ssh_authorized_keys`` in a root
+    ``#cloud-config`` that is parsed as YAML at first boot. Two ways a crafted value injects root-run
+    directives (runcmd/users):
+
+    * A line break. ``"\\n"`` is the obvious one, but a YAML parser also breaks on NEL (``\\x85``), LS
+      (``\\u2028``), PS (``\\u2029``) and other control characters — a value/parser differential a plain
+      CR/LF check misses. We reject ANY character outside printable ASCII (0x20-0x7E), which covers all
+      of them at once.
+    * The free-form comment field. ``ssh-ed25519 AAA... a: b`` in a YAML block sequence parses as a
+      mapping, not a string, corrupting (or restructuring) the document. So we DROP the comment entirely
+      and return only ``<type> <base64>`` — a comment is cosmetic for authorized_keys and is the only
+      attacker-controlled free text here. The type is whitelisted and the blob is pure base64, so the
+      returned line is clean single-line ASCII by construction.
+
+    Sanitize-to-empty (not raise), mirroring ``_safe_token``; the caller's ``if key:`` guard then writes
+    no key, and the box boots with no authorized key (fail closed) rather than with an attacker's payload.
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7e for ch in text):
+        return ""
+    parts = text.split(None, 2)  # type, blob, optional comment — comment is dropped
+    if len(parts) < 2:
+        return ""
+    key_type, blob = parts[0], parts[1]
+    if key_type not in _SSH_KEY_TYPES or not _SSH_KEY_BLOB.match(blob):
+        return ""
+    return f"{key_type} {blob}"

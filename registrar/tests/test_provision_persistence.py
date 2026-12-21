@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
 from sqlalchemy import select
 
 from registrar import service
@@ -58,19 +59,57 @@ def test_approve_create_node_binds_engagement(session_factory):
     assert s.engagement_id == eng
 
 
-def test_approve_destroy_node_marks_destroyed(session_factory):
-    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+def test_persist_destroy_only_when_driver_confirms(session_factory):
+    eng = uuid.uuid7()
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="box-2",
-                      provider="null", provider_ref="null-deadbeef", ip="203.0.113.10"))
+                      provider="null", provider_ref="null-dead", ip="203.0.113.10", engagement_id=eng))
         db.commit()
-        staged = _stage(db, "destroy_node", {"provider_ref": "null-deadbeef"}, initiator)
-        db.commit()
-        service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True)
-        s = db.scalar(select(Server).where(Server.provider_ref == "null-deadbeef"))
+        # driver did NOT destroy -> inventory state unchanged (not a false "destroyed")
+        service._persist_result(db, verb="destroy_node", provider="null",
+                                args={"provider_ref": "null-dead"}, result={"destroyed": False},
+                                engagement_id=eng)
+        assert db.scalar(
+            select(Server).where(Server.provider_ref == "null-dead")).state is ServerState.active
+        # driver confirmed -> destroyed + timestamped
+        service._persist_result(db, verb="destroy_node", provider="null",
+                                args={"provider_ref": "null-dead"}, result={"destroyed": True},
+                                engagement_id=eng)
+        s = db.scalar(select(Server).where(Server.provider_ref == "null-dead"))
     assert s.state is ServerState.destroyed
     assert s.destroyed_at is not None
+
+
+def test_persist_is_scoped_to_engagement(session_factory):
+    eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="other-eng",
+                      provider="null", provider_ref="null-x", engagement_id=eng_b))
+        db.commit()
+        # an action bound to eng_a must never mutate eng_b's server
+        service._persist_result(db, verb="destroy_node", provider="null",
+                                args={"provider_ref": "null-x"}, result={"destroyed": True},
+                                engagement_id=eng_a)
+        s = db.scalar(select(Server).where(Server.provider_ref == "null-x"))
+    assert s.state is ServerState.active  # untouched across tenancy
+
+
+def test_approve_refuses_cross_engagement_by_ref_action(session_factory):
+    eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="victim",
+                      provider="null", provider_ref="null-victim", engagement_id=eng_b))
+        db.commit()
+        # staged against eng_a but targeting eng_b's droplet ref — must be denied before dispatch
+        staged = _stage(db, "destroy_node", {"provider_ref": "null-victim"}, initiator,
+                        engagement_id=eng_a)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True)
+        s = db.scalar(select(Server).where(Server.provider_ref == "null-victim"))
+    assert s.state is ServerState.active  # victim never touched
 
 
 def test_provision_form_renders(client):
@@ -80,10 +119,13 @@ def test_provision_form_renders(client):
     assert b"ssh_public_key" in r.data
 
 
+_VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
+
+
 def test_provision_submit_stages_create_node(client, session_factory):
     r = client.post("/registrar/provision", data={
         "name": "eng-box", "provider": "digitalocean", "size": "s-1vcpu-1gb",
-        "region": "nyc1", "username": "operator",
+        "region": "nyc1", "username": "operator", "ssh_public_key": _VALID_KEY,
     })
     assert r.status_code in (302, 303)  # redirect to dashboard with a notice
     with session_factory() as db:
@@ -97,7 +139,20 @@ def test_provision_submit_stages_create_node(client, session_factory):
 
 
 def test_provision_submit_requires_name(client, session_factory):
-    r = client.post("/registrar/provision", data={"provider": "digitalocean"})
+    r = client.post("/registrar/provision",
+                    data={"provider": "digitalocean", "ssh_public_key": _VALID_KEY})
     assert r.status_code in (302, 303)  # redirected back with an error, nothing staged
+    with session_factory() as db:
+        assert db.scalars(select(StagedAction)).all() == []
+
+
+def test_provision_submit_requires_valid_ssh_key(client, session_factory):
+    # missing key -> rejected (fail-open guard: no key means no cloud-init/ufw baseline)
+    r = client.post("/registrar/provision", data={"name": "no-key", "provider": "digitalocean"})
+    assert r.status_code in (302, 303)
+    # malformed key -> rejected
+    r = client.post("/registrar/provision", data={
+        "name": "bad-key", "provider": "digitalocean", "ssh_public_key": "not a key\nruncmd: evil"})
+    assert r.status_code in (302, 303)
     with session_factory() as db:
         assert db.scalars(select(StagedAction)).all() == []
