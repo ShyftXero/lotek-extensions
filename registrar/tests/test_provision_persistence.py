@@ -301,6 +301,33 @@ def test_approve_upload_ssh_key_requires_admin(session_factory):
                             is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
 
 
+def test_execute_direct_rejects_traversal_domain_on_list_records(session_factory):
+    # Direct-tier reads go through the same path-segment hygiene as the confirm gate.
+    with session_factory() as db:
+        with pytest.raises(ValueError):
+            service.execute_direct(db, verb="list_records", provider="null",
+                                   args={"domain": "evil/../x"})
+
+
+def test_execute_direct_rejects_traversal_provider_ref_on_get_node(session_factory):
+    with session_factory() as db:
+        with pytest.raises(ValueError):
+            service.execute_direct(db, verb="get_node", provider="null",
+                                   args={"provider_ref": "../../x"})
+
+
+def test_approve_rejects_unbound_node_verb_with_bad_provider_ref(session_factory):
+    # An unbound (admin) by-ref node verb must still pass provider_ref hygiene — the check is hoisted
+    # ahead of the unbound early-return, mirroring the DNS case.
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "destroy_node", {"provider_ref": "../evil"}, initiator)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+
+
 def test_provision_form_renders(client):
     r = client.get("/registrar/provision")
     assert r.status_code == 200

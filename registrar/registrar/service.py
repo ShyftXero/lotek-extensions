@@ -119,6 +119,32 @@ def _norm_domain(value) -> str:
     return (value or "").strip().rstrip(".").lower()
 
 
+# An opaque provider id (a droplet/instance ref, a DNS record id): alnum-led, then alnum/._- . Rejects
+# '/', '?', '#', '%', '..', whitespace and control chars so the value is safe as a URL path segment.
+_OPAQUE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _path_arg_error(verb: str, args: dict) -> str | None:
+    """Return a message if a value that becomes a provider API PATH SEGMENT is malformed, else None.
+
+    Shared by the confirm-tier gate (:func:`_authorize_target`) and the direct-tier executor
+    (:func:`execute_direct`), so NO tier — a read like ``get_node``/``list_records`` or an approved
+    outward action — can reach a driver's path builder (NameComDns ``.../domains/<domain>/records/<id>``,
+    Incus ``.../instances/<ref>``) with a traversing or injecting value. Pure input hygiene; tenancy is
+    separate (``_authorize_target`` / the read scope)."""
+    if verb in ("list_records", "upsert_record", "delete_record"):
+        if not _HOSTNAME_RE.fullmatch(_norm_domain(args.get("domain"))):
+            return "a valid domain is required for this action"
+        rid = str(args.get("record_id") or "")
+        if verb == "delete_record" and rid and not _OPAQUE_ID_RE.fullmatch(rid):
+            return "record_id has an unexpected format"
+    elif verb in _NODE_REF_VERBS or verb == "get_node":
+        ref = str(args.get("provider_ref") or "")
+        if ref and not _OPAQUE_ID_RE.fullmatch(ref):
+            return "provider_ref has an unexpected format"
+    return None
+
+
 def _target_servers(db: Session, provider: str, ref, engagement_id):
     """Inventory rows a by-ref action may touch. Scoped to the action's engagement when it is bound, so a
     persist never mutates another engagement's server; unbound (admin) actions match by ref alone."""
@@ -149,16 +175,12 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
     """
     if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
         raise ApprovalDenied("create_node name must be a valid hostname label")
-    if verb in _DNS_DOMAIN_VERBS:
-        # DNS input hygiene runs for EVERY caller (bound AND unbound/admin), ahead of the unbound return
-        # and the engagement-ownership check below: both values flow into a provider DNS API path
-        # (NameComDns .../domains/<domain>/records/<id>), so an admin's unbound action must not skip them.
-        if not _HOSTNAME_RE.fullmatch(_norm_domain(args.get("domain"))):
-            raise ApprovalDenied("a valid domain is required for this action")
-        if verb == "delete_record":
-            rid = str(args.get("record_id") or "")
-            if rid and not re.fullmatch(r"[A-Za-z0-9_-]+", rid):
-                raise ApprovalDenied("record_id has an unexpected format")
+    # Path-segment hygiene for EVERY caller (bound AND unbound/admin), ahead of the unbound return and the
+    # engagement checks below — a DNS domain/record_id or a node provider_ref must never reach a driver's
+    # path builder malformed. (execute_direct runs the same check for direct-tier reads.)
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ApprovalDenied(path_err)
     if verb in ("register_domain", "upload_ssh_key"):
         # Both mutate ORG-LEVEL provider state shared across engagements (a registered domain; an SSH key
         # in the shared cloud account), so neither is engagement-scopable: admin approver only.
@@ -323,6 +345,12 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
     args = args or {}
     if tier_of(verb) is not Tier.direct:
         raise ConfirmationRequired(f"verb '{verb}' is confirm-tier; it must be staged, not executed inline")
+    # Same path-segment hygiene the confirm gate applies, so a direct-tier read (get_node, list_records)
+    # cannot reach a driver's path builder with a traversing/injecting value. (Tenancy scoping of
+    # direct-tier reads is tracked separately — see the DNS read-scope follow-up.)
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ValueError(path_err)
     result = _dispatch(verb, provider, args, secrets=secrets)
     record_audit(db, verb=verb, provider=provider, tier=Tier.direct, actor=actor, result="executed",
                  args=args, host_audit=host_audit)
