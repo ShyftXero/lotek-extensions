@@ -101,6 +101,15 @@ def provision_args(args: dict) -> dict:
 # Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
 # the ones that can cross tenancy if the ref is not checked against the action's engagement.
 _NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node")
+# Verbs that act on an existing DOMAIN identified by name; scoped by the domain's engagement checkout.
+_DNS_DOMAIN_VERBS = ("upsert_record", "delete_record")
+
+
+def _norm_domain(value) -> str:
+    """Canonical form for comparing a DNS name: case-folded, no trailing root dot, trimmed. Applied to
+    BOTH the arg and the stored name so the tenancy check has no validator/consumer differential (a
+    ``Victim.Example.`` stored name and a ``victim.example`` arg must compare equal, not slip the gate)."""
+    return (value or "").strip().rstrip(".").lower()
 
 
 def _target_servers(db: Session, provider: str, ref, engagement_id):
@@ -112,29 +121,57 @@ def _target_servers(db: Session, provider: str, ref, engagement_id):
     return db.scalars(stmt).all()
 
 
-def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, engagement_id) -> None:
-    """Refuse a by-ref action that targets infra outside the action's engagement (tenancy, INV-TENANCY).
+def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, engagement_id,
+                      is_admin: bool = False) -> None:
+    """Refuse a confirm-tier action that targets infra OUTSIDE the action's engagement (tenancy).
 
     The staging gate proves the initiator operates on ``staged.engagement_id`` and the approval gate
-    re-proves it for the confirmer — but neither checks that the ``provider_ref`` in the args actually
-    BELONGS to that engagement. Without this, an operator could stage e.g.
-    ``destroy_node(provider_ref=<another engagement's droplet>)`` bound to their OWN engagement, clear
-    both gates, and act on infrastructure they cannot see. An engagement-bound by-ref verb may only touch
-    a server tracked for that engagement. Unbound (``engagement_id is None``) actions are admin-only to
-    stage already, so they are not re-scoped here; ``create_node`` has no existing target and is exempt.
+    re-proves it for the confirmer — but neither checks that the action's TARGET (a droplet ref, a domain
+    name, a firewall tag) actually BELONGS to that engagement. Without this, an operator could stage e.g.
+    ``destroy_node(provider_ref=<another engagement's droplet>)`` or ``delete_record(domain=<another
+    engagement's domain>)`` bound to their OWN engagement, clear both gates, and act on infrastructure
+    they cannot see. So:
+
+    * ``register_domain`` creates org-level inventory -> admin only (no engagement owns a domain yet).
+    * Unbound (``engagement_id is None``) actions are gated on ``is_admin`` by :func:`approve`; nothing to
+      re-scope here (an admin manages org infra). ``create_node`` has no existing target and is exempt.
+    * A bound ``destroy/start/stop/restart`` may only touch a Server tracked for that engagement.
+    * A bound ``upsert_record/delete_record`` may only touch a Domain checked out to that engagement.
+    * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``).
     """
-    if verb not in _NODE_REF_VERBS or engagement_id is None:
+    if verb == "register_domain":
+        if not is_admin:
+            raise ApprovalDenied("register_domain is org-level and requires an admin approver")
         return
-    ref = args.get("provider_ref")
-    if not ref:
+    if engagement_id is None:
         return
-    server = db.scalar(
-        select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
-    )
-    if server is None or server.engagement_id != engagement_id:
-        raise ApprovalDenied(
-            "target server is not tracked for this engagement (cross-engagement action refused)"
+    if verb in _NODE_REF_VERBS:
+        ref = args.get("provider_ref")
+        if not ref:
+            return
+        server = db.scalar(
+            select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
         )
+        if server is None or server.engagement_id != engagement_id:
+            raise ApprovalDenied(
+                "target server is not tracked for this engagement (cross-engagement action refused)"
+            )
+    elif verb in _DNS_DOMAIN_VERBS:
+        name = _norm_domain(args.get("domain"))
+        if not name:
+            raise ApprovalDenied("a domain is required for this action")
+        # Compare normalized on BOTH sides (no SQL-side case/dot differential).
+        match = next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == name), None)
+        if match is None or match.checked_out_to != engagement_id:
+            raise ApprovalDenied(
+                "target domain is not checked out to this engagement (cross-engagement action refused)"
+            )
+    elif verb == "set_firewall_rules":
+        ref = str(args.get("provider_ref") or "")
+        if ref and ref != f"eng-{engagement_id}":
+            raise ApprovalDenied(
+                "firewall tag does not match this engagement (cross-engagement action refused)"
+            )
 
 
 def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
@@ -302,9 +339,9 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     if eng is None and not is_admin:
         raise ApprovalDenied("org-level (unbound) actions require an admin approver")
     args = json.loads(staged.args_json or "{}")
-    # Tenancy: a by-ref verb may only touch infra tracked for this action's engagement (INV-TENANCY).
+    # Tenancy: an action may only touch infra tracked for its engagement (INV-TENANCY).
     _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
-                      engagement_id=staged.engagement_id)
+                      engagement_id=staged.engagement_id, is_admin=is_admin)
     result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
     staged.status = "executed"
     staged.confirmed_by = confirmer_id

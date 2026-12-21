@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from registrar import service
 from registrar.enums import ServerKind, ServerState
-from registrar.models import Server, StagedAction
+from registrar.models import Domain, Server, StagedAction
 
 
 def _stage(db, verb, args, initiator, *, provider="null", engagement_id=None):
@@ -123,6 +123,62 @@ def test_approve_unbound_action_requires_admin(session_factory):
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
                             is_interactive=True, can_write=True, is_admin=False)
+
+
+def test_approve_refuses_cross_engagement_dns_record(session_factory):
+    eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        db.add(Domain(name="victim.example", provider="null", checked_out_to=eng_b))
+        db.commit()
+        staged = _stage(db, "delete_record", {"domain": "victim.example", "record_id": "1"},
+                        initiator, engagement_id=eng_a)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+        d = db.scalar(select(Domain).where(Domain.name == "victim.example"))
+    assert d.checked_out_to == eng_b  # untouched
+
+
+def test_approve_allows_same_engagement_dns_record(session_factory):
+    eng = uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        db.add(Domain(name="Mine.Example.", provider="null", checked_out_to=eng))  # mixed case + dot
+        db.commit()
+        staged = _stage(db, "upsert_record",
+                        {"domain": "mine.example", "rtype": "A", "name": "@", "value": "203.0.113.5"},
+                        initiator, engagement_id=eng)
+        db.commit()
+        res = service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                              is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+    assert res.status == "executed"  # normalized name matches the engagement's domain
+
+
+def test_approve_register_domain_requires_admin(session_factory):
+    eng = uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "register_domain", {"name": "new.example"}, initiator, engagement_id=eng)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):  # bound + operator-ok, but still admin-only
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True,
+                            is_admin=False)
+
+
+def test_approve_refuses_firewall_for_foreign_tag(session_factory):
+    eng_a = uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "set_firewall_rules",
+                        {"provider_ref": f"eng-{uuid.uuid7()}", "source": "10.0.0.1/32"},
+                        initiator, engagement_id=eng_a)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
 
 
 def test_provision_form_renders(client):
