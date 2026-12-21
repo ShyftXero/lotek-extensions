@@ -184,7 +184,7 @@ def test_set_firewall_rules_is_fail_closed_without_a_source(session_factory):
         )
         result = approve(
             db, staged, confirmer_id=confirmer, confirmer_name="second",
-            is_interactive=True, can_write=True,
+            is_interactive=True, can_write=True, is_admin=True,  # unbound org-level firewall op
         )
     assert result.detail["firewall"]["rules"] == []
 
@@ -200,7 +200,7 @@ def test_set_firewall_rules_restricts_to_the_configured_source(session_factory):
         )
         result = approve(
             db, staged, confirmer_id=confirmer, confirmer_name="second",
-            is_interactive=True, can_write=True,
+            is_interactive=True, can_write=True, is_admin=True,  # unbound org-level firewall op
         )
     rules = result.detail["firewall"]["rules"]
     assert [r["port"] for r in rules] == [22, 80, 443]

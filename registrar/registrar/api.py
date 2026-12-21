@@ -32,6 +32,7 @@ from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
     ApprovalDenied,
     ConfirmationRequired,
+    _scope_included,
     approve,
     execute_direct,
     stage,
@@ -144,13 +145,19 @@ def approve_staged(staged_id: uuid.UUID):
     cfg = get_config()
     with cfg.session_factory() as db:
         staged = db.get(StagedAction, staged_id)
-        if staged is None:
+        # Scope the lookup the same way the UI does (INV-TENANCY-06): a staged id from another tenant must
+        # 404, not be approvable by guessing it. Mirrors blueprint._load_visible_staged_or_404.
+        if staged is None or not _scope_included(
+            staged.engagement_id, visible_engagement_ids=host_visible_engagement_ids(),
+            is_admin=current_actor_is_admin(),
+        ):
             abort(404)
         try:
             result = approve(db, staged, confirmer_id=current_actor_id(),
                              confirmer_name=current_actor_username(),
                              is_interactive=host_is_interactive(), can_write=host_can_write(),
-                             can_operate_on=host_can_operate_on, host_audit=host_audit(),
+                             can_operate_on=host_can_operate_on,
+                             is_admin=current_actor_is_admin(), host_audit=host_audit(),
                              secrets=provider_secrets())
         except ApprovalDenied as e:
             abort(403, str(e))

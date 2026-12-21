@@ -34,8 +34,9 @@ def test_approve_create_node_persists_active_server(session_factory):
     with session_factory() as db:
         staged = _stage(db, "create_node", {"name": "box-1", "role": "redirector"}, initiator)
         db.commit()
+        # unbound (org-level) create -> admin approver required
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True)
+                        is_interactive=True, can_write=True, is_admin=True)
         rows = db.scalars(select(Server)).all()
     assert len(rows) == 1
     s = rows[0]
@@ -110,6 +111,18 @@ def test_approve_refuses_cross_engagement_by_ref_action(session_factory):
                             is_interactive=True, can_write=True)
         s = db.scalar(select(Server).where(Server.provider_ref == "null-victim"))
     assert s.state is ServerState.active  # victim never touched
+
+
+def test_approve_unbound_action_requires_admin(session_factory):
+    # An unbound (org-level) action is admin-only to approve; a non-admin confirmer is refused, so it can
+    # never be the fail-open path around the engagement scope for a by-ref verb.
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "create_node", {"name": "orphan"}, initiator)  # no engagement -> unbound
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=False)
 
 
 def test_provision_form_renders(client):

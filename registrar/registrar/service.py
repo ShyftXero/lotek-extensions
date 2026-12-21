@@ -277,11 +277,17 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, host_audit=None, secrets: dict | None = None) -> ActionResult:
+            can_operate_on=None, is_admin: bool = False, host_audit=None,
+            secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
-    an interactive session, a confirmer different from the initiator, live write authz, AND — for an
-    engagement-bound action — the confirmer's own operator capability on that engagement re-checked at
-    execution time (never inherited from the initiator)."""
+    an interactive session, a confirmer different from the initiator, live write authz, AND:
+
+    * for an engagement-bound action, the confirmer's own operator capability on that engagement
+      re-checked at execution time (never inherited from the initiator); plus the by-ref target must be
+      tracked for that engagement (``_authorize_target``);
+    * for an UNBOUND (org-level) action, ``is_admin`` — unbound infra is admin-only to read, so it must be
+      admin-only to execute too, otherwise a non-admin could stage+approve an unbound by-ref verb against
+      any droplet and dodge the engagement scope entirely (fail-open tenancy gate)."""
     if staged.status != "pending":
         raise ConfirmationRequired(f"staged action is already {staged.status}")
     if not is_interactive:
@@ -293,6 +299,8 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     eng = staged.engagement_id
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
+    if eng is None and not is_admin:
+        raise ApprovalDenied("org-level (unbound) actions require an admin approver")
     args = json.loads(staged.args_json or "{}")
     # Tenancy: a by-ref verb may only touch infra tracked for this action's engagement (INV-TENANCY).
     _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,

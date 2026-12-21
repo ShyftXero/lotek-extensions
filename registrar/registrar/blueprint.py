@@ -194,7 +194,8 @@ def approve_staged_ui(staged_id):
             approve(db, staged, confirmer_id=current_actor_id(),
                     confirmer_name=current_actor_username(), is_interactive=host_is_interactive(),
                     can_write=host_can_write(), can_operate_on=host_can_operate_on,
-                    host_audit=host_audit(), secrets=provider_secrets())
+                    is_admin=current_actor_is_admin(), host_audit=host_audit(),
+                    secrets=provider_secrets())
             notice = "Staged action approved and executed."
             return redirect(url_for("registrar.dashboard", notice=notice))
         except (ApprovalDenied, ConfirmationRequired) as e:
