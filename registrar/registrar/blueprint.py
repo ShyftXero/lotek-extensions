@@ -154,16 +154,17 @@ def provision_submit():
     cfg = get_config()
     with cfg.session_factory() as db:
         try:
-            engagement_id = resolve_staged_engagement(f.get("engagement_id"))
+            # A provisioned server is always engagement-associated and auditable: when the operator picks
+            # no engagement, bind it to the default (lotek-adhoc), never leave it unbound. Resolve BOTH the
+            # chosen and the default engagement through the SAME operator gate, so a non-operator gets the
+            # PermissionError redirect either way. (Associating a server with MULTIPLE engagements is the
+            # next step — see the M:N follow-up.)
+            engagement_id = (resolve_staged_engagement(f.get("engagement_id"))
+                             or resolve_staged_engagement(default_engagement_id()))
         except ValueError as e:
             return redirect(url_for("registrar.provision_form", error=str(e)))
         except PermissionError as e:
             return redirect(url_for("registrar.provision_form", error=str(e)))
-        # A provisioned server is always engagement-associated and auditable: when the operator picks no
-        # engagement, bind it to the default (lotek-adhoc), never leave it unbound. (Associating a server
-        # with MULTIPLE engagements is the next step — see the M:N follow-up.)
-        if engagement_id is None:
-            engagement_id = default_engagement_id()
         # Carry the engagement into the args too, so provision_args tags the droplet eng-<id> and the
         # per-engagement tag firewall covers it (drivers attach firewalls by tag).
         args["engagement_id"] = str(engagement_id)
