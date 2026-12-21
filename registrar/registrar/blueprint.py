@@ -11,6 +11,7 @@ from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
+    default_engagement_id,
     firewall_default_args,
     get_config,
     host_audit,
@@ -158,10 +159,14 @@ def provision_submit():
             return redirect(url_for("registrar.provision_form", error=str(e)))
         except PermissionError as e:
             return redirect(url_for("registrar.provision_form", error=str(e)))
+        # A provisioned server is always engagement-associated and auditable: when the operator picks no
+        # engagement, bind it to the default (lotek-adhoc), never leave it unbound. (Associating a server
+        # with MULTIPLE engagements is the next step — see the M:N follow-up.)
+        if engagement_id is None:
+            engagement_id = default_engagement_id()
         # Carry the engagement into the args too, so provision_args tags the droplet eng-<id> and the
         # per-engagement tag firewall covers it (drivers attach firewalls by tag).
-        if engagement_id is not None:
-            args["engagement_id"] = str(engagement_id)
+        args["engagement_id"] = str(engagement_id)
         args = firewall_default_args("create_node", args)  # fail-closed firewall source (never world-open)
         stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
               engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())

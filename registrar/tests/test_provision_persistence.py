@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import select
 
 from registrar import service
+from registrar.deps import _LOTEK_ADHOC_ENGAGEMENT_ID
 from registrar.enums import ServerKind, ServerState
 from registrar.models import Domain, Server, StagedAction
 
@@ -310,8 +311,10 @@ def test_execute_direct_rejects_traversal_domain_on_list_records(session_factory
 
 
 def test_execute_direct_rejects_traversal_provider_ref_on_get_node(session_factory):
+    # Assert the SPECIFIC hygiene error (not the unknown-verb ValueError get_node would raise anyway), so
+    # the test genuinely proves the provider_ref guard fired before dispatch.
     with session_factory() as db:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="provider_ref"):
             service.execute_direct(db, verb="get_node", provider="null",
                                    args={"provider_ref": "../../x"})
 
@@ -351,6 +354,8 @@ def test_provision_submit_stages_create_node(client, session_factory):
     assert staged[0].verb == "create_node"
     assert staged[0].provider == "digitalocean"
     assert staged[0].status == "pending"
+    # No engagement was chosen -> the server defaults to the lotek-adhoc engagement (always associated).
+    assert staged[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
     assert servers == []  # staging must NOT provision inline
 
 
