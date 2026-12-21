@@ -16,6 +16,7 @@ Kept free of Flask so it is unit-testable. Invariants enforced here:
 from __future__ import annotations
 
 import json
+import re
 import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -145,6 +146,17 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         return
     if engagement_id is None:
         return
+    if verb == "create_node":
+        # create_node has no existing target, but a BOUND create must not smuggle a different engagement:
+        # the droplet tag (eng-<id>) decides which engagement firewall covers it and how the row binds.
+        # Force agreement with the authoritative staged engagement; reject a foreign engagement/tag.
+        arg_eng = args.get("engagement_id")
+        if arg_eng is not None and str(arg_eng) != str(engagement_id):
+            raise ApprovalDenied("create_node engagement does not match the staged engagement")
+        for tag in (args.get("tags") or []):
+            if str(tag).startswith("eng-") and str(tag) != f"eng-{engagement_id}":
+                raise ApprovalDenied("create_node carries a foreign engagement tag")
+        return
     if verb in _NODE_REF_VERBS:
         ref = args.get("provider_ref")
         if not ref:
@@ -160,7 +172,14 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         name = _norm_domain(args.get("domain"))
         if not name:
             raise ApprovalDenied("a domain is required for this action")
-        # Compare normalized on BOTH sides (no SQL-side case/dot differential).
+        # record_id flows into a provider DNS API path (e.g. NameComDns builds .../records/<id>); keep it
+        # to an opaque-id charset so it cannot traverse or inject into that path.
+        if verb == "delete_record":
+            rid = str(args.get("record_id") or "")
+            if rid and not re.fullmatch(r"[A-Za-z0-9_-]+", rid):
+                raise ApprovalDenied("record_id has an unexpected format")
+        # Domain.name is unique (one row per name), so a normalized-name match is unambiguous; compare
+        # normalized on BOTH sides (no SQL-side case/dot differential).
         match = next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == name), None)
         if match is None or match.checked_out_to != engagement_id:
             raise ApprovalDenied(

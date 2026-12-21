@@ -181,6 +181,44 @@ def test_approve_refuses_firewall_for_foreign_tag(session_factory):
                             is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
 
 
+def test_approve_refuses_create_node_with_foreign_engagement_tag(session_factory):
+    eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "create_node", {"name": "x", "tags": [f"eng-{eng_b}"]},
+                        initiator, engagement_id=eng_a)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+
+
+def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_factory):
+    eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "create_node", {"name": "x", "engagement_id": str(eng_b)},
+                        initiator, engagement_id=eng_a)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+
+
+def test_approve_refuses_delete_record_with_traversal_record_id(session_factory):
+    eng = uuid.uuid7()
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        db.add(Domain(name="mine.example", provider="null", checked_out_to=eng))
+        db.commit()
+        staged = _stage(db, "delete_record", {"domain": "mine.example", "record_id": "../../evil"},
+                        initiator, engagement_id=eng)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+
+
 def test_provision_form_renders(client):
     r = client.get("/registrar/provision")
     assert r.status_code == 200

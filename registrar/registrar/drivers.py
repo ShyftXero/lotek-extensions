@@ -41,7 +41,7 @@ except ImportError:
 
 try:
     from libcloud.dns.providers import get_driver as _lc_dns_driver
-    from libcloud.dns.types import Provider as _LC_DNS, RecordType as _LC_RecordType
+    from libcloud.dns.types import Provider as _LC_DNS
     _LIBCLOUD_DNS = True
 except ImportError:
     _LIBCLOUD_DNS = False

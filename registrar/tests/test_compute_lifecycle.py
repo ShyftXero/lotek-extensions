@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from registrar.drivers import NullCompute, NullDns, _ALL_VERBS, tier_of
+from registrar.drivers import _ALL_VERBS, NullCompute, NullDns, tier_of
 from registrar.enums import Tier
 
 
