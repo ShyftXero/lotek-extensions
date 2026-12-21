@@ -205,6 +205,16 @@ def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_fact
                             is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
 
 
+def test_approve_refuses_create_node_with_invalid_name(session_factory):
+    initiator, confirmer = uuid.uuid7(), uuid.uuid7()
+    with session_factory() as db:
+        staged = _stage(db, "create_node", {"name": "bad name; rm -rf /"}, initiator)
+        db.commit()
+        with pytest.raises(service.ApprovalDenied):
+            service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
+                            is_interactive=True, can_write=True, is_admin=True)
+
+
 def test_approve_refuses_delete_record_with_traversal_record_id(session_factory):
     eng = uuid.uuid7()
     initiator, confirmer = uuid.uuid7(), uuid.uuid7()

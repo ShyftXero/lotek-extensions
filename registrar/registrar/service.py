@@ -106,6 +106,12 @@ _NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node")
 _DNS_DOMAIN_VERBS = ("upsert_record", "delete_record")
 
 
+# A conservative hostname/droplet-name charset: an alnum-bounded label of dots/hyphens. Rejects spaces,
+# slashes, shell/path metacharacters and control chars, so the name is safe as a provider resource name
+# and as the stored Server.name.
+_HOSTNAME_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+
+
 def _norm_domain(value) -> str:
     """Canonical form for comparing a DNS name: case-folded, no trailing root dot, trimmed. Applied to
     BOTH the arg and the stored name so the tenancy check has no validator/consumer differential (a
@@ -139,7 +145,10 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
     * A bound ``destroy/start/stop/restart`` may only touch a Server tracked for that engagement.
     * A bound ``upsert_record/delete_record`` may only touch a Domain checked out to that engagement.
     * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``).
+    * ``create_node`` names must be a valid hostname label (bound and unbound).
     """
+    if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
+        raise ApprovalDenied("create_node name must be a valid hostname label")
     if verb == "register_domain":
         if not is_admin:
             raise ApprovalDenied("register_domain is org-level and requires an admin approver")
