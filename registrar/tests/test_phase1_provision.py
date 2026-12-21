@@ -274,6 +274,130 @@ def test_provider_secrets_reads_only_through_the_host_hook(app):
     assert "guacd_source" not in secrets
 
 
+# ── LibcloudCompute.create_node (fake libcloud driver, no apache-libcloud) ───────────────────────────
+
+
+class _FakeSize:
+    def __init__(self, id):
+        self.id = id
+
+
+class _FakeLocation:
+    def __init__(self, id):
+        self.id = id
+
+
+class _FakeImage:
+    def __init__(self, id, name):
+        self.id = id
+        self.name = name
+
+
+class _FakeNode:
+    def __init__(self, id, name, public_ips, state):
+        self.id = id
+        self.name = name
+        self.public_ips = public_ips
+        self.state = state
+
+
+class _FakeLibcloudDriver:
+    """Minimal apache-libcloud ``NodeDriver`` stand-in. Records the ``create_node`` call so a test can
+    assert how ``LibcloudCompute`` resolved size/region/image and mapped the per-provider kwargs."""
+
+    def __init__(self, key, secret, **kw):
+        self.init_kw = kw
+        self.create_kwargs = None
+
+    def list_sizes(self):
+        return [_FakeSize("s-1vcpu-1gb"), _FakeSize("s-4vcpu-8gb")]
+
+    def list_locations(self):
+        return [_FakeLocation("nyc1"), _FakeLocation("sfo3")]
+
+    def list_images(self):
+        # ubuntu-22 is NOT first: the fallback must select it by name, not by list position.
+        return [
+            _FakeImage("debian-12-x64", "Debian 12 x64"),
+            _FakeImage("ubuntu-22-04-x64", "Ubuntu 22.04 (LTS) x64"),
+            _FakeImage("fedora-40-x64", "Fedora 40 x64"),
+        ]
+
+    def create_node(self, *, name, size, image, location, **kw):
+        self.create_kwargs = {
+            "name": name, "size": size, "image": image, "location": location, **kw,
+        }
+        return _FakeNode("do-droplet-42", name, ["203.0.113.77"], "running")
+
+
+def _install_fake_libcloud(monkeypatch, provider_attrs):
+    """MIRROR the secrets-seam injection the libcloud factory tests use: flip the availability flag,
+    hand the factory our fake driver class, and stub the libcloud Provider enum."""
+    monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
+    monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _FakeLibcloudDriver)
+    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), provider_attrs))
+
+
+def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monkeypatch):
+    """DigitalOcean: explicit size/region/image resolve to the matching libcloud objects; ssh keys,
+    user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_tags; NodeInfo carries the node's
+    fields."""
+    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
+
+    info = driver.create_node(
+        name="edge", size="s-4vcpu-8gb", region="sfo3",
+        ssh_key_ids=["key-1", "key-2"], image="ubuntu-22-04-x64",
+        user_data="#cloud-config\nusers: []\n", tags=["eng-abc", "redirector"],
+    )
+
+    call = driver._driver.create_kwargs
+    assert call["size"].id == "s-4vcpu-8gb"         # explicit size resolved
+    assert call["location"].id == "sfo3"            # explicit region resolved
+    assert call["image"].id == "ubuntu-22-04-x64"   # explicit image resolved
+    # DigitalOcean -> ex_user_data (never ex_userdata), plus ex_ssh_key_ids and ex_tags.
+    assert call["ex_user_data"] == "#cloud-config\nusers: []\n"
+    assert "ex_userdata" not in call
+    assert call["ex_ssh_key_ids"] == ["key-1", "key-2"]
+    assert call["ex_tags"] == ["eng-abc", "redirector"]
+    # NodeInfo mirrors the fake node.
+    assert info.provider_ref == "do-droplet-42"
+    assert info.name == "edge"
+    assert info.ip == "203.0.113.77"
+    assert info.state == "running"
+
+
+def test_libcloud_create_node_falls_back_to_ubuntu_22_and_default_size_region(monkeypatch):
+    """image=None -> the ubuntu-22 image is chosen by NAME (not list position); size/region default to
+    s-1vcpu-1gb / nyc1."""
+    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
+
+    driver.create_node(name="edge")  # no size/region/image -> defaults + ubuntu-22 fallback
+
+    call = driver._driver.create_kwargs
+    assert call["size"].id == "s-1vcpu-1gb"
+    assert call["location"].id == "nyc1"
+    chosen = call["image"]
+    assert chosen.id == "ubuntu-22-04-x64"
+    assert "ubuntu" in chosen.name.lower() and "22" in chosen.name
+
+
+def test_libcloud_create_node_aws_maps_user_data_to_ex_userdata(monkeypatch):
+    """EC2 takes ex_userdata (one word), NOT ex_user_data — the per-provider branch must flip."""
+    _install_fake_libcloud(monkeypatch, {"EC2": "EC2"})
+    driver = get_compute(
+        "aws", secrets={"aws_key": "ak", "aws_secret": "sk", "aws_region": "us-east-1"},
+    )
+
+    driver.create_node(name="edge", user_data="#cloud-config\n", tags=["eng-xyz"])
+
+    call = driver._driver.create_kwargs
+    assert call["ex_userdata"] == "#cloud-config\n"
+    assert "ex_user_data" not in call
+    assert call["ex_tags"] == ["eng-xyz"]
+
+
 # ── DigitalOcean firewall adapter (fake driver, no libcloud) ────────────────────────────────────────
 
 
