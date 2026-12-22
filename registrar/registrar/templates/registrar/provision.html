@@ -89,14 +89,17 @@
         <label class="pv-field{{ ' bad' if errors.get('engagement_id') }}">
           <span class="lab">Engagement</span>
           {% if engagement_choices %}
-          <input class="pv-input" name="engagement_id" id="pv-eng" list="pv-eng-list"
-                 value="{{ form.get('engagement_id', '') }}" placeholder="(blank = lotek-adhoc shared)">
-          <datalist id="pv-eng-list">{% for e in engagement_choices %}<option value="{{ e }}">{% endfor %}</datalist>
+          <select class="pv-select" name="engagement_id" id="pv-eng">
+            <option value="">(blank = lotek-adhoc shared)</option>
+            {% for e in engagement_choices %}
+            <option value="{{ e.id }}"{{ ' selected' if form.get('engagement_id') == e.id }}>{{ e.label }}</option>
+            {% endfor %}
+          </select>
           {% else %}
           <input class="pv-input" name="engagement_id" id="pv-eng"
                  value="{{ form.get('engagement_id', '') }}" placeholder="(blank = lotek-adhoc shared)">
           {% endif %}
-          <span class="pv-help">Binds the server + its tag firewall to an engagement. Blank = the SHARED <strong>lotek-adhoc</strong> engagement (associated + auditable, but visible to every adhoc member). Pick a specific engagement to scope it. <em>(A by-name picker needs a core hook — planned.)</em></span>
+          <span class="pv-help">Binds the server + its tag firewall to an engagement. Choose by name (<em>Client — Engagement</em>). Blank = the SHARED <strong>lotek-adhoc</strong> engagement (associated + auditable, but visible to every adhoc member). Pick a specific engagement to scope it.</span>
           {% if errors.get('engagement_id') %}<span class="pv-err">{{ errors['engagement_id'] }}</span>{% endif %}
         </label>
       </fieldset>

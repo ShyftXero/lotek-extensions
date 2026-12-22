@@ -54,3 +54,39 @@ def test_form_provider_switch_reloads_catalog(app, client):
     # provider's catalog is what populated the pickers.
     r = client.get("/registrar/provision?provider=null")
     assert b"Kali Linux (marketplace)" in r.data
+
+
+def test_form_engagement_picker_offers_names_not_uuids(app, client, hooks):
+    # The engagement field is a BY-NAME <select> ("Client — Engagement"), built from the host
+    # engagement_summaries hook; the opaque UUID is only the option value (submitted over the wire).
+    import uuid
+    e1, e2 = uuid.uuid4(), uuid.uuid4()
+    hooks["engagement_summaries"] = [
+        {"id": e1, "name": "Q4 External", "client_id": uuid.uuid4(), "client_name": "Acme Corp"},
+        {"id": e2, "name": "Red Team", "client_id": uuid.uuid4(), "client_name": "Beta LLC"},
+    ]
+    install_setting(app, fw_relay_host="203.0.113.1")
+    r = client.get("/registrar/provision?provider=null")
+    assert r.status_code == 200
+    body = r.data
+    assert b'<select class="pv-select" name="engagement_id"' in body   # a name picker, not UUID free-text
+    assert b"Acme Corp" in body and b"Q4 External" in body             # client + engagement name shown
+    assert b"Beta LLC" in body and b"Red Team" in body
+    assert str(e1).encode() in body and str(e2).encode() in body       # UUID is the option value
+
+
+def test_form_engagement_picker_excludes_non_operable(app, client, hooks):
+    # A visible-but-not-operable engagement is filtered out: resolve_staged_engagement requires operator
+    # capability, so offering it would only 403 at submit.
+    import uuid
+    ok, nope = uuid.uuid4(), uuid.uuid4()
+    hooks["engagement_summaries"] = [
+        {"id": ok, "name": "MineEng", "client_id": uuid.uuid4(), "client_name": "MineClient"},
+        {"id": nope, "name": "TheirsEng", "client_id": uuid.uuid4(), "client_name": "TheirsClient"},
+    ]
+    hooks["can_operate_on"] = lambda eid: eid == ok
+    install_setting(app, fw_relay_host="203.0.113.1")
+    r = client.get("/registrar/provision?provider=null")
+    body = r.data
+    assert str(ok).encode() in body and b"MineEng" in body
+    assert str(nope).encode() not in body and b"TheirsEng" not in body

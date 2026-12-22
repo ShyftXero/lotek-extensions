@@ -193,6 +193,22 @@ def host_visible_engagement_ids():
         return frozenset()
 
 
+def host_visible_engagements():
+    """Engagement summaries the current principal may read: a list of
+    ``{"id", "name", "client_id", "client_name"}`` dicts (host ``engagement_summaries`` hook), so the
+    provision form can offer engagements BY NAME instead of by opaque UUID. Scoped identically to
+    ``visible_engagement_ids`` on the host side. ``None`` standalone (no host / no scoping -> the form
+    falls back to free id entry). Mounted error -> ``[]`` (fail soft: a picker lookup must not break the
+    request it configures)."""
+    hook = _extras().get("engagement_summaries")
+    if hook is None:
+        return None
+    try:
+        return hook()
+    except Exception:  # noqa: BLE001 - a throwing host hook must not break provisioning
+        return []
+
+
 # Provider credential keys declared in lotek-extension.toml. Read through the host seam; never logged.
 _SECRET_KEYS = (
     "digitalocean_key", "digitalocean_region",
