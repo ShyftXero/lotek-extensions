@@ -17,6 +17,7 @@ from registrar.deps import (
     current_actor_is_admin,
     current_actor_username,
     default_engagement_id,
+    firewall_default_args,
     firewall_defaults,
     get_config,
     host_audit,
@@ -117,21 +118,30 @@ def _truthy(value) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-# Fields shown in the approve-confirm modal's summary card — a human-readable parse of the staged args so
-# an operator approves billable, attributable infra from a clear summary, not a raw JSON blob. The SSH
-# public key is deliberately excluded (long, and summarized as "key: provided").
-_SUMMARY_KEYS = ("name", "size", "region", "image", "username", "role", "source", "engagement_id")
+# Args shown as a presence marker instead of verbatim in the approve summary (key material — not a secret,
+# but long and not decision-relevant as raw text).
+_SUMMARY_REDACT = {"ssh_public_key": "key provided"}
 
 
 def _staged_summary(args_json: str) -> dict:
+    """A COMPLETE, human-readable parse of the staged args for the approve-confirm modal — the approver's
+    informed-consent surface for billable, attributable infra. Every arg is surfaced: nothing is silently
+    dropped, so a slipped-in field (e.g. a PAT-staged ``user_data`` that runs arbitrary root cloud-init at
+    boot) cannot hide from the approver. Key material is shown as a presence marker; custom ``user_data`` is
+    flagged prominently with its length; unparseable args are shown as-is rather than swallowed."""
     try:
         a = json.loads(args_json or "{}")
     except (ValueError, TypeError):
-        return {}
-    summary = {k: a[k] for k in _SUMMARY_KEYS if a.get(k)}
-    if a.get("ssh_public_key"):
-        summary["ssh_key"] = "provided"
-    return summary
+        return {"(unparseable args)": (args_json or "")[:200]}
+    out: dict = {}
+    for k, v in a.items():
+        if k in _SUMMARY_REDACT:
+            out[k] = _SUMMARY_REDACT[k]
+        elif k == "user_data":
+            out["⚠ user_data"] = f"CUSTOM cloud-init ({len(str(v))} chars) — runs as root at boot; review"
+        else:
+            out[k] = v
+    return out
 
 bp = Blueprint("registrar", __name__, template_folder="templates")
 
@@ -259,19 +269,6 @@ def provision_submit():
             errors["engagement_id"] = str(e)
             engagement_id = None
 
-        # Resolve the firewall now: refuse to provision a box lotek cannot reach (relay unresolvable).
-        fw = firewall_defaults()
-        image = (f.get("image") or "").strip()
-        is_windows = "windows" in image.lower()
-        opt_ip = _truthy(f.get("fw_add_current_ip"))
-        fw_built = build_engagement_firewall(
-            relay_host=fw["relay_host"], operator_ip=_client_ip() if opt_ip else None,
-            is_windows=is_windows, outbound_open=fw["outbound_open"])
-        if fw_built["relay_ip"] is None:
-            errors["firewall"] = ("Could not resolve the lotek relay host "
-                                  f"({fw['relay_host']!r}) — refusing to provision a box lotek cannot reach. "
-                                  "Set a resolvable relay host in registrar settings.")
-
         if errors:
             return _rerender_form(provider, form, errors)
 
@@ -282,13 +279,16 @@ def provision_submit():
         role = (f.get("role") or "").strip()
         if role:
             args["role"] = role
+        image = (f.get("image") or "").strip()
         if image:
             args["image"] = image
-        # Inbound is locked to the lotek relay IP (fail-closed, never world-open); the relay always keeps
-        # reach. (Applying the full composed provider firewall — operator opt-in IP, outbound posture,
-        # Windows RDP — at create time is the firewall-apply follow-up; the box boots relay-locked via ufw.)
-        args["source"] = fw_built["relay_ip"]
-        args["guacd_source"] = fw_built["relay_ip"]
+        # Firewall source stays AUTHORITATIVE to the admin's configured guacd source (fail-closed if unset),
+        # so the guacd SSH bridge keeps reach and we never override it with a hardcoded host. The engagement's
+        # lotek-relay-default inbound posture (plus the operator's opt-in IP / outbound / Windows RDP) is
+        # composed by the firewall ENGINE and shown in the form preview; it is applied to the PROVIDER
+        # firewall by set_firewall_rules (auto-apply-at-create is a tracked follow-up, #451), not by
+        # hijacking the cloud-init ufw source here.
+        args = firewall_default_args("create_node", args)
 
         # Self-serve: an interactive, non-denied operator provisions directly. A PAT/agent (not interactive)
         # or a denied operator (admin deny-list) falls back to the two-person staged path.

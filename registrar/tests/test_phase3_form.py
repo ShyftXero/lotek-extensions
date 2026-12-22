@@ -7,7 +7,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from registrar import service
-from registrar.models import Server, StagedAction
+from registrar.models import Server
 from tests.conftest import install_setting
 
 _VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
@@ -24,20 +24,28 @@ def test_form_shows_catalog_pickers_and_summary(app, client):
     assert b'name="fw_add_current_ip"' in body  # the current-IP opt-in control
 
 
-def test_form_refuses_to_provision_when_relay_unresolved(app, client, session_factory, monkeypatch):
-    # A box lotek cannot reach must never be created: an unresolvable relay is a hard refusal, re-rendered
-    # with an inline error and nothing provisioned.
+def test_form_firewall_preview_shows_unresolved_relay(app, client, monkeypatch):
+    # The firewall preview resolves the relay for DISPLAY. An unresolvable relay shows "unresolved" in the
+    # preview (an operator signal) — it does not fabricate an IP.
     install_setting(app, fw_relay_host="lotek-pentest.com")
     monkeypatch.setattr(service, "resolve_relay_ip", lambda h: None)
+    r = client.get("/registrar/provision?provider=null")
+    assert r.status_code == 200
+    assert b"unresolved" in r.data
+
+
+def test_form_create_source_stays_authoritative_not_relay_override(app, client, session_factory, monkeypatch):
+    # The create's firewall source stays the admin's authoritative guacd source (fail-closed), NOT a
+    # hardcoded relay override — so an unresolved relay never blocks provisioning and the guacd SSH bridge
+    # is never fenced out. The relay-default inbound posture lives in the engine/preview + set_firewall_rules.
+    install_setting(app, fw_relay_host="lotek-pentest.com")
+    monkeypatch.setattr(service, "resolve_relay_ip", lambda h: None)  # relay unresolvable
     r = client.post("/registrar/provision", data={
-        "name": "unreachable", "provider": "null", "size": "s-1vcpu-1gb", "region": "nyc1",
+        "name": "still-created", "provider": "null", "size": "s-1vcpu-1gb", "region": "nyc1",
         "username": "operator", "ssh_public_key": _VALID_KEY})
-    assert r.status_code == 400
-    assert b"cannot reach" in r.data
-    assert b"unreachable" in r.data  # sticky: the name is preserved
+    assert r.status_code in (302, 303)  # provisioning is NOT blocked by an unresolved preview relay
     with session_factory() as db:
-        assert db.scalars(select(Server)).all() == []
-        assert db.scalars(select(StagedAction)).all() == []
+        assert len(db.scalars(select(Server)).all()) == 1
 
 
 def test_form_provider_switch_reloads_catalog(app, client):

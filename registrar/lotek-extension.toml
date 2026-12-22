@@ -123,9 +123,11 @@ label = "lotek relay host (inbound SSH source)"
 type = "str"
 default = "lotek-pentest.com"
 group = "Firewall"
-help = """Hostname resolved at VPS-create time; its IP is intended to be the ONLY default inbound source
-allowed to reach SSH (22), so lotek always keeps reach. NOT YET ENFORCED — the firewall engine that reads
-this lands in a later slice of #451; until then the fail-closed guacd source default applies."""
+help = """Hostname resolved at firewall-build time; its IP is the default inbound source for the engagement
+provider firewall, so lotek always keeps reach (the relay rule is re-asserted on every edit). Shown in the
+provision form preview and applied to the provider firewall via set_firewall_rules. The box's cloud-init
+ufw stays locked to the admin's guacd source; auto-applying the full composed provider firewall AT create
+is a tracked follow-up (#451)."""
 
 [[settings]]
 key = "fw_allow_current_ip"
@@ -133,8 +135,8 @@ label = "Offer operator's current IP for inbound SSH"
 type = "bool"
 default = false
 group = "Firewall"
-help = """When on, the provision form will pre-check 'add my current IP' (from request headers) to inbound
-SSH. NOT YET ENFORCED — wired with the firewall engine in a later slice of #451."""
+help = """When on, the provision form pre-checks 'add my current IP' (from request headers) as an additional
+inbound source in the firewall preview."""
 
 [[settings]]
 key = "fw_outbound_open"
@@ -142,8 +144,8 @@ label = "Outbound firewall wide open by default"
 type = "bool"
 default = true
 group = "Firewall"
-help = """New boxes will default to unrestricted egress; turn off to require explicit outbound rules.
-NOT YET ENFORCED — wired with the firewall engine in a later slice of #451."""
+help = """Composed engagement firewall defaults to unrestricted egress; turn off to require explicit
+outbound rules. Applied via set_firewall_rules (a DO firewall with no outbound rules blocks all egress)."""
 
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]
