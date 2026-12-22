@@ -1,11 +1,12 @@
-"""The provision path must end in a visible server row, and the form must stage (never fire).
+"""The provision path must end in a visible server row.
 
 These cover the two gaps that made provisioning unusable even though the driver + gate existed:
 1. ``service.approve`` of a compute verb now reflects the result into ``registrar_servers`` — without
    this an approved ``create_node`` booted a droplet that never appeared in lotek (invisible billable
    orphan, no SSH link).
-2. The dashboard ``/provision`` form stages a confirm-tier ``create_node`` (202-equivalent redirect),
-   it never provisions inline.
+2. The dashboard ``/provision`` form reaches a server row. Since #451 an interactive, non-denied operator
+   self-serves (direct create, no staged row); a denied/non-interactive caller still stages (see
+   test_phase3_self_serve.py).
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ def test_approve_create_node_persists_active_server(session_factory):
         db.commit()
         # unbound (org-level) create -> admin approver required
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True, is_admin=True)
+                        is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
         rows = db.scalars(select(Server)).all()
     assert len(rows) == 1
     s = rows[0]
@@ -56,7 +57,7 @@ def test_approve_create_node_binds_engagement(session_factory):
         staged = _stage(db, "create_node", {"name": "box-eng"}, initiator, engagement_id=eng)
         db.commit()
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True)
+                        is_interactive=True, can_write=True, confirmer_denied=False)
         s = db.scalar(select(Server).where(Server.name == "box-eng"))
     assert s.engagement_id == eng
 
@@ -109,7 +110,7 @@ def test_approve_refuses_cross_engagement_by_ref_action(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False)
         s = db.scalar(select(Server).where(Server.provider_ref == "null-victim"))
     assert s.state is ServerState.active  # victim never touched
 
@@ -123,7 +124,7 @@ def test_approve_unbound_action_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=False)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=False)
 
 
 def test_approve_refuses_cross_engagement_dns_record(session_factory):
@@ -137,7 +138,8 @@ def test_approve_refuses_cross_engagement_dns_record(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
         d = db.scalar(select(Domain).where(Domain.name == "victim.example"))
     assert d.checked_out_to == eng_b  # untouched
 
@@ -153,7 +155,8 @@ def test_approve_allows_same_engagement_dns_record(session_factory):
                         initiator, engagement_id=eng)
         db.commit()
         res = service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                              is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                              is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
     assert res.status == "executed"  # normalized name matches the engagement's domain
 
 
@@ -165,7 +168,8 @@ def test_approve_register_domain_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):  # bound + operator-ok, but still admin-only
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True,
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True,
                             is_admin=False)
 
 
@@ -179,7 +183,8 @@ def test_approve_refuses_firewall_for_foreign_tag(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_foreign_engagement_tag(session_factory):
@@ -191,7 +196,8 @@ def test_approve_refuses_create_node_with_foreign_engagement_tag(session_factory
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_factory):
@@ -203,7 +209,8 @@ def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_fact
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_invalid_name(session_factory):
@@ -213,7 +220,7 @@ def test_approve_refuses_create_node_with_invalid_name(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_refuses_delete_record_with_traversal_record_id(session_factory):
@@ -227,7 +234,8 @@ def test_approve_refuses_delete_record_with_traversal_record_id(session_factory)
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_unbound_delete_record_with_traversal_record_id(session_factory):
@@ -239,7 +247,7 @@ def test_approve_refuses_unbound_delete_record_with_traversal_record_id(session_
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_refuses_unbound_delete_record_with_traversal_domain(session_factory):
@@ -249,7 +257,7 @@ def test_approve_refuses_unbound_delete_record_with_traversal_domain(session_fac
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_visible_servers_surfaces_unbound_transient_to_admin_only(session_factory):
@@ -280,13 +288,13 @@ def test_approve_dispatch_failure_marks_failed_and_blocks_reapprove(session_fact
         db.commit()
         with pytest.raises(RuntimeError):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
         db.refresh(staged)
         assert staged.status == "failed"
         assert db.scalars(select(Server)).all() == []  # nothing persisted on failure
         with pytest.raises(service.ConfirmationRequired):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_upload_ssh_key_requires_admin(session_factory):
@@ -299,7 +307,8 @@ def test_approve_upload_ssh_key_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_execute_direct_rejects_traversal_domain_on_list_records(session_factory):
@@ -328,11 +337,13 @@ def test_approve_rejects_unbound_node_verb_with_bad_provider_ref(session_factory
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
-def test_provision_form_renders(client):
-    r = client.get("/registrar/provision")
+def test_provision_form_renders(app, client):
+    from tests.conftest import install_setting
+    install_setting(app, fw_relay_host="203.0.113.1")  # pin: no live DNS in a unit test
+    r = client.get("/registrar/provision?provider=null")  # null catalog -> no network probe
     assert r.status_code == 200
     assert b"Provision a server" in r.data
     assert b"ssh_public_key" in r.data
@@ -341,39 +352,51 @@ def test_provision_form_renders(client):
 _VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
 
 
-def test_provision_submit_stages_create_node(client, session_factory):
+def test_provision_submit_self_serve_creates_directly(app, client, session_factory):
+    # The default actor is interactive + admin + not on the deny-list -> self-serve (#451): the form
+    # provisions DIRECTLY, with no staged row. The null dry-run provider executes with no egress.
+    from tests.conftest import install_setting
+    install_setting(app, fw_relay_host="203.0.113.1")  # pin relay -> deterministic firewall, no live DNS
     r = client.post("/registrar/provision", data={
-        "name": "eng-box", "provider": "digitalocean", "size": "s-1vcpu-1gb",
+        "name": "eng-box", "provider": "null", "size": "s-1vcpu-1gb",
         "region": "nyc1", "username": "operator", "ssh_public_key": _VALID_KEY,
     })
     assert r.status_code in (302, 303)  # redirect to dashboard with a notice
     with session_factory() as db:
         staged = db.scalars(select(StagedAction)).all()
         servers = db.scalars(select(Server)).all()
-    assert len(staged) == 1
-    assert staged[0].verb == "create_node"
-    assert staged[0].provider == "digitalocean"
-    assert staged[0].status == "pending"
+    assert staged == []        # self-serve does NOT stage
+    assert len(servers) == 1   # it provisioned inline
     # No engagement was chosen -> the server defaults to the lotek-adhoc engagement (always associated).
-    assert staged[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
-    assert servers == []  # staging must NOT provision inline
+    assert servers[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
 
 
-def test_provision_submit_requires_name(client, session_factory):
+def test_provision_submit_requires_name(app, client, session_factory):
+    # Sticky form: a validation failure RE-RENDERS the form (HTTP 400) with the values preserved and an
+    # inline error, instead of redirecting and wiping everything (the P0 form-wipe fix).
+    from tests.conftest import install_setting
+    install_setting(app, fw_relay_host="203.0.113.1")
     r = client.post("/registrar/provision",
-                    data={"provider": "digitalocean", "ssh_public_key": _VALID_KEY})
-    assert r.status_code in (302, 303)  # redirected back with an error, nothing staged
+                    data={"provider": "null", "ssh_public_key": _VALID_KEY})
+    assert r.status_code == 400
+    assert b"server name is required" in r.data          # inline error shown
+    assert _VALID_KEY.encode() in r.data                 # the pasted key is preserved, not wiped
     with session_factory() as db:
         assert db.scalars(select(StagedAction)).all() == []
+        assert db.scalars(select(Server)).all() == []
 
 
-def test_provision_submit_requires_valid_ssh_key(client, session_factory):
+def test_provision_submit_requires_valid_ssh_key(app, client, session_factory):
     # missing key -> rejected (fail-open guard: no key means no cloud-init/ufw baseline)
-    r = client.post("/registrar/provision", data={"name": "no-key", "provider": "digitalocean"})
-    assert r.status_code in (302, 303)
+    from tests.conftest import install_setting
+    install_setting(app, fw_relay_host="203.0.113.1")
+    r = client.post("/registrar/provision", data={"name": "no-key", "provider": "null"})
+    assert r.status_code == 400
+    assert b"no-key" in r.data  # the name is preserved on re-render
     # malformed key -> rejected
     r = client.post("/registrar/provision", data={
-        "name": "bad-key", "provider": "digitalocean", "ssh_public_key": "not a key\nruncmd: evil"})
-    assert r.status_code in (302, 303)
+        "name": "bad-key", "provider": "null", "ssh_public_key": "not a key\nruncmd: evil"})
+    assert r.status_code == 400
     with session_factory() as db:
         assert db.scalars(select(StagedAction)).all() == []
+        assert db.scalars(select(Server)).all() == []

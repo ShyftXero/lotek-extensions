@@ -83,6 +83,72 @@ group = "Access"
 help = """Source address written into the host ufw fragment and offered as the firewall source,
 so SSH/RDP/VNC are reachable only from the relay. Blank leaves the provider default source."""
 
+[[settings]]
+key = "provision_deny_operators"
+label = "Operators denied self-serve provisioning"
+type = "str"
+default = ""
+group = "Provisioning"
+help = """Comma- or whitespace-separated usernames that may NOT provision directly. Everyone else
+self-serves. A denied operator (intern, contractor) can still STAGE a request for a non-denied
+operator or admin to approve. A PAT/agent can never provision directly regardless of this list."""
+
+[[settings]]
+key = "default_size"
+label = "Default server size"
+type = "str"
+default = "s-1vcpu-1gb"
+group = "Provisioning"
+help = "Provider size slug pre-selected on the provision form."
+
+[[settings]]
+key = "default_image"
+label = "Default image"
+type = "str"
+default = "ubuntu-22-04-x64"
+group = "Provisioning"
+help = "Provider image slug pre-selected on the provision form."
+
+[[settings]]
+key = "default_username"
+label = "Default operator username"
+type = "str"
+default = "operator"
+group = "Provisioning"
+help = "The engagement user created on a new box (cloud-init), pre-filled on the provision form."
+
+[[settings]]
+key = "fw_relay_host"
+label = "lotek relay host (inbound SSH source)"
+type = "str"
+default = "lotek-pentest.com"
+group = "Firewall"
+help = """Hostname whose resolved IP is the default inbound source for the engagement provider firewall, so
+lotek keeps reach. PREVIEW ONLY TODAY: it is shown in the provision form and re-asserted by set_firewall_rules
+for drivers that expose a firewall API, but the shipped libcloud DigitalOcean driver has NO firewall API, so
+no provider firewall is applied for DO yet (tracked in #451 — needs the DO REST API). The live inbound control
+is the box's cloud-init ufw at boot, locked to the configured guacd source."""
+
+[[settings]]
+key = "fw_allow_current_ip"
+label = "Offer operator's current IP for inbound SSH"
+type = "bool"
+default = false
+group = "Firewall"
+help = """When on, the provision form pre-checks 'add my current IP' (from request headers) as an additional
+inbound source in the firewall preview."""
+
+[[settings]]
+key = "fw_outbound_open"
+label = "Outbound firewall wide open by default"
+type = "bool"
+default = true
+group = "Firewall"
+help = """Egress posture of the COMPOSED engagement firewall (the preview): on = unrestricted egress, off =
+egress default-deny. PREVIEW ONLY TODAY — this does NOT affect a provisioned box's egress: cloud-init sets
+`ufw default allow outgoing` (outbound open) at boot regardless, and no DO provider firewall is applied
+(libcloud has no DO firewall API). Wiring the composed firewall for DO is tracked in #451."""
+
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]
 base = "registrar.models:Base"   # the module whose IMPORT registers the tables

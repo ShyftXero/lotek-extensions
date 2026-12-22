@@ -118,3 +118,26 @@ def test_approve_succeeds_when_confirmer_is_an_operator_on_the_engagement(client
     assert resp.status_code == 200
     with session_factory() as db:
         assert db.get(StagedAction, uuid.UUID(sid)).status == "executed"
+
+
+def test_approve_denied_for_deny_listed_confirmer_via_json_route(app, client, hooks, session_factory):
+    # The self-serve deny-list must bar a denied operator from APPROVING on the JSON api route too, not just
+    # on the HTML form route. Otherwise a deny-listed operator blocked on the dashboard button simply POSTs
+    # this route and approves anyway — a deny-list bypass. The confirmer here is a NON-admin operator on the
+    # engagement with the target seeded, so EVERY other approval gate passes (cf. the 200 test above) and
+    # only the deny-list can account for the refusal.
+    eng = uuid.uuid7()
+    sid = _stage_as(client, hooks, eng)
+    with session_factory() as db:
+        db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="c2",
+                      provider="null", provider_ref="null-x", engagement_id=eng))
+        db.commit()
+    from tests.conftest import FakeUser
+    hooks["actor"] = FakeUser(username="intern", role="operator")  # not admin
+    hooks["can_operate_on"] = lambda _e: True  # IS an operator on eng — only the deny-list should stop them
+    app.extensions["registrar"].extras["extension_setting"] = (
+        lambda key, default=None: "intern" if key == "provision_deny_operators" else default)
+    resp = client.post(f"{API}/staged/{sid}/approve")
+    assert resp.status_code == 403, "deny-listed operator must not approve via the JSON api route"
+    with session_factory() as db:
+        assert db.get(StagedAction, uuid.UUID(sid)).status == "pending"  # row not consumed/executed

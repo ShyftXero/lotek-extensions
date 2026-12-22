@@ -55,6 +55,37 @@ class NodeInfo:
     state: str = "active"
 
 
+@dataclass(frozen=True)
+class CatalogOption:
+    """One selectable option for a provision dropdown: the provider slug the API wants (``id``) plus a
+    human label for the picker (``label``)."""
+    id: str
+    label: str
+
+
+def _size_label(s) -> str:
+    """Human label for a libcloud ``NodeSize`` (defensive — real objects vary by provider, the test fake
+    carries only ``id``)."""
+    sid = str(getattr(s, "id", "") or getattr(s, "name", "") or "")
+    bits = []
+    vcpus = (getattr(s, "extra", {}) or {}).get("vcpus")
+    if vcpus:
+        bits.append(f"{vcpus} vCPU")
+    ram = getattr(s, "ram", None)
+    if ram:
+        bits.append(f"{ram / 1024:g} GB RAM" if ram >= 1024 else f"{ram} MB RAM")
+    disk = getattr(s, "disk", None)
+    if disk:
+        bits.append(f"{disk} GB disk")
+    return f"{sid} — {' / '.join(bits)}" if bits else sid
+
+
+def _region_label(loc) -> str:
+    lid = str(getattr(loc, "id", "") or "")
+    name = getattr(loc, "name", None)
+    return f"{name} ({lid})" if name and name != lid else lid
+
+
 class ComputeDriver(ABC):
     """Provision/track hosts.
 
@@ -89,6 +120,17 @@ class ComputeDriver(ABC):
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict: ...
     @abstractmethod
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict: ...
+
+    # Catalog probes for the provision form's dropdowns (slice 3). Default empty so a backend that cannot
+    # enumerate (e.g. Incus) simply contributes nothing; the null + libcloud backends override.
+    def list_sizes(self) -> list[CatalogOption]:
+        return []
+
+    def list_images(self) -> list[CatalogOption]:
+        return []
+
+    def list_regions(self) -> list[CatalogOption]:
+        return []
 
 
 class DnsDriver(ABC):
@@ -177,6 +219,33 @@ class NullCompute(ComputeDriver):
         applied = {"provider_ref": provider_ref, "rules_applied": len(rules), "rules": list(rules)}
         self.last_firewall = applied
         return applied
+
+    # Static, DigitalOcean-shaped catalogs so the provision form is fully usable in dry-run (and so a
+    # real-provider probe has a valid fallback when it fails) — the slugs are genuine DO slugs.
+    def list_sizes(self) -> list[CatalogOption]:
+        return [
+            CatalogOption("s-1vcpu-1gb", "s-1vcpu-1gb — 1 vCPU / 1 GB RAM / 25 GB disk"),
+            CatalogOption("s-1vcpu-2gb", "s-1vcpu-2gb — 1 vCPU / 2 GB RAM / 50 GB disk"),
+            CatalogOption("s-2vcpu-4gb", "s-2vcpu-4gb — 2 vCPU / 4 GB RAM / 80 GB disk"),
+            CatalogOption("s-4vcpu-8gb", "s-4vcpu-8gb — 4 vCPU / 8 GB RAM / 160 GB disk"),
+        ]
+
+    def list_images(self) -> list[CatalogOption]:
+        return [
+            CatalogOption("ubuntu-22-04-x64", "Ubuntu 22.04 (LTS) x64"),
+            CatalogOption("ubuntu-24-04-x64", "Ubuntu 24.04 (LTS) x64"),
+            CatalogOption("debian-12-x64", "Debian 12 x64"),
+            CatalogOption("kali", "Kali Linux (marketplace)"),
+        ]
+
+    def list_regions(self) -> list[CatalogOption]:
+        return [
+            CatalogOption("nyc1", "New York 1 (nyc1)"),
+            CatalogOption("nyc3", "New York 3 (nyc3)"),
+            CatalogOption("sfo3", "San Francisco 3 (sfo3)"),
+            CatalogOption("ams3", "Amsterdam 3 (ams3)"),
+            CatalogOption("sgp1", "Singapore 1 (sgp1)"),
+        ]
 
 
 @dataclass
@@ -446,30 +515,78 @@ class LibcloudCompute(ComputeDriver):
             )
         return apply_do_firewall(self._driver, tag=provider_ref, rules=rules)
 
+    def list_sizes(self) -> list[CatalogOption]:
+        return [CatalogOption(str(s.id), _size_label(s)) for s in self._driver.list_sizes()]
+
+    def list_images(self) -> list[CatalogOption]:
+        imgs = self._driver.list_images()
+        if self._provider == "digitalocean":
+            # DO returns distributions + marketplace apps + the account's snapshots; the picker wants
+            # base distributions. Keep those when the provider tags them, else fall back to everything.
+            dist = [i for i in imgs if (getattr(i, "extra", {}) or {}).get("type") == "distribution"]
+            imgs = dist or imgs
+        return [CatalogOption(str(i.id), getattr(i, "name", None) or str(i.id)) for i in imgs]
+
+    def list_regions(self) -> list[CatalogOption]:
+        return [CatalogOption(str(loc.id), _region_label(loc)) for loc in self._driver.list_locations()]
+
 
 def _do_inbound(rules: list[dict]) -> list[dict]:
-    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects."""
+    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects.
+
+    A rule MUST name its source. An address-less inbound rule is rejected (not silently defaulted to
+    ``0.0.0.0/0``) — defaulting a missing address to world-open was a fail-open that also let a rule dodge
+    the approve-summary's world-open flag."""
     inbound = []
     for rule in rules:
         if rule.get("direction", "inbound") != "inbound":
             continue
+        source = rule.get("source")
+        if not source:
+            raise ValueError("inbound firewall rule has no source (refusing to default to world-open)")
         inbound.append({
             "protocol": rule.get("protocol", "tcp"),
             "ports": str(rule.get("port", "")),
-            "sources": {"addresses": [rule.get("source", "0.0.0.0/0")]},
+            "sources": {"addresses": [source]},
         })
     return inbound
+
+
+def _do_outbound(rules: list[dict]) -> list[dict]:
+    """Map Registrar outbound rule dicts to the DigitalOcean outbound firewall shape. A rule MUST name its
+    destination; an address-less outbound rule is rejected rather than defaulted to ``0.0.0.0/0``."""
+    out = []
+    for rule in rules:
+        if rule.get("direction") != "outbound":
+            continue
+        destination = rule.get("destination")
+        if not destination:
+            raise ValueError("outbound firewall rule has no destination (refusing to default to world-open)")
+        entry: dict = {
+            "protocol": rule.get("protocol", "tcp"),
+            "destinations": {"addresses": [destination]},
+        }
+        if rule.get("protocol") != "icmp":
+            entry["ports"] = str(rule.get("port", "all"))
+        out.append(entry)
+    return out
 
 
 def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
     """Create or update the one DigitalOcean firewall bound to ``tag``.
 
     The firewall is named ``registrar-<tag>``. A later edit finds it and updates it in place, so the
-    change reaches every droplet carrying the tag at once. Egress is left at the provider default
-    (allow). Only inbound rules are written.
+    change reaches every droplet carrying the tag at once. Inbound and outbound rules both come from the
+    rule set AS COMPOSED — egress is NEVER inferred from an empty list (that was a fail-open: any caller
+    passing inbound-only rules got silent allow-all egress). The engagement firewall ENGINE
+    (compose_firewall_rules) emits explicit outbound allow-all rules when ``fw_outbound_open`` is set, so an
+    open-egress posture is always an explicit decision in the rule set, not a default here. A rule set that
+    names no outbound rules therefore creates a firewall with deny-all egress (fail-closed); on UPDATE it
+    preserves the existing firewall's outbound rules rather than clobbering them to empty.
     """
     name = f"registrar-{tag}"[:255]
     inbound = _do_inbound(rules)
+    outbound = _do_outbound(rules)
     existing = None
     if hasattr(driver, "ex_list_firewalls"):
         for fw in driver.ex_list_firewalls():
@@ -477,10 +594,12 @@ def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
                 existing = fw
                 break
     if existing is not None and hasattr(driver, "ex_update_firewall"):
-        driver.ex_update_firewall(existing, inbound_rules=inbound)
+        # Don't let an inbound-only edit wipe egress: keep the existing outbound rules when none are named.
+        out_rules = outbound if outbound else list(getattr(existing, "outbound_rules", None) or [])
+        driver.ex_update_firewall(existing, inbound_rules=inbound, outbound_rules=out_rules)
         return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": True}
     if hasattr(driver, "ex_create_firewall"):
-        driver.ex_create_firewall(name, inbound_rules=inbound, tags=[tag])
+        driver.ex_create_firewall(name, inbound_rules=inbound, outbound_rules=outbound, tags=[tag])
         return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": False}
     raise NotImplementedError("this libcloud build has no DigitalOcean firewall methods")
 

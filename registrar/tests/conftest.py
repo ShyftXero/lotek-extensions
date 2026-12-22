@@ -74,6 +74,15 @@ class AuditLog:
         return [e["action"] for e in self.events]
 
 
+def install_setting(app, **values):
+    """Install the host settings hook (``extras['extension_setting']``) returning the given keys (else the
+    caller's default). Form tests use it to pin ``fw_relay_host`` to an IP literal so provisioning resolves
+    the relay deterministically instead of depending on live DNS for lotek-pentest.com."""
+    app.extensions["registrar"].extras["extension_setting"] = (
+        lambda key, default=None: values.get(key, default)
+    )
+
+
 def _maybe_call(value):
     """Accept either a plain value or a zero-arg callable for the value-shaped hooks, so a test that
     writes ``hooks["visible_engagement_ids"] = lambda: {...}`` scopes what it meant to scope instead of

@@ -9,6 +9,7 @@ enforcement — the ``can_write`` hook only drives UI nudges.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from contextlib import contextmanager
 
@@ -251,6 +252,76 @@ def firewall_default_args(verb: str, args: dict) -> dict:
     return out
 
 
+def _as_bool(value, default: bool = False) -> bool:
+    """Coerce a host setting (bool / int / "true"/"false"/"1" string) to a bool. None -> default."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_names(raw) -> frozenset[str]:
+    """Lower-cased, comma- or whitespace-separated username set from a raw setting value."""
+    return frozenset(p.strip().lower() for p in re.split(r"[,\s]+", str(raw or "")) if p.strip())
+
+
+def operator_denied(username: str | None = None) -> bool:
+    """True when the operator is on the admin self-serve deny-list (interns, contractors, …), OR
+    (fail-closed) when mounted and the deny-list cannot be determined.
+
+    A denied operator cannot provision directly (the gate routes them to stage-for-approval) and cannot be
+    the approver (approving executes the action). ``username`` defaults to the current actor.
+
+    Fail-closed, because this decision gates real provisioning:
+    - No settings hook at all (standalone, or a host without a settings seam) -> no deny-list -> NOT denied
+      (single local user).
+    - Mounted (settings hook present) but the actor is unresolvable, or the hook raises -> treated as
+      DENIED, so an error reading the list can never silently grant self-serve."""
+    extras = _extras()
+    hook = extras.get("extension_setting")
+    if hook is None:
+        return False  # standalone / no settings seam -> no deny-list configurable
+    name = username if username is not None else current_actor_username()
+    if not name:
+        return True  # mounted + list configurable but no resolvable actor -> fail closed
+    try:
+        raw = hook("provision_deny_operators", "")
+    except Exception:  # noqa: BLE001 - a mounted deny-list that cannot be read fails closed (denied)
+        return True
+    return name.strip().lower() in _parse_names(raw)
+
+
+def provision_defaults() -> dict:
+    """Operator-set provision-form defaults, from settings: size / region / image / username.
+
+    Blank/absent settings fall back to sane built-ins. The FORM populates its pickers from the provider;
+    these are only the pre-selected values."""
+    return {
+        "size": str(host_setting("default_size", "s-1vcpu-1gb") or "s-1vcpu-1gb"),
+        "region": str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
+        "image": str(host_setting("default_image", "") or ""),
+        "username": str(host_setting("default_username", "operator") or "operator"),
+    }
+
+
+def firewall_defaults() -> dict:
+    """Default firewall posture from settings.
+
+    - ``relay_host``: hostname resolved at create time; its IP is the ONLY default inbound SSH source,
+      so lotek always keeps reach (``fw_relay_host``, default ``lotek-pentest.com``).
+    - ``allow_current_ip``: whether to offer/pre-check the operator's current IP for inbound SSH.
+    - ``outbound_open``: whether egress is unrestricted by default.
+    """
+    return {
+        "relay_host": str(host_setting("fw_relay_host", "lotek-pentest.com") or "lotek-pentest.com").strip(),
+        "allow_current_ip": _as_bool(host_setting("fw_allow_current_ip", False)),
+        "outbound_open": _as_bool(host_setting("fw_outbound_open", True), default=True),
+    }
+
+
 def provider_secrets() -> dict:
     """The provider credential bundle for the driver factory. Empty when unset (env fallback then).
 
@@ -274,10 +345,16 @@ def host_audit():
 
 def host_is_interactive() -> bool:
     """Whether the current request is an interactive dashboard session (a human), via the host seam.
-    Standalone -> True (single local user). Mounted error -> False (fail closed: not interactive)."""
-    hook = _extras().get("is_interactive")
+
+    This is now load-bearing: it is the sole barrier that keeps self-serve provisioning human-only
+    (``service.execute_self_serve`` refuses a non-interactive caller). So it FAILS CLOSED when mounted — a
+    mounted host that did not inject ``is_interactive`` (version skew) is treated as NOT interactive, never
+    as a human. Only true standalone (no host hooks at all) is interactive by default (single local user).
+    A raising hook also fails closed."""
+    extras = _extras()
+    hook = extras.get("is_interactive")
     if hook is None:
-        return True
+        return not extras  # standalone (empty extras) -> True; mounted-without-hook -> False (fail closed)
     try:
         return bool(hook())
     except Exception:  # noqa: BLE001

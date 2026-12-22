@@ -1,65 +1,238 @@
 {% extends registrar_base %}
 {% block title %}Registrar — Provision{% endblock %}
 {% block appbar_title %}Provision a server{% endblock %}
+
+{% block head_extra %}
+<style>
+  .pv-wrap{max-width:1040px;margin:0 auto;padding:24px 20px;width:100%;box-sizing:border-box}
+  .pv-grid{display:grid;grid-template-columns:1fr;gap:24px}
+  @media(min-width:900px){.pv-grid{grid-template-columns:1fr 320px}}
+  .pv-lead{color:#a7bac8;font-size:13px;margin:0 0 18px;line-height:1.5}
+  .pv-lead code{color:#8ff0b0}
+  fieldset.pv-fs{border:1px solid #1d3346;border-radius:8px;margin:0 0 18px;padding:14px 16px 6px}
+  fieldset.pv-fs legend{padding:0 8px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6ea8c4}
+  .pv-field{display:block;margin:0 0 14px}
+  .pv-field>.lab{display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px}
+  .pv-input,.pv-select,.pv-area{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;
+    background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px}
+  .pv-input:focus,.pv-select:focus,.pv-area:focus{outline:2px solid #37c9d6;outline-offset:1px;border-color:#37c9d6}
+  .pv-area{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  .pv-help{display:block;font-size:12px;color:#97abb9;margin:4px 0 0;line-height:1.45}
+  .pv-err{display:block;font-size:11px;color:#ff9db0;margin:4px 0 0}
+  .pv-field.bad .pv-input,.pv-field.bad .pv-select,.pv-field.bad .pv-area{border-color:#c0415a}
+  .pv-row{display:flex;gap:10px;align-items:center}
+  .pv-banner{margin:0 0 16px;padding:10px 13px;border-radius:6px;background:#3a1720;color:#ff9db0;font-size:13px}
+  .pv-mode{margin:0 0 16px;padding:9px 12px;border-radius:6px;font-size:12px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0}
+  .pv-btn{padding:9px 16px;border-radius:6px;cursor:pointer;font-size:13px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0}
+  .pv-btn.ghost{border-color:#27455c;background:#0d1a26;color:#9fb2c0;text-decoration:none;display:inline-block}
+  .pv-mini{padding:5px 9px;font-size:11px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:5px;cursor:pointer}
+  .pv-btn:focus-visible,.pv-mini:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
+  .pv-fw input[type=checkbox]{accent-color:#37c9d6}
+  .pv-card{border:1px solid #1d3346;border-radius:8px;padding:14px 16px;background:#0b141d;align-self:start;position:sticky;top:16px}
+  .pv-card h2{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6ea8c4;margin:0 0 10px}
+  .pv-sum{list-style:none;margin:0;padding:0;font-size:12px}
+  .pv-sum li{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px dashed #16293a}
+  .pv-sum li .k{color:#97abb9}.pv-sum li .v{color:#dfe9f0;font-family:ui-monospace,Menlo,Consolas,monospace;text-align:right;word-break:break-all}
+  .pv-fw{font-size:12px;color:#a7bac8}
+  .pv-fw table{width:100%;border-collapse:collapse;margin:6px 0 2px;font-size:12px}
+  .pv-fw th{text-align:left;color:#6ea8c4;font-weight:600;padding:3px 6px;border-bottom:1px solid #16293a}
+  .pv-fw td{padding:3px 6px;border-bottom:1px solid #10202e;font-family:ui-monospace,Menlo,Consolas,monospace;color:#cfe0ec}
+  .pv-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;background:#0f2a1a;color:#8ff0b0;border:1px solid #2f6b3f}
+  .pv-tag.warn{background:#2a220f;color:#f0d98f;border-color:#6b5a2f}
+</style>
+{% endblock %}
+
 {% block content %}
-<div style="max-width:640px;margin:0 auto;padding:28px 20px;width:100%">
-  <h1 style="font-size:20px;margin:0 0 4px">Provision a server</h1>
-  <p style="color:#7f93a3;margin:0 0 18px;font-size:13px">
-    Submitting <strong>stages</strong> the request — it does not create the server yet. A different
-    operator approves it on the dashboard (two-person control). The provider token comes from the
-    extension settings; leave the firewall to default and only the configured relay source can reach it.
-  </p>
+<div class="pv-wrap">
+  {% if errors.get('form') %}<div class="pv-banner" role="alert">{{ errors['form'] }}</div>{% endif %}
 
-  {% if request.args.get('error') %}<div style="margin:0 0 14px;padding:9px 12px;border-radius:6px;background:#3a1720;color:#ff9db0;font-size:13px">{{ request.args.get('error') }}</div>{% endif %}
+  {% if self_serve %}
+  <div class="pv-mode">You provision <strong>directly</strong> — submitting creates the server now (self-serve). The box boots fail-closed: its host firewall (ufw) allows only the configured guacd source, so it is not world-exposed at first boot.</div>
+  {% else %}
+  <div class="pv-mode">You're staging because you're a PAT/agent or on the admin deny-list — submitting <strong>stages</strong> the request (two-person control), and a different operator approves it below.</div>
+  {% endif %}
 
-  <form method="post" action="{{ url_for('registrar.provision_submit') }}">
+  <p class="pv-lead">The provider token comes from the extension settings. The firewall below is a
+    <strong>preview</strong> of the target engagement posture — provider-firewall apply is not yet wired for
+    DigitalOcean (<a href="#" style="color:#6ea8c4">#451</a>). What the box actually gets at boot: its host
+    ufw, inbound locked to the configured guacd source (fail-closed if unset), outbound open.</p>
+
+  <form method="post" action="{{ url_for('registrar.provision_submit') }}" id="pv-form" class="pv-grid">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
 
-    {% macro field(label, name, value='', placeholder='', help='') %}
-    <label style="display:block;margin:0 0 14px">
-      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">{{ label }}</span>
-      <input name="{{ name }}" value="{{ value }}" placeholder="{{ placeholder }}"
-             style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px">
-      {% if help %}<span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">{{ help }}</span>{% endif %}
-    </label>
-    {% endmacro %}
+    <div>
+      {# ---------- Target ---------- #}
+      <fieldset class="pv-fs">
+        <legend>Target</legend>
 
-    <label style="display:block;margin:0 0 14px">
-      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">Provider</span>
-      <select name="provider"
-              style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px">
-        {% for p in providers %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
-      </select>
-      <span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">
-        <code>digitalocean</code> provisions a real droplet. <code>null</code> is an in-memory dry run (no egress).
-      </span>
-    </label>
+        <label class="pv-field{{ ' bad' if errors.get('provider') }}">
+          <span class="lab">Provider</span>
+          <select class="pv-select" name="provider" id="pv-provider"
+                  onchange="location='{{ url_for('registrar.provision_form') }}?provider='+this.value">
+            {% for p in providers %}<option value="{{ p }}" {{ 'selected' if p == selected_provider }}>{{ p }}</option>{% endfor %}
+          </select>
+          <span class="pv-help"><code>digitalocean</code> provisions a real droplet. <code>null</code> is an in-memory dry run (no egress). Switching re-loads the size/image/region lists.</span>
+          {% if errors.get('provider') %}<span class="pv-err">{{ errors['provider'] }}</span>{% endif %}
+        </label>
 
-    {{ field("Name", "name", placeholder="eng-acme-redir-01", help="A label for this server.") }}
-    {{ field("Size", "size", value="s-1vcpu-1gb", help="Provider size slug. DigitalOcean example: s-1vcpu-1gb.") }}
-    {{ field("Region", "region", value=default_region, help="Provider region slug, e.g. nyc1, sfo3, ams3.") }}
-    {{ field("Image", "image", placeholder="ubuntu-22-04-x64", help="Optional. Provider image slug; blank picks Ubuntu 22.04.") }}
-    {{ field("Engagement ID", "engagement_id", placeholder="(blank = lotek-adhoc)", help="Binds the server + its tag firewall to an engagement. Blank defaults to the SHARED lotek-adhoc engagement — associated and auditable, but visible and reachable to every lotek-adhoc member. Pick a specific engagement to scope it.") }}
+        <div class="pv-field{{ ' bad' if errors.get('name') }}">
+          <label class="lab" for="pv-name">Name</label>
+          <span class="pv-row">
+            <input class="pv-input" name="name" id="pv-name" value="{{ form.get('name') or suggested_name }}"
+                   placeholder="quiet-raven-1a2b">
+            <button type="button" class="pv-mini" id="pv-regen" title="Suggest another name" aria-label="Suggest another name">↻</button>
+          </span>
+          <span class="pv-help">A hostname label (letters, digits, dashes). A name is suggested; change it or regenerate.</span>
+          {% if errors.get('name') %}<span class="pv-err">{{ errors['name'] }}</span>{% endif %}
+        </div>
 
-    <hr style="border:0;border-top:1px solid #1d3346;margin:18px 0">
-    <p style="font-size:12px;color:#9fb2c0;margin:0 0 10px">Access — the operator user and public key injected at first boot (cloud-init).</p>
-    {{ field("Username", "username", value="operator", help="The engagement user created on the box.") }}
+        <label class="pv-field{{ ' bad' if errors.get('engagement_id') }}">
+          <span class="lab">Engagement</span>
+          {% if engagement_choices %}
+          <input class="pv-input" name="engagement_id" id="pv-eng" list="pv-eng-list"
+                 value="{{ form.get('engagement_id', '') }}" placeholder="(blank = lotek-adhoc shared)">
+          <datalist id="pv-eng-list">{% for e in engagement_choices %}<option value="{{ e }}">{% endfor %}</datalist>
+          {% else %}
+          <input class="pv-input" name="engagement_id" id="pv-eng"
+                 value="{{ form.get('engagement_id', '') }}" placeholder="(blank = lotek-adhoc shared)">
+          {% endif %}
+          <span class="pv-help">Binds the server + its tag firewall to an engagement. Blank = the SHARED <strong>lotek-adhoc</strong> engagement (associated + auditable, but visible to every adhoc member). Pick a specific engagement to scope it. <em>(A by-name picker needs a core hook — tracked in #452.)</em></span>
+          {% if errors.get('engagement_id') %}<span class="pv-err">{{ errors['engagement_id'] }}</span>{% endif %}
+        </label>
+      </fieldset>
 
-    <label style="display:block;margin:0 0 14px">
-      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">SSH public key</span>
-      <textarea name="ssh_public_key" rows="3" placeholder="ssh-ed25519 AAAA... you@host"
-                style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:12px;font-family:monospace"></textarea>
-      <span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">A single-line public key. Its matching private key stays on your machine — this is how you SSH in.</span>
-    </label>
+      {# ---------- Machine ---------- #}
+      <fieldset class="pv-fs">
+        <legend>Machine</legend>
 
-    {{ field("Role", "role", placeholder="redirector / c2 / ...", help="Optional label for what the server is for.") }}
+        <label class="pv-field">
+          <span class="lab">Size</span>
+          <select class="pv-select" name="size" id="pv-size">
+            {% set cur = form.get('size') or defaults.size %}
+            {% for o in catalog.sizes %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+          </select>
+        </label>
 
-    <div style="margin:18px 0 0;display:flex;gap:10px">
-      <button type="submit"
-              style="padding:9px 16px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:6px;cursor:pointer;font-size:13px">Stage provision</button>
-      <a href="{{ url_for('registrar.dashboard') }}"
-         style="padding:9px 16px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:6px;text-decoration:none;font-size:13px">Cancel</a>
+        <label class="pv-field">
+          <span class="lab">Region</span>
+          <select class="pv-select" name="region" id="pv-region">
+            {% set cur = form.get('region') or defaults.region %}
+            {% for o in catalog.regions %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+          </select>
+        </label>
+
+        <label class="pv-field">
+          <span class="lab">Image</span>
+          <select class="pv-select" name="image" id="pv-image">
+            {% set cur = form.get('image') or defaults.image %}
+            <option value="" {{ 'selected' if not cur }}>(default — Ubuntu 22.04)</option>
+            {% for o in catalog.images %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+          </select>
+          <span class="pv-help">A Windows image closes RDP:3389 to the world — it is opened only to lotek (and your IP, if added).</span>
+        </label>
+      </fieldset>
+
+      {# ---------- Access ---------- #}
+      <fieldset class="pv-fs">
+        <legend>Access</legend>
+
+        <label class="pv-field">
+          <span class="lab">Username</span>
+          <input class="pv-input" name="username" value="{{ form.get('username') or defaults.username }}">
+          <span class="pv-help">The engagement user created on the box (cloud-init).</span>
+        </label>
+
+        <label class="pv-field{{ ' bad' if errors.get('ssh_public_key') }}">
+          <span class="lab">SSH public key</span>
+          <textarea class="pv-area" name="ssh_public_key" rows="3"
+                    placeholder="ssh-ed25519 AAAA... you@host">{{ form.get('ssh_public_key', '') }}</textarea>
+          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Its private key stays on your machine. <em>(Picking from saved keys / adding 0-or-more needs a core hook — tracked in #452.)</em></span>
+          {% if errors.get('ssh_public_key') %}<span class="pv-err">{{ errors['ssh_public_key'] }}</span>{% endif %}
+        </label>
+
+        <label class="pv-field">
+          <span class="lab">Role (optional)</span>
+          <input class="pv-input" name="role" value="{{ form.get('role', '') }}" placeholder="redirector / c2 / ...">
+        </label>
+      </fieldset>
+
+      {# ---------- Networking / firewall ---------- #}
+      <fieldset class="pv-fs">
+        <legend>Networking / firewall</legend>
+        {% if errors.get('firewall') %}<span class="pv-err" style="margin:0 0 8px">{{ errors['firewall'] }}</span>{% endif %}
+        <div class="pv-fw">
+          <div>Relay <code>{{ fw.relay_host }}</code> →
+            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek's relay in the target firewall.{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
+          </div>
+          <p class="pv-help" style="margin:2px 0 4px"><strong>Preview</strong> of the target engagement firewall (inbound allowed only from these sources). Not applied to DigitalOcean boxes yet — the live control is the box's cloud-init ufw at boot (inbound = guacd source). Tracked in #451.</p>
+          <table>
+            <thead><tr><th>dir</th><th>proto</th><th>port</th><th>source / dest</th></tr></thead>
+            <tbody>
+              {% for r in fw_preview.rules %}
+              <tr>
+                <td>{{ r.direction }}</td><td>{{ r.protocol }}</td><td>{{ r.port }}</td>
+                <td>{{ r.source if r.direction == 'inbound' else r.destination }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+          <label class="pv-field" style="margin:8px 0 0">
+            <span class="pv-row" style="font-size:12px;color:#9fb2c0">
+              <input type="checkbox" name="fw_add_current_ip" value="1" {{ 'checked' if form.get('fw_add_current_ip') or fw.allow_current_ip }}>
+              Also allow my current IP{% if current_ip %} (<code>{{ current_ip }}</code>){% endif %} inbound
+            </span>
+            <span class="pv-help">Adds your IP to the target firewall preview. Updates on submit. (The box's live egress is open at boot regardless of the preview.)</span>
+          </label>
+        </div>
+      </fieldset>
+
+      <div class="pv-row" style="margin:4px 0 0">
+        <button type="submit" class="pv-btn">{{ 'Provision server' if self_serve else 'Stage for approval' }}</button>
+        <a href="{{ url_for('registrar.dashboard') }}" class="pv-btn ghost">Cancel</a>
+      </div>
     </div>
+
+    {# ---------- What will be created ---------- #}
+    <aside class="pv-card" aria-label="Summary">
+      <h2>What will be created</h2>
+      <ul class="pv-sum">
+        <li><span class="k">provider</span><span class="v" id="sum-provider">{{ selected_provider }}</span></li>
+        <li><span class="k">name</span><span class="v" id="sum-name">{{ form.get('name') or suggested_name }}</span></li>
+        <li><span class="k">size</span><span class="v" id="sum-size">{{ form.get('size') or defaults.size }}</span></li>
+        <li><span class="k">region</span><span class="v" id="sum-region">{{ form.get('region') or defaults.region }}</span></li>
+        <li><span class="k">image</span><span class="v" id="sum-image">{{ form.get('image') or defaults.image or 'ubuntu 22.04' }}</span></li>
+        <li><span class="k">user</span><span class="v" id="sum-user">{{ form.get('username') or defaults.username }}</span></li>
+        <li><span class="k">inbound (target)</span><span class="v">{{ fw_preview.relay_ip or fw.relay_host }} only</span></li>
+        <li><span class="k">outbound (target)</span><span class="v">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
+      </ul>
+    </aside>
   </form>
 </div>
+{% endblock %}
+
+{% block body_extra %}
+<script>
+(function(){
+  var adj=["quiet","hidden","amber","cobalt","silent","rogue","dusk","iron","nova","slate","onyx","vapor","crimson","umbra"];
+  var noun=["raven","harbor","relay","beacon","cedar","falcon","willow","cipher","anchor","drift","ember","pylon","specter","lantern"];
+  function rnd(a){return a[Math.floor(Math.random()*a.length)];}
+  function hex(){return Math.floor(Math.random()*65536).toString(16).padStart(4,'0');}
+  function set(id,v){var e=document.getElementById(id);if(e)e.textContent=v;}
+  var nameEl=document.getElementById('pv-name'), regen=document.getElementById('pv-regen');
+  function sync(){
+    if(nameEl) set('sum-name',nameEl.value);
+    var s=document.getElementById('pv-size'); if(s) set('sum-size',s.value);
+    var r=document.getElementById('pv-region'); if(r) set('sum-region',r.value);
+    var i=document.getElementById('pv-image'); if(i) set('sum-image',i.value||'ubuntu 22.04');
+    var p=document.getElementById('pv-provider'); if(p) set('sum-provider',p.value);
+    var u=document.querySelector('[name=username]'); if(u) set('sum-user',u.value);
+  }
+  if(regen&&nameEl){regen.addEventListener('click',function(){nameEl.value=rnd(adj)+'-'+rnd(noun)+'-'+hex();sync();});}
+  ['pv-name','pv-size','pv-region','pv-image'].forEach(function(id){
+    var e=document.getElementById(id); if(e) e.addEventListener('input',sync);
+  });
+  var un=document.querySelector('[name=username]'); if(un) un.addEventListener('input',sync);
+  sync();
+})();
+</script>
 {% endblock %}

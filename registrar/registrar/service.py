@@ -15,8 +15,11 @@ Kept free of Flask so it is unit-testable. Invariants enforced here:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+import socket
+import time
 import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,7 +27,12 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from registrar.cloudinit import default_firewall_rules, render_cloud_init
+from registrar.cloudinit import (
+    compose_firewall_rules,
+    default_firewall_rules,
+    ensure_relay_reach,
+    render_cloud_init,
+)
 from registrar.drivers import get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, Domain, Server, StagedAction
@@ -287,6 +295,112 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
                     s.ip = node.get("ip")
 
 
+# Provider catalogs (sizes/images/regions) for the provision form. Probing a real provider is a network
+# round-trip and is rate-limited, and the catalog is provider-global (not per-operator), so it is cached by
+# provider name with a short TTL. The cache key is the provider only — secrets authenticate the probe but
+# the result is public catalog data.
+_CATALOG_TTL_SECONDS = 600
+_catalog_cache: dict[str, tuple[float, dict[str, list[dict]]]] = {}
+
+
+def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
+                     force: bool = False) -> dict[str, list[dict]]:
+    """Return ``{"sizes": [...], "images": [...], "regions": [...]}`` as ``{id, label}`` dicts for the
+    provision form's dropdowns, cached per provider for ``_CATALOG_TTL_SECONDS``.
+
+    Fail-soft: if a real-provider probe raises (bad credentials, network, rate limit), fall back to the
+    null backend's static (DigitalOcean-shaped) catalog so the form always renders with valid default
+    slugs rather than empty dropdowns. ``force`` bypasses the cache (e.g. a manual refresh)."""
+    now = time.monotonic()
+    if not force:
+        hit = _catalog_cache.get(provider)
+        if hit is not None and (now - hit[0]) < _CATALOG_TTL_SECONDS:
+            return hit[1]
+    probe_failed = False
+    try:
+        driver = get_compute(provider, secrets=secrets)
+        catalog = {
+            "sizes": [{"id": o.id, "label": o.label} for o in driver.list_sizes()],
+            "images": [{"id": o.id, "label": o.label} for o in driver.list_images()],
+            "regions": [{"id": o.id, "label": o.label} for o in driver.list_regions()],
+        }
+        # An empty axis (a backend that cannot enumerate, like Incus) falls back so the picker is usable.
+        if not all(catalog.values()):
+            fallback = _null_catalog()
+            for axis, opts in catalog.items():
+                if not opts:
+                    catalog[axis] = fallback[axis]
+    except Exception:  # noqa: BLE001 - a probe failure must not break the form; serve the static fallback
+        catalog = _null_catalog()
+        probe_failed = True
+    # Do NOT cache a failed probe's fallback under the real provider key: a transient failure (a bad token
+    # at startup, a blip) would otherwise pin DO-static slugs for the whole TTL and mask recovery once the
+    # credential is fixed. Only a real, successful probe (or the genuine null backend) is cached.
+    if not probe_failed:
+        _catalog_cache[provider] = (now, catalog)
+    return catalog
+
+
+def _null_catalog() -> dict[str, list[dict]]:
+    from registrar.drivers import NullCompute
+    n = NullCompute()
+    return {
+        "sizes": [{"id": o.id, "label": o.label} for o in n.list_sizes()],
+        "images": [{"id": o.id, "label": o.label} for o in n.list_images()],
+        "regions": [{"id": o.id, "label": o.label} for o in n.list_regions()],
+    }
+
+
+def resolve_relay_ip(host: str) -> str | None:
+    """Resolve the lotek relay hostname to an IP address at provision time. A CANONICAL IP literal passes
+    through; a hostname is resolved via DNS. Returns None on failure — the caller decides whether to refuse
+    rather than create a box lotek cannot reach.
+
+    The literal check uses ``ipaddress.ip_address`` (not ``inet_aton``, which accepts non-canonical forms
+    like ``10.0.0`` / ``127.1`` and would return a bogus firewall source unchanged); a mistyped relay host
+    now falls through to DNS and, failing that, to None instead of silently becoming a malformed source."""
+    host = (host or "").strip()
+    if not host:
+        return None
+    try:
+        return str(ipaddress.ip_address(host))  # already a canonical IP literal
+    except ValueError:
+        pass
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        return None
+
+
+def _configured_relay_ip() -> str | None:
+    """The resolved relay IP from the configured ``fw_relay_host``, or None. Fail-soft: outside a Flask app
+    context (a pure service-level unit test), or with no network, this returns None and the caller simply
+    skips the relay re-assert — it never raises."""
+    try:
+        from registrar.deps import firewall_defaults
+        relay_host = (firewall_defaults().get("relay_host") or "").strip()
+    except Exception:
+        return None
+    return resolve_relay_ip(relay_host) if relay_host else None
+
+
+def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
+                              extra_sources: list[str] | None = None, is_windows: bool = False,
+                              outbound_open: bool = True, resolve=None) -> dict:
+    """Resolve the relay host and compose the engagement firewall.
+
+    Returns ``{"relay_ip": <ip|None>, "rules": [...]}``. When the relay cannot be resolved, ``relay_ip`` is
+    None; ``rules`` still composes from the operator/extra sources, but the CALLER must refuse to provision
+    in that case (never create a box lotek cannot reach). ``resolve`` is injectable for tests; it defaults
+    to :func:`resolve_relay_ip`, looked up at call time so a test can monkeypatch it."""
+    resolve = resolve or resolve_relay_ip
+    relay_ip = resolve(relay_host)
+    rules = compose_firewall_rules(relay_ip=relay_ip, operator_ip=operator_ip,
+                                   extra_sources=extra_sources, is_windows=is_windows,
+                                   outbound_open=outbound_open)
+    return {"relay_ip": relay_ip, "rules": rules}
+
+
 def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
                 "start_node", "stop_node", "restart_node",
@@ -321,6 +435,17 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
                 # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
                 # fills `source` from the configured guacd_source; an explicit caller value is honored.
                 rules = default_firewall_rules(source=args.get("source"))
+            # Re-assert lotek reach UNCONDITIONALLY on every edit, from EVERY surface: the relay SSH:22
+            # (+ RDP:3389 on Windows) rule is non-removable, so a firewall edit can never lock lotek out of a
+            # box it provisioned. The relay IP is the caller's threaded `relay_ip` when present, else is
+            # resolved HERE from the configured `fw_relay_host` — so the guarantee does not depend on a caller
+            # remembering to thread it (an invariant that relied on a caller-supplied arg was no invariant).
+            relay_ip = args.get("relay_ip")
+            if not relay_ip:
+                relay_ip = _configured_relay_ip()
+            if relay_ip:
+                rules = ensure_relay_reach(rules, relay_ip=relay_ip,
+                                           is_windows=bool(args.get("is_windows")))
             return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
         d = get_dns(provider)
@@ -358,6 +483,77 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
     return ActionResult(status="executed", detail=result)
 
 
+def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
+                       actor: str | None = None, engagement_id=None, is_interactive: bool,
+                       can_write: bool, can_operate_on=None, is_admin: bool = False,
+                       denied: bool = False, host_audit=None, secrets: dict | None = None) -> ActionResult:
+    """Execute a confirm-tier verb WITHOUT two-person control — self-serve provisioning by a single
+    interactive, non-denied operator (amends INV-EXT-02: two-person control is no longer mandatory for an
+    interactive operator; see lotek-extensions #451).
+
+    Applies EVERY :func:`approve` safety gate except confirmer≠initiator:
+
+    * ``is_interactive`` — a PAT / non-interactive agent is refused ("an agent may stage, never fire").
+      This is the hard line that keeps the loosening human-only; it fails closed.
+    * ``denied`` — defense in depth for the admin self-serve deny-list (interns/contractors). The caller
+      already routes a denied operator to :func:`stage`; passing ``denied=True`` here is refused anyway,
+      so a future caller that forgets the deny-list check cannot let a denied operator self-fire.
+    * ``can_write`` — live host write authz.
+    * for a bound action, the actor's OWN operator capability on the engagement (``can_operate_on``);
+    * for an UNBOUND (org-level) action, ``is_admin`` — org-level infra stays admin-only;
+    * path-segment hygiene (``_path_arg_error``) and the target-ownership tenancy gate
+      (``_authorize_target``), identical to the staged path.
+
+    Durability: a committed ``executing`` audit row is written BEFORE the irreversible provider call, and a
+    provider failure is recorded ``failed`` and re-raised — parity with ``approve``'s pre-dispatch claim,
+    so a self-serve create can never become a live, unaudited, invisible droplet. (A double-SUBMIT of the
+    form can still create two droplets; that needs a ``(provider, engagement, name)`` inventory uniqueness
+    and is a tracked follow-up — it affects the staged path equally.)
+
+    No staged row is written: the action is direct. It is auditable as a single-actor confirm-tier
+    ``executing`` → ``executed`` pair with no preceding ``staged`` event.
+    """
+    args = args or {}
+    if tier_of(verb) is not Tier.confirm:
+        raise ValueError(f"verb '{verb}' is not confirm-tier; use execute_direct for direct-tier verbs")
+    if not is_interactive:
+        raise ApprovalDenied(
+            "self-serve execution requires an interactive dashboard session, not a machine/PAT caller")
+    if denied:
+        raise ApprovalDenied("operator is on the provisioning deny-list and may not provision directly")
+    if not can_write:
+        raise ApprovalDenied("not authorized to provision")
+    if engagement_id is not None and can_operate_on is not None and not can_operate_on(engagement_id):
+        raise ApprovalDenied("not an operator on the target engagement")
+    if engagement_id is None and not is_admin:
+        raise ApprovalDenied("org-level (unbound) actions require an admin")
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ValueError(path_err)
+    # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
+    _authorize_target(db, verb=verb, provider=provider, args=args,
+                      engagement_id=engagement_id, is_admin=is_admin)
+    # Durable attempt marker COMMITTED before the real-money provider call, so a crash or a commit failure
+    # after the call still leaves an audit trail — never a silent, invisible, billable orphan.
+    record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                 result="executing", args=args, host_audit=host_audit)
+    db.commit()
+    try:
+        result = _dispatch(verb, provider, args, secrets=secrets)
+    except Exception:
+        record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                     result="failed", args=args, host_audit=host_audit)
+        db.commit()
+        raise
+    # Reflect into inventory in the SAME transaction as the success audit.
+    _persist_result(db, verb=verb, provider=provider, args=args, result=result,
+                    engagement_id=engagement_id)
+    record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                 result="executed", args=args, host_audit=host_audit)
+    db.commit()
+    return ActionResult(status="executed", detail=result)
+
+
 def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
           initiator_id: uuid.UUID | None, engagement_id=None, actor: str | None = None,
           host_audit=None) -> StagedAction:
@@ -377,8 +573,8 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, is_admin: bool = False, host_audit=None,
-            secrets: dict | None = None) -> ActionResult:
+            confirmer_denied: bool, can_operate_on=None, is_admin: bool = False,
+            host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
     an interactive session, a confirmer different from the initiator, live write authz, AND:
 
@@ -396,6 +592,10 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
         raise ApprovalDenied("the confirmer must be a different user than the initiator")
     if not can_write:
         raise ApprovalDenied("not authorized to approve")
+    # The self-serve deny-list (interns/contractors) also bars APPROVING: approving executes the action,
+    # so a denied operator who could approve would provision by proxy. Admins are never denied.
+    if confirmer_denied and not is_admin:
+        raise ApprovalDenied("this operator is on the provisioning deny-list and may not approve actions")
     eng = staged.engagement_id
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
