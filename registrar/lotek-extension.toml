@@ -123,11 +123,11 @@ label = "lotek relay host (inbound SSH source)"
 type = "str"
 default = "lotek-pentest.com"
 group = "Firewall"
-help = """Hostname resolved at firewall-build time; its IP is the default inbound source for the engagement
-provider firewall, so lotek always keeps reach (the relay rule is re-asserted on every edit). Shown in the
-provision form preview and applied to the provider firewall via set_firewall_rules. The box's cloud-init
-ufw stays locked to the admin's guacd source; auto-applying the full composed provider firewall AT create
-is a tracked follow-up (#451)."""
+help = """Hostname whose resolved IP is the default inbound source for the engagement provider firewall, so
+lotek keeps reach. PREVIEW ONLY TODAY: it is shown in the provision form and re-asserted by set_firewall_rules
+for drivers that expose a firewall API, but the shipped libcloud DigitalOcean driver has NO firewall API, so
+no provider firewall is applied for DO yet (tracked in #451 — needs the DO REST API). The live inbound control
+is the box's cloud-init ufw at boot, locked to the configured guacd source."""
 
 [[settings]]
 key = "fw_allow_current_ip"
@@ -144,11 +144,10 @@ label = "Outbound firewall wide open by default"
 type = "bool"
 default = true
 group = "Firewall"
-help = """Composed engagement firewall defaults to unrestricted egress; turn off to require explicit
-outbound rules (egress default-deny). Enforced on the provider firewall by set_firewall_rules — turning
-this off makes the engine emit no outbound rules, which a DO firewall treats as deny-all egress. NOT applied
-automatically at create (the box boots relay/guacd-locked via cloud-init ufw); auto-apply-at-create is a
-tracked follow-up (#451)."""
+help = """Egress posture of the COMPOSED engagement firewall (the preview): on = unrestricted egress, off =
+egress default-deny. PREVIEW ONLY TODAY — this does NOT affect a provisioned box's egress: cloud-init sets
+`ufw default allow outgoing` (outbound open) at boot regardless, and no DO provider firewall is applied
+(libcloud has no DO firewall API). Wiring the composed firewall for DO is tracked in #451."""
 
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]

@@ -52,8 +52,10 @@
   <div class="pv-mode">You're staging because you're a PAT/agent or on the admin deny-list — submitting <strong>stages</strong> the request (two-person control), and a different operator approves it below.</div>
   {% endif %}
 
-  <p class="pv-lead">The provider token comes from the extension settings. The firewall below is the box's
-    <strong>target</strong> engagement posture (relay inbound {{ 'with open egress' if fw.outbound_open else 'with egress locked' }}), applied by the firewall engine — <em>not</em> at create; the box itself boots with its host ufw locked to the configured guacd source.</p>
+  <p class="pv-lead">The provider token comes from the extension settings. The firewall below is a
+    <strong>preview</strong> of the target engagement posture — provider-firewall apply is not yet wired for
+    DigitalOcean (<a href="#" style="color:#6ea8c4">#451</a>). What the box actually gets at boot: its host
+    ufw, inbound locked to the configured guacd source (fail-closed if unset), outbound open.</p>
 
   <form method="post" action="{{ url_for('registrar.provision_submit') }}" id="pv-form" class="pv-grid">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
@@ -160,9 +162,9 @@
         {% if errors.get('firewall') %}<span class="pv-err" style="margin:0 0 8px">{{ errors['firewall'] }}</span>{% endif %}
         <div class="pv-fw">
           <div>Relay <code>{{ fw.relay_host }}</code> →
-            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek keeps SSH{{ ' + RDP' if 'windows' in (form.get('image','')|lower) }} reach (re-asserted on every firewall edit).{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
+            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek's relay in the target firewall.{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
           </div>
-          <p class="pv-help" style="margin:2px 0 4px">Target engagement firewall — applied via the firewall engine, <strong>not</strong> at create. Inbound is allowed only from these sources; everything else is denied.</p>
+          <p class="pv-help" style="margin:2px 0 4px"><strong>Preview</strong> of the target engagement firewall (inbound allowed only from these sources). Not applied to DigitalOcean boxes yet — the live control is the box's cloud-init ufw at boot (inbound = guacd source). Tracked in #451.</p>
           <table>
             <thead><tr><th>dir</th><th>proto</th><th>port</th><th>source / dest</th></tr></thead>
             <tbody>
@@ -179,7 +181,7 @@
               <input type="checkbox" name="fw_add_current_ip" value="1" {{ 'checked' if form.get('fw_add_current_ip') or fw.allow_current_ip }}>
               Also allow my current IP{% if current_ip %} (<code>{{ current_ip }}</code>){% endif %} inbound
             </span>
-            <span class="pv-help">Adds your IP to the target firewall's inbound sources. Preview updates on submit. Outbound is {{ 'wide open' if fw.outbound_open else 'restricted (set in settings)' }}.</span>
+            <span class="pv-help">Adds your IP to the target firewall preview. Updates on submit. (The box's live egress is open at boot regardless of the preview.)</span>
           </label>
         </div>
       </fieldset>

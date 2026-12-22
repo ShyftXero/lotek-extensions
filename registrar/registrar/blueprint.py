@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import secrets as _secrets
@@ -122,9 +123,21 @@ def _truthy(value) -> bool:
 # but long and not decision-relevant as raw text).
 _SUMMARY_REDACT = {"ssh_public_key": "key provided"}
 
-# Sources that open a rule to the whole internet — flagged prominently so an approver cannot miss a
-# world-open firewall rule folded into a staged action.
-_WORLD_OPEN = {"0.0.0.0/0", "::/0", "0.0.0.0", "*", "any"}
+# Bare tokens that mean "the whole internet" but do not parse as a /0 network.
+_WORLD_OPEN = {"0.0.0.0", "*", "any", ""}
+
+
+def _is_world_open(src) -> bool:
+    """A source that opens a rule to the whole internet — flagged so an approver cannot miss it. Catches the
+    bare tokens AND any /0 network (0.0.0.0/0, ::/0, and equivalent forms like 1.2.3.4/0), not a literal set
+    that an equivalent form could slip past."""
+    s = str(src).strip()
+    if s in _WORLD_OPEN:
+        return True
+    try:
+        return ipaddress.ip_network(s, strict=False).prefixlen == 0
+    except ValueError:
+        return False
 
 
 def _fmt_rules(rules) -> str:
@@ -138,7 +151,7 @@ def _fmt_rules(rules) -> str:
         proto = r.get("protocol", "tcp")
         port = r.get("port", "all")
         src = r.get("source") or r.get("destination") or "?"
-        flag = " ⚠WORLD-OPEN" if str(src) in _WORLD_OPEN else ""
+        flag = " ⚠WORLD-OPEN" if _is_world_open(src) else ""
         out.append(f"{direction} {proto}/{port} {src}{flag}")
     return "; ".join(out) or "(none)"
 
@@ -256,9 +269,11 @@ def provision_submit():
     denied operator). On any error the form is RE-RENDERED with every value preserved and per-field errors —
     PRG (redirect) only on success.
 
-    The default inbound firewall source is the RESOLVED lotek relay host (``fw_relay_host``), so lotek
-    always keeps reach; provisioning is refused if that host cannot be resolved (never create a box lotek
-    cannot reach). The operator may opt their own current IP in as an additional inbound source."""
+    Firewall: the box boots with its cloud-init ufw locked to the admin's authoritative guacd source
+    (``firewall_default_args`` — fail-closed if unset); outbound is open at boot. The engagement firewall
+    shown in the form (relay inbound, egress posture, the operator's opt-in current IP) is a PREVIEW of the
+    target posture — the provider-firewall apply is not yet wired for DigitalOcean (libcloud has no DO
+    firewall API), tracked in #451 — so this route does not resolve or require the relay at create time."""
     if not host_can_write():
         abort(403)
     f = request.form
