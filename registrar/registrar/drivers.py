@@ -532,28 +532,39 @@ class LibcloudCompute(ComputeDriver):
 
 
 def _do_inbound(rules: list[dict]) -> list[dict]:
-    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects."""
+    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects.
+
+    A rule MUST name its source. An address-less inbound rule is rejected (not silently defaulted to
+    ``0.0.0.0/0``) — defaulting a missing address to world-open was a fail-open that also let a rule dodge
+    the approve-summary's world-open flag."""
     inbound = []
     for rule in rules:
         if rule.get("direction", "inbound") != "inbound":
             continue
+        source = rule.get("source")
+        if not source:
+            raise ValueError("inbound firewall rule has no source (refusing to default to world-open)")
         inbound.append({
             "protocol": rule.get("protocol", "tcp"),
             "ports": str(rule.get("port", "")),
-            "sources": {"addresses": [rule.get("source", "0.0.0.0/0")]},
+            "sources": {"addresses": [source]},
         })
     return inbound
 
 
 def _do_outbound(rules: list[dict]) -> list[dict]:
-    """Map Registrar outbound rule dicts to the DigitalOcean outbound firewall shape."""
+    """Map Registrar outbound rule dicts to the DigitalOcean outbound firewall shape. A rule MUST name its
+    destination; an address-less outbound rule is rejected rather than defaulted to ``0.0.0.0/0``."""
     out = []
     for rule in rules:
         if rule.get("direction") != "outbound":
             continue
+        destination = rule.get("destination")
+        if not destination:
+            raise ValueError("outbound firewall rule has no destination (refusing to default to world-open)")
         entry: dict = {
             "protocol": rule.get("protocol", "tcp"),
-            "destinations": {"addresses": [rule.get("destination", "0.0.0.0/0")]},
+            "destinations": {"addresses": [destination]},
         }
         if rule.get("protocol") != "icmp":
             entry["ports"] = str(rule.get("port", "all"))

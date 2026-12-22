@@ -150,9 +150,13 @@ def _fmt_rules(rules) -> str:
         direction = r.get("direction", "inbound")
         proto = r.get("protocol", "tcp")
         port = r.get("port", "all")
-        src = r.get("source") or r.get("destination") or "?"
-        flag = " ⚠WORLD-OPEN" if _is_world_open(src) else ""
-        out.append(f"{direction} {proto}/{port} {src}{flag}")
+        # Select the field the DRIVER actually applies (destination for outbound, source for inbound), so an
+        # attacker can't show a benign `source` on an outbound rule whose world-open `destination` is what
+        # ships. A missing/empty address is treated as world-open (the driver now refuses it, but the summary
+        # must still flag it loudly, never hide it behind a "?").
+        addr = r.get("destination" if direction == "outbound" else "source")
+        flag = " ⚠WORLD-OPEN" if (not addr or _is_world_open(addr)) else ""
+        out.append(f"{direction} {proto}/{port} {addr or '(none)'}{flag}")
     return "; ".join(out) or "(none)"
 
 

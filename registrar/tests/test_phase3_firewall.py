@@ -4,8 +4,14 @@ host, and GUARANTEE lotek keeps SSH/RDP reach (the relay rule is re-asserted on 
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from registrar import service
+from registrar.blueprint import _staged_summary
 from registrar.cloudinit import compose_firewall_rules, ensure_relay_reach
+from registrar.drivers import _do_inbound, _do_outbound
 
 
 def _inbound(rules):
@@ -124,3 +130,24 @@ def test_set_firewall_rules_dispatch_reasserts_relay_from_config_without_an_arg(
     applied = res["firewall"]["rules"]
     assert any(r.get("direction", "inbound") == "inbound" and r["port"] == 22 and r["source"] == "10.1.1.1"
                for r in applied)
+
+
+# --- fail-open address defaults + validator/consumer differential -----------------------------------
+
+def test_do_mappers_reject_addressless_rules():
+    """A rule with no address must be REFUSED, not silently defaulted to 0.0.0.0/0 (that default was a
+    fail-open that also let a rule dodge the approve-summary world-open flag)."""
+    with pytest.raises(ValueError):
+        _do_inbound([{"direction": "inbound", "protocol": "tcp", "port": 22}])
+    with pytest.raises(ValueError):
+        _do_outbound([{"direction": "outbound", "protocol": "tcp", "port": 80}])
+
+
+def test_staged_summary_flags_the_field_the_driver_applies():
+    """The approve summary must flag the field the DRIVER applies: an outbound rule's world-open
+    `destination` is flagged even when a benign `source` is also present (no warning bypass)."""
+    s = _staged_summary(json.dumps({"rules": [
+        {"direction": "outbound", "protocol": "tcp", "port": "all",
+         "source": "10.0.0.1", "destination": "0.0.0.0/0"},
+    ]}))
+    assert "WORLD-OPEN" in s["rules"]
