@@ -417,12 +417,13 @@ class _FakeDo:
     def ex_list_firewalls(self):
         return list(self._have)
 
-    def ex_create_firewall(self, name, inbound_rules, tags):
-        self.created.append({"name": name, "rules": inbound_rules, "tags": tags})
+    def ex_create_firewall(self, name, inbound_rules, outbound_rules, tags):
+        self.created.append({"name": name, "rules": inbound_rules,
+                             "outbound": outbound_rules, "tags": tags})
         self._have.append(_FakeFirewall(name))
 
-    def ex_update_firewall(self, fw, inbound_rules):
-        self.updated.append({"name": fw.name, "rules": inbound_rules})
+    def ex_update_firewall(self, fw, inbound_rules, outbound_rules):
+        self.updated.append({"name": fw.name, "rules": inbound_rules, "outbound": outbound_rules})
 
 
 def test_do_firewall_creates_then_updates_one_firewall_per_tag():
@@ -435,6 +436,8 @@ def test_do_firewall_creates_then_updates_one_firewall_per_tag():
     ports = [r["ports"] for r in driver.created[0]["rules"]]
     assert ports == ["22", "80", "443"]
     assert driver.created[0]["rules"][0]["sources"] == {"addresses": ["10.0.0.5/32"]}
+    # An inbound-only rule set defaults to allow-all egress (never silently egress-locked).
+    assert [r["protocol"] for r in driver.created[0]["outbound"]] == ["tcp", "udp", "icmp"]
 
     second = apply_do_firewall(driver, tag="eng-1", rules=default_firewall_rules(source="10.0.0.5/32"))
     assert second["updated"] is True

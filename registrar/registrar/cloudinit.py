@@ -122,6 +122,79 @@ def default_firewall_rules(*, source: str | None = None,
     ]
 
 
+# Ports lotek itself must always be able to reach, so it never loses control of a box it provisioned.
+RELAY_SSH_PORT = 22
+RDP_PORT = 3389
+
+
+def _dedupe(seq: list[str]) -> list[str]:
+    seen: set[str] = set()
+    return [s for s in seq if s and not (s in seen or seen.add(s))]
+
+
+def ensure_relay_reach(rules: list[dict], *, relay_ip: str | None,
+                       is_windows: bool = False) -> list[dict]:
+    """Guarantee lotek keeps reach: ensure the relay IP has inbound SSH:22 (and, on a Windows box, RDP:3389),
+    re-adding the rule(s) if an edit dropped them. Idempotent; returns a NEW list with any missing relay
+    rules prepended. This is the "relay allow is non-removable / re-asserted on every edit" invariant.
+
+    ``relay_ip`` None (resolution failed) -> the rules are returned unchanged; the caller must refuse to
+    provision rather than create a box lotek cannot reach (see ``service.build_engagement_firewall``).
+    """
+    if not relay_ip:
+        return list(rules)
+    needed = [{"direction": "inbound", "protocol": "tcp", "port": RELAY_SSH_PORT, "source": relay_ip}]
+    if is_windows:
+        needed.append({"direction": "inbound", "protocol": "tcp", "port": RDP_PORT, "source": relay_ip})
+
+    def _present(want: dict) -> bool:
+        return any(
+            r.get("direction", "inbound") == "inbound" and r.get("protocol", "tcp") == "tcp"
+            and str(r.get("port")) == str(want["port"]) and r.get("source") == relay_ip
+            for r in rules
+        )
+
+    missing = [w for w in needed if not _present(w)]
+    return [*missing, *rules]
+
+
+def compose_firewall_rules(*, relay_ip: str | None, operator_ip: str | None = None,
+                           extra_sources: list[str] | None = None, is_windows: bool = False,
+                           outbound_open: bool = True,
+                           inbound_ports: tuple[int, ...] = DEFAULT_INBOUND_PORTS) -> list[dict]:
+    """Compose the default engagement firewall rule set (phase-3 firewall engine).
+
+    - ``relay_ip``: lotek's resolved relay IP (``lotek-pentest.com``). The lotek-always-in guarantee —
+      it gets the inbound service ports (22/80/443) plus, on Windows, RDP:3389, and is re-asserted at the
+      end so it can never be absent from a composed set.
+    - ``operator_ip``: the provisioning operator's own IP, if they opted in — gets the inbound service
+      ports (and RDP on Windows).
+    - ``extra_sources``: any additional operator-chosen inbound CIDRs — same treatment.
+    - ``is_windows``: RDP:3389 is opened ONLY to the relay + operator/extra sources, never world-open.
+    - ``outbound_open``: True (default) -> egress wide open (tcp/udp/icmp to anywhere). False -> no
+      outbound allow is emitted and the caller adds explicit egress.
+
+    With no sources at all (relay unresolved and no operator opt-in) this returns only the outbound rules —
+    inbound stays fail-closed (provider default deny), so a box is never world-open by default.
+    """
+    sources = _dedupe([relay_ip or "", operator_ip or "", *(extra_sources or [])])
+    rules: list[dict] = []
+    for src in sources:
+        for port in inbound_ports:
+            rules.append({"direction": "inbound", "protocol": "tcp", "port": port, "source": src})
+    if is_windows:
+        for src in sources:
+            rules.append({"direction": "inbound", "protocol": "tcp", "port": RDP_PORT, "source": src})
+    if outbound_open:
+        for proto in ("tcp", "udp"):
+            rules.append({"direction": "outbound", "protocol": proto, "port": "all",
+                          "destination": "0.0.0.0/0"})
+        rules.append({"direction": "outbound", "protocol": "icmp", "port": "all",
+                      "destination": "0.0.0.0/0"})
+    # Belt-and-suspenders: guarantee the relay rule even if a future refactor drops it from the loop above.
+    return ensure_relay_reach(rules, relay_ip=relay_ip, is_windows=is_windows)
+
+
 def _safe_token(value: str) -> str:
     """A username safe to interpolate into cloud-init and a shell command. Drops anything else."""
     cleaned = "".join(ch for ch in (value or "") if ch.isalnum() or ch in "-_")

@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+import time
 import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,7 +26,12 @@ from datetime import UTC, datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from registrar.cloudinit import default_firewall_rules, render_cloud_init
+from registrar.cloudinit import (
+    compose_firewall_rules,
+    default_firewall_rules,
+    ensure_relay_reach,
+    render_cloud_init,
+)
 from registrar.drivers import get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, Domain, Server, StagedAction
@@ -287,6 +294,89 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
                     s.ip = node.get("ip")
 
 
+# Provider catalogs (sizes/images/regions) for the provision form. Probing a real provider is a network
+# round-trip and is rate-limited, and the catalog is provider-global (not per-operator), so it is cached by
+# provider name with a short TTL. The cache key is the provider only — secrets authenticate the probe but
+# the result is public catalog data.
+_CATALOG_TTL_SECONDS = 600
+_catalog_cache: dict[str, tuple[float, dict[str, list[dict]]]] = {}
+
+
+def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
+                     force: bool = False) -> dict[str, list[dict]]:
+    """Return ``{"sizes": [...], "images": [...], "regions": [...]}`` as ``{id, label}`` dicts for the
+    provision form's dropdowns, cached per provider for ``_CATALOG_TTL_SECONDS``.
+
+    Fail-soft: if a real-provider probe raises (bad credentials, network, rate limit), fall back to the
+    null backend's static (DigitalOcean-shaped) catalog so the form always renders with valid default
+    slugs rather than empty dropdowns. ``force`` bypasses the cache (e.g. a manual refresh)."""
+    now = time.monotonic()
+    if not force:
+        hit = _catalog_cache.get(provider)
+        if hit is not None and (now - hit[0]) < _CATALOG_TTL_SECONDS:
+            return hit[1]
+    try:
+        driver = get_compute(provider, secrets=secrets)
+        catalog = {
+            "sizes": [{"id": o.id, "label": o.label} for o in driver.list_sizes()],
+            "images": [{"id": o.id, "label": o.label} for o in driver.list_images()],
+            "regions": [{"id": o.id, "label": o.label} for o in driver.list_regions()],
+        }
+        # An empty axis (a backend that cannot enumerate, like Incus) falls back so the picker is usable.
+        if not all(catalog.values()):
+            fallback = _null_catalog()
+            for axis, opts in catalog.items():
+                if not opts:
+                    catalog[axis] = fallback[axis]
+    except Exception:  # noqa: BLE001 - a probe failure must not break the form; serve the static fallback
+        catalog = _null_catalog()
+    _catalog_cache[provider] = (now, catalog)
+    return catalog
+
+
+def _null_catalog() -> dict[str, list[dict]]:
+    from registrar.drivers import NullCompute
+    n = NullCompute()
+    return {
+        "sizes": [{"id": o.id, "label": o.label} for o in n.list_sizes()],
+        "images": [{"id": o.id, "label": o.label} for o in n.list_images()],
+        "regions": [{"id": o.id, "label": o.label} for o in n.list_regions()],
+    }
+
+
+def resolve_relay_ip(host: str) -> str | None:
+    """Resolve the lotek relay hostname to an IPv4 address at provision time. An IP literal passes through.
+    Returns None on failure — the caller decides whether to refuse rather than create a box lotek cannot
+    reach."""
+    host = (host or "").strip()
+    if not host:
+        return None
+    try:
+        socket.inet_aton(host)
+        return host  # already a dotted-quad IP
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        return None
+
+
+def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
+                              extra_sources: list[str] | None = None, is_windows: bool = False,
+                              outbound_open: bool = True, resolve=resolve_relay_ip) -> dict:
+    """Resolve the relay host and compose the engagement firewall.
+
+    Returns ``{"relay_ip": <ip|None>, "rules": [...]}``. When the relay cannot be resolved, ``relay_ip`` is
+    None; ``rules`` still composes from the operator/extra sources, but the CALLER must refuse to provision
+    in that case (never create a box lotek cannot reach). ``resolve`` is injectable for tests."""
+    relay_ip = resolve(relay_host)
+    rules = compose_firewall_rules(relay_ip=relay_ip, operator_ip=operator_ip,
+                                   extra_sources=extra_sources, is_windows=is_windows,
+                                   outbound_open=outbound_open)
+    return {"relay_ip": relay_ip, "rules": rules}
+
+
 def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
                 "start_node", "stop_node", "restart_node",
@@ -321,6 +411,13 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
                 # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
                 # fills `source` from the configured guacd_source; an explicit caller value is honored.
                 rules = default_firewall_rules(source=args.get("source"))
+            # Re-assert lotek reach on every edit when a relay IP is threaded through (the firewall engine
+            # sets it): the relay SSH:22 (+ RDP:3389) rule is non-removable, so an edit cannot lock lotek
+            # out of a box it provisioned.
+            relay_ip = args.get("relay_ip")
+            if relay_ip:
+                rules = ensure_relay_reach(rules, relay_ip=relay_ip,
+                                           is_windows=bool(args.get("is_windows")))
             return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
         d = get_dns(provider)
