@@ -12,6 +12,7 @@ renders the baseline plus whatever extra ``runcmd`` lines a caller passes.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 
 # Default inbound posture, also the provider-firewall default (acceptance: closed except these).
@@ -105,7 +106,12 @@ def render_cloud_init(
         "      if command -v tmux >/dev/null 2>&1 && [ -z \"$TMUX\" ]; then tmux new-session -A -s herdr; fi",
         "runcmd:",
     ]
-    lines += [f"  - {cmd}" for cmd in runcmd]
+    # Emit each runcmd item as a QUOTED YAML scalar (a JSON string literal is valid YAML). A bare
+    # `  - {cmd}` is a YAML parser-differential: a command containing ``: `` (e.g. an IPv6 firewall source
+    # like ``2001:db8::`` in ``ufw allow from 2001:db8:: proto ...``) parses as a mapping, not a string,
+    # corrupting the runcmd and silently dropping the firewall command (fail-open). Quoting removes the
+    # differential for every item; shell safety of the source itself is handled by safe_firewall_source.
+    lines += [f"  - {json.dumps(cmd)}" for cmd in runcmd]
     return "\n".join(lines) + "\n"
 
 

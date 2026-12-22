@@ -69,6 +69,18 @@ def test_cloud_init_drops_an_injection_in_the_firewall_source():
     assert "ufw allow from 10.0.0.5/32 proto tcp to any port 22" in ok
 
 
+def test_cloud_init_runcmd_items_are_quoted_yaml_scalars():
+    """A runcmd line must be a QUOTED scalar. A bare ``- ufw allow from 2001:db8:: proto ...`` is a YAML
+    parser-differential: the ``:: `` parses as a mapping, not a string, dropping the firewall command
+    (fail-open). Quoting removes the differential; a valid IPv6 source renders inside the quoted command."""
+    r = render_cloud_init(username="op", ssh_public_key="ssh-ed25519 AAAAC3key", guacd_source="2001:db8::")
+    after = r.split("runcmd:", 1)[1]
+    items = [ln for ln in after.splitlines() if ln.startswith("  - ")]
+    assert items
+    assert all(ln.startswith('  - "') and ln.rstrip().endswith('"') for ln in items)
+    assert any("ufw allow from 2001:db8:: proto tcp to any port 22" in ln for ln in items)
+
+
 def test_cloud_init_accepts_a_normal_ed25519_and_rsa_key():
     """ext#433: well-formed single-line public keys render under ssh_authorized_keys. The cosmetic
     comment is DROPPED — only ``<type> <base64>`` is written — because a comment is the only
