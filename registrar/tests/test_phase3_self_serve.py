@@ -18,9 +18,11 @@ from registrar.service import ApprovalDenied, execute_self_serve
 _VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
 
 
-def _deny(app, names: str):
+def _deny(app, names: str, relay: str = "203.0.113.1"):
+    # Also pin fw_relay_host to an IP so the firewall resolves deterministically (no live DNS in a unit test).
+    settings = {"provision_deny_operators": names, "fw_relay_host": relay}
     app.extensions["registrar"].extras["extension_setting"] = (
-        lambda key, default=None: names if key == "provision_deny_operators" else default
+        lambda key, default=None: settings.get(key, default)
     )
 
 
@@ -87,6 +89,8 @@ def test_denied_operator_stages_instead_of_firing(app, client, session_factory):
 
 
 def test_non_interactive_session_stages(app, client, session_factory, hooks):
+    from tests.conftest import install_setting
+    install_setting(app, fw_relay_host="203.0.113.1")  # pin relay -> no live DNS
     hooks["is_interactive"] = False  # a non-interactive principal never self-serves
     r = client.post("/registrar/provision", data={
         "name": "eng-box", "provider": "null", "size": "s-1vcpu-1gb", "region": "nyc1",

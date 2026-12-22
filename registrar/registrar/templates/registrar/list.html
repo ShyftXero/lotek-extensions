@@ -49,11 +49,13 @@
           <td style="white-space:nowrap">
             {% if can_write %}
             {% if a.approvable %}
-            <form method="post" action="{{ url_for('registrar.approve_staged_ui', staged_id=a.id) }}" style="display:inline"
-                  onsubmit="return confirm('Approve and EXECUTE this {{ a.verb }} action?');">
+            <form method="post" action="{{ url_for('registrar.approve_staged_ui', staged_id=a.id) }}" id="appr-{{ a.id }}" style="display:inline">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
-              <button type="submit" style="padding:4px 10px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:4px;cursor:pointer">Approve</button>
             </form>
+            <button type="button" class="cr-approve" data-form="appr-{{ a.id }}"
+                    data-verb="{{ a.verb }}" data-provider="{{ a.provider }}"
+                    data-summary='{{ a.summary | tojson }}'
+                    style="padding:4px 10px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:4px;cursor:pointer">Approve</button>
             {% else %}<span style="color:#7f93a3;font-size:12px">you staged this</span>{% endif %}
             <form method="post" action="{{ url_for('registrar.reject_staged_ui', staged_id=a.id) }}" style="display:inline"
                   onsubmit="return confirm('Reject this staged {{ a.verb }} action?');">
@@ -164,4 +166,64 @@
   <p style="color:#7f93a3;font-size:13px">No actions yet.</p>
   {% endif %}
 </div>
+
+<div id="cr-modal" class="cr-modal" hidden role="dialog" aria-modal="true" aria-labelledby="cr-modal-title">
+  <div class="cr-modal-box">
+    <h3 id="cr-modal-title">Approve &amp; execute</h3>
+    <p class="cr-modal-lead">This <strong id="cr-modal-verb"></strong> runs now against <strong id="cr-modal-provider"></strong>. It creates or changes billable, attributable offensive infrastructure.</p>
+    <ul class="cr-modal-sum" id="cr-modal-sum"></ul>
+    <div class="cr-modal-actions">
+      <button type="button" id="cr-modal-confirm" class="cr-modal-go">Confirm &amp; execute</button>
+      <button type="button" id="cr-modal-cancel" class="cr-modal-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block head_extra %}
+<style>
+  .cr-modal{position:fixed;inset:0;background:rgba(4,8,12,.72);display:flex;align-items:center;justify-content:center;z-index:50;padding:20px}
+  .cr-modal[hidden]{display:none}
+  .cr-modal-box{background:#0b141d;border:1px solid #27455c;border-radius:10px;max-width:420px;width:100%;padding:18px 20px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+  .cr-modal-box h3{margin:0 0 8px;font-size:16px;color:#dfe9f0}
+  .cr-modal-lead{margin:0 0 12px;font-size:13px;color:#a7bac8;line-height:1.5}
+  .cr-modal-sum{list-style:none;margin:0 0 16px;padding:0;font-size:12px;border-top:1px solid #16293a}
+  .cr-modal-sum li{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px dashed #16293a}
+  .cr-modal-sum li .k{color:#97abb9}.cr-modal-sum li .v{color:#dfe9f0;font-family:ui-monospace,Menlo,Consolas,monospace;text-align:right;word-break:break-all}
+  .cr-modal-actions{display:flex;gap:10px;justify-content:flex-end}
+  .cr-modal-go{padding:8px 16px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:6px;cursor:pointer;font-size:13px}
+  .cr-modal-cancel{padding:8px 16px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:6px;cursor:pointer;font-size:13px}
+</style>
+{% endblock %}
+
+{% block body_extra %}
+<script>
+(function(){
+  var modal=document.getElementById('cr-modal');
+  if(!modal) return;
+  var sumEl=document.getElementById('cr-modal-sum'), verbEl=document.getElementById('cr-modal-verb'),
+      provEl=document.getElementById('cr-modal-provider'), go=document.getElementById('cr-modal-confirm'),
+      cancel=document.getElementById('cr-modal-cancel'), targetForm=null;
+  function open(btn){
+    verbEl.textContent=btn.getAttribute('data-verb')||'action';
+    provEl.textContent=btn.getAttribute('data-provider')||'';
+    var sum={}; try{sum=JSON.parse(btn.getAttribute('data-summary')||'{}');}catch(e){}
+    sumEl.innerHTML='';
+    Object.keys(sum).forEach(function(k){
+      var li=document.createElement('li');
+      var kk=document.createElement('span'); kk.className='k'; kk.textContent=k;
+      var vv=document.createElement('span'); vv.className='v'; vv.textContent=sum[k];
+      li.appendChild(kk); li.appendChild(vv); sumEl.appendChild(li);
+    });
+    targetForm=document.getElementById(btn.getAttribute('data-form'));
+    modal.hidden=false;
+  }
+  function close(){modal.hidden=true;targetForm=null;}
+  document.querySelectorAll('.cr-approve').forEach(function(b){b.addEventListener('click',function(){open(b);});});
+  go.addEventListener('click',function(){if(targetForm) targetForm.submit();});
+  cancel.addEventListener('click',close);
+  modal.addEventListener('click',function(e){if(e.target===modal) close();});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!modal.hidden) close();});
+})();
+</script>
 {% endblock %}

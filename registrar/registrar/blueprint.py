@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import secrets as _secrets
 import uuid
 
 from flask import Blueprint, abort, redirect, render_template, request, url_for
@@ -15,16 +17,16 @@ from registrar.deps import (
     current_actor_is_admin,
     current_actor_username,
     default_engagement_id,
-    firewall_default_args,
+    firewall_defaults,
     get_config,
     host_audit,
     host_can_operate_on,
     host_can_write,
     host_is_interactive,
-    host_setting,
     host_visible_engagement_ids,
     operator_denied,
     provider_secrets,
+    provision_defaults,
     resolve_staged_engagement,
 )
 from registrar.models import AuditRecord, StagedAction
@@ -33,7 +35,9 @@ from registrar.service import (
     ConfirmationRequired,
     _scope_included,
     approve,
+    build_engagement_firewall,
     execute_self_serve,
+    provider_catalog,
     reject,
     stage,
     visible_domains,
@@ -44,6 +48,90 @@ from registrar.service import (
 # Compute providers offered in the provision form. "null" is the in-memory dry-run backend (no egress);
 # "digitalocean" is the real libcloud backend. Others land as their drivers are proven (phase 4: aws).
 _PROVISION_PROVIDERS = ("digitalocean", "null")
+
+# Pentest-flavoured words for an auto-suggested server name (runner-style). The result is a valid hostname
+# label (alnum-bounded, dot/hyphen) so it passes create_node's _HOSTNAME_RE.
+_NAME_ADJ = ("quiet", "hidden", "amber", "cobalt", "silent", "rogue", "dusk", "iron", "nova", "slate",
+             "onyx", "vapor", "crimson", "umbra")
+_NAME_NOUN = ("raven", "harbor", "relay", "beacon", "cedar", "falcon", "willow", "cipher", "anchor",
+              "drift", "ember", "pylon", "specter", "lantern")
+# The form fields carried back verbatim on a validation re-render, so a reject never wipes the operator's
+# work (closes the P0 form-wipe loop).
+_STICKY_FIELDS = ("name", "provider", "size", "region", "image", "engagement_id", "username",
+                  "ssh_public_key", "role", "fw_add_current_ip")
+
+
+def _suggest_name() -> str:
+    return f"{_secrets.choice(_NAME_ADJ)}-{_secrets.choice(_NAME_NOUN)}-{_secrets.token_hex(2)}"
+
+
+def _client_ip() -> str:
+    """The operator's apparent source IP, to offer as an inbound-SSH source. X-Forwarded-For first hop (a
+    proxied deploy), else the socket peer. It is only a SUGGESTION the operator opts into — never trusted
+    for authorization."""
+    xff = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return xff or (request.remote_addr or "")
+
+
+def _visible_engagement_choices() -> list[str]:
+    """Visible engagement ids for the picker. A by-NAME picker needs a core engagement-name hook that does
+    not exist yet (tracked with the M:N work, #452); until then the form offers the ids it can see and the
+    labeled shared default. None (standalone / admin-sees-all) -> empty, and the field is free text."""
+    vis = host_visible_engagement_ids()
+    return sorted(str(e) for e in vis) if vis else []
+
+
+def _provision_context(*, provider: str, form: dict | None = None, errors: dict | None = None) -> dict:
+    """Everything the provision form needs, shared by the GET render and a POST validation re-render so the
+    two can never drift. Probes the selected provider's catalog (fail-soft to the null static catalog) and
+    resolves the firewall PREVIEW for the current image + current-IP opt-in."""
+    form = form or {}
+    defaults = provision_defaults()
+    fw = firewall_defaults()
+    opt_ip = _truthy(form.get("fw_add_current_ip")) if form else fw["allow_current_ip"]
+    current_ip = _client_ip()
+    image = form.get("image") if form else defaults["image"]
+    is_windows = "windows" in (image or "").lower()
+    preview = build_engagement_firewall(
+        relay_host=fw["relay_host"],
+        operator_ip=current_ip if (opt_ip and current_ip) else None,
+        is_windows=is_windows, outbound_open=fw["outbound_open"],
+    )
+    return {
+        "providers": _PROVISION_PROVIDERS,
+        "selected_provider": provider,
+        "catalog": provider_catalog(provider, secrets=provider_secrets()),
+        "defaults": defaults,
+        "fw": fw,
+        "fw_preview": preview,
+        "current_ip": current_ip,
+        "suggested_name": (form.get("name") if form else "") or _suggest_name(),
+        "engagement_choices": _visible_engagement_choices(),
+        "self_serve": host_is_interactive() and not operator_denied(),
+        "form": form,
+        "errors": errors or {},
+    }
+
+
+def _truthy(value) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Fields shown in the approve-confirm modal's summary card — a human-readable parse of the staged args so
+# an operator approves billable, attributable infra from a clear summary, not a raw JSON blob. The SSH
+# public key is deliberately excluded (long, and summarized as "key: provided").
+_SUMMARY_KEYS = ("name", "size", "region", "image", "username", "role", "source", "engagement_id")
+
+
+def _staged_summary(args_json: str) -> dict:
+    try:
+        a = json.loads(args_json or "{}")
+    except (ValueError, TypeError):
+        return {}
+    summary = {k: a[k] for k in _SUMMARY_KEYS if a.get(k)}
+    if a.get("ssh_public_key"):
+        summary["ssh_key"] = "provided"
+    return summary
 
 bp = Blueprint("registrar", __name__, template_folder="templates")
 
@@ -81,6 +169,7 @@ def dashboard():
         staged = [
             {"id": str(s.id), "verb": s.verb, "provider": s.provider,
              "args": s.args_json or "{}",
+             "summary": _staged_summary(s.args_json),
              "initiator": str(s.initiator_id) if s.initiator_id else "—",
              "at": s.created_at.strftime("%Y-%m-%d %H:%M"),
              "approvable": s.initiator_id is None or s.initiator_id != me}
@@ -104,78 +193,105 @@ def provision_form():
     """Human form to provision a server. An interactive, non-denied operator provisions DIRECTLY on submit
     (self-serve, #451). A PAT/agent (never interactive) or an operator on the admin deny-list instead
     STAGES a confirm-tier ``create_node`` for a different operator to approve — "an agent may stage, never
-    fire" still holds, and a denied operator also cannot be the approver."""
+    fire" still holds, and a denied operator also cannot be the approver.
+
+    ``?provider=`` re-probes a different provider's catalog (the provider <select> reloads the page)."""
     if not host_can_write():
         abort(403)
-    return render_template(
-        "registrar/provision.html",
-        providers=_PROVISION_PROVIDERS,
-        default_region=str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
-    )
+    provider = request.args.get("provider") or _PROVISION_PROVIDERS[0]
+    if provider not in _PROVISION_PROVIDERS:
+        provider = _PROVISION_PROVIDERS[0]
+    return render_template("registrar/provision.html", **_provision_context(provider=provider))
+
+
+def _rerender_form(provider: str, form: dict, errors: dict):
+    """Re-render the form with the operator's values + per-field errors (HTTP 400). This is the sticky path:
+    a validation failure never discards what was typed (closes the P0 form-wipe loop)."""
+    return render_template("registrar/provision.html",
+                           **_provision_context(provider=provider, form=form, errors=errors)), 400
 
 
 @bp.post("/provision")
 def provision_submit():
-    """Stage a ``create_node`` from the form. Never executes here (confirm-tier) — approval is the gated,
-    two-person step. The provider firewall source defaults to the configured guacd source (fail closed,
-    never world-open) when the form leaves it blank."""
+    """Validate the whole form in ONE pass and, on success, provision (self-serve) or stage (PAT/agent or a
+    denied operator). On any error the form is RE-RENDERED with every value preserved and per-field errors —
+    PRG (redirect) only on success.
+
+    The default inbound firewall source is the RESOLVED lotek relay host (``fw_relay_host``), so lotek
+    always keeps reach; provisioning is refused if that host cannot be resolved (never create a box lotek
+    cannot reach). The operator may opt their own current IP in as an additional inbound source."""
     if not host_can_write():
         abort(403)
     f = request.form
+    form = {k: f.get(k, "") for k in _STICKY_FIELDS}
+    errors: dict[str, str] = {}
+
     name = (f.get("name") or "").strip()
     if not name:
-        return redirect(url_for("registrar.provision_form", error="A server name is required."))
+        errors["name"] = "A server name is required."
     provider = (f.get("provider") or "null").strip()
     if provider not in _PROVISION_PROVIDERS:
-        return redirect(url_for("registrar.provision_form", error=f"Unknown provider {provider!r}."))
-    args: dict = {
-        "name": name,
-        "size": (f.get("size") or "s-1vcpu-1gb").strip(),
-        "region": (f.get("region") or "nyc1").strip(),
-    }
-    for key in ("image", "role"):
-        val = (f.get(key) or "").strip()
-        if val:
-            args[key] = val
+        errors["provider"] = f"Unknown provider {provider!r}."
+        provider = _PROVISION_PROVIDERS[0]
+
+    username = (f.get("username") or "operator").strip() or "operator"
     # Username + a valid SSH key are REQUIRED: provision_args only renders the locked-down cloud-init
-    # (engagement user, injected key, ufw default-deny baseline) when BOTH are present, so a box provisioned
-    # without them would boot with no host firewall and rely solely on the separate provider-firewall
-    # action — fail-open. Requiring them here keeps every form-provisioned box fail-closed at first boot.
-    args["username"] = (f.get("username") or "operator").strip() or "operator"
+    # (engagement user, injected key, ufw default-deny baseline) when BOTH are present, so a keyless box
+    # would boot with no host firewall (fail-open). Requiring them keeps every box fail-closed at first boot.
     pubkey = (f.get("ssh_public_key") or "").strip()
     if not pubkey:
-        return redirect(url_for(
-            "registrar.provision_form",
-            error="An SSH public key is required — it is how you reach the box and what arms the "
-                  "locked-down cloud-init/ufw baseline.",
-        ))
-    if _safe_public_key(pubkey) == "":
-        return redirect(url_for(
-            "registrar.provision_form",
-            error="That is not a valid single-line SSH public key (expected: <type> <base64> [comment]).",
-        ))
-    args["ssh_public_key"] = pubkey
+        errors["ssh_public_key"] = ("An SSH public key is required — it is how you reach the box and what "
+                                    "arms the locked-down cloud-init/ufw baseline.")
+    elif _safe_public_key(pubkey) == "":
+        errors["ssh_public_key"] = ("That is not a valid single-line SSH public key "
+                                    "(expected: <type> <base64> [comment]).")
+
     cfg = get_config()
     with cfg.session_factory() as db:
         try:
-            # A provisioned server is always engagement-associated and auditable: when the operator picks
-            # no engagement, bind it to the default (lotek-adhoc), never leave it unbound. Resolve BOTH the
-            # chosen and the default engagement through the SAME operator gate, so a non-operator gets the
-            # PermissionError redirect either way. (Associating a server with MULTIPLE engagements is the
-            # next step — see the M:N follow-up.)
+            # A provisioned server is always engagement-associated and auditable: no engagement picked ->
+            # bind to the default (lotek-adhoc), never unbound. Resolve the chosen AND the default through
+            # the SAME operator gate, so a non-operator is refused either way. (Multi-engagement association
+            # is the M:N follow-up, #452.)
             engagement_id = (resolve_staged_engagement(f.get("engagement_id"))
                              or resolve_staged_engagement(default_engagement_id()))
-        except ValueError as e:
-            return redirect(url_for("registrar.provision_form", error=str(e)))
-        except PermissionError as e:
-            return redirect(url_for("registrar.provision_form", error=str(e)))
-        # Carry the engagement into the args too, so provision_args tags the droplet eng-<id> and the
-        # per-engagement tag firewall covers it (drivers attach firewalls by tag).
-        args["engagement_id"] = str(engagement_id)
-        args = firewall_default_args("create_node", args)  # fail-closed firewall source (never world-open)
-        # Self-serve: an interactive, non-denied operator provisions directly (no second person). A PAT/
-        # agent (not interactive) or a denied operator (admin deny-list) falls back to the two-person
-        # staged path — "an agent may stage, never fire" holds, and interns/contractors go through review.
+        except (ValueError, PermissionError) as e:
+            errors["engagement_id"] = str(e)
+            engagement_id = None
+
+        # Resolve the firewall now: refuse to provision a box lotek cannot reach (relay unresolvable).
+        fw = firewall_defaults()
+        image = (f.get("image") or "").strip()
+        is_windows = "windows" in image.lower()
+        opt_ip = _truthy(f.get("fw_add_current_ip"))
+        fw_built = build_engagement_firewall(
+            relay_host=fw["relay_host"], operator_ip=_client_ip() if opt_ip else None,
+            is_windows=is_windows, outbound_open=fw["outbound_open"])
+        if fw_built["relay_ip"] is None:
+            errors["firewall"] = ("Could not resolve the lotek relay host "
+                                  f"({fw['relay_host']!r}) — refusing to provision a box lotek cannot reach. "
+                                  "Set a resolvable relay host in registrar settings.")
+
+        if errors:
+            return _rerender_form(provider, form, errors)
+
+        args: dict = {"name": name, "username": username, "ssh_public_key": pubkey,
+                      "size": (f.get("size") or "s-1vcpu-1gb").strip(),
+                      "region": (f.get("region") or "nyc1").strip(),
+                      "engagement_id": str(engagement_id)}
+        role = (f.get("role") or "").strip()
+        if role:
+            args["role"] = role
+        if image:
+            args["image"] = image
+        # Inbound is locked to the lotek relay IP (fail-closed, never world-open); the relay always keeps
+        # reach. (Applying the full composed provider firewall — operator opt-in IP, outbound posture,
+        # Windows RDP — at create time is the firewall-apply follow-up; the box boots relay-locked via ufw.)
+        args["source"] = fw_built["relay_ip"]
+        args["guacd_source"] = fw_built["relay_ip"]
+
+        # Self-serve: an interactive, non-denied operator provisions directly. A PAT/agent (not interactive)
+        # or a denied operator (admin deny-list) falls back to the two-person staged path.
         interactive = host_is_interactive()
         denied = operator_denied()
         if interactive and not denied:
@@ -187,16 +303,15 @@ def provision_submit():
                     can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
                     denied=denied, host_audit=host_audit(), secrets=provider_secrets())
             except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
-                return redirect(url_for("registrar.provision_form", error=str(e)))
+                return _rerender_form(provider, form, {"form": str(e)})
             except Exception:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
                 # Do not leak the driver exception (it can carry request bodies / token fragments) into the
                 # UI; log it server-side under a correlation ref and show only that ref.
                 ref = uuid.uuid4().hex[:12]
                 logging.getLogger("registrar").exception("self-serve provision failed ref=%s", ref)
-                return redirect(url_for(
-                    "registrar.provision_form",
-                    error=f"Provision failed (ref {ref}). Check the registrar provider token/settings, "
-                          "or ask an admin to read the server log for this ref."))
+                return _rerender_form(provider, form, {"form": (
+                    f"Provision failed (ref {ref}). Check the registrar provider token/settings, or ask an "
+                    "admin to read the server log for this ref.")})
             return redirect(url_for("registrar.dashboard", notice="Server provisioned."))
         stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
               engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())

@@ -364,12 +364,14 @@ def resolve_relay_ip(host: str) -> str | None:
 
 def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
                               extra_sources: list[str] | None = None, is_windows: bool = False,
-                              outbound_open: bool = True, resolve=resolve_relay_ip) -> dict:
+                              outbound_open: bool = True, resolve=None) -> dict:
     """Resolve the relay host and compose the engagement firewall.
 
     Returns ``{"relay_ip": <ip|None>, "rules": [...]}``. When the relay cannot be resolved, ``relay_ip`` is
     None; ``rules`` still composes from the operator/extra sources, but the CALLER must refuse to provision
-    in that case (never create a box lotek cannot reach). ``resolve`` is injectable for tests."""
+    in that case (never create a box lotek cannot reach). ``resolve`` is injectable for tests; it defaults
+    to :func:`resolve_relay_ip`, looked up at call time so a test can monkeypatch it."""
+    resolve = resolve or resolve_relay_ip
     relay_ip = resolve(relay_host)
     rules = compose_firewall_rules(relay_ip=relay_ip, operator_ip=operator_ip,
                                    extra_sources=extra_sources, is_windows=is_windows,
