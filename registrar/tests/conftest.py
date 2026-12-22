@@ -103,6 +103,9 @@ def hooks(audit_log):
         "can_write": True,
         "can_operate_on": None,          # None -> allow everything
         "visible_engagement_ids": None,  # None -> standalone, no read scoping
+        # None -> no name hook (free id entry); else a list of {id, name, client_id, client_name} dicts,
+        # mirroring core's engagement_summaries, so the provision form can offer engagements by name.
+        "engagement_summaries": None,
         # A browser session is interactive; a PAT never is. `pat_client` flips this to False, which is
         # what makes the INV-EXT-02 approval guard meaningful rather than decorative.
         "is_interactive": True,
@@ -135,6 +138,7 @@ def app(tmp_path, hooks):
         True if hooks["can_operate_on"] is None else hooks["can_operate_on"](eid)
     )
     cfg.extras["visible_engagement_ids"] = lambda: _maybe_call(hooks["visible_engagement_ids"])
+    cfg.extras["engagement_summaries"] = lambda: _maybe_call(hooks["engagement_summaries"])
     cfg.extras["is_interactive"] = lambda: _maybe_call(hooks["is_interactive"])
     cfg.extras["audit"] = hooks["audit"]
     _wire_pat_hooks(cfg, hooks)

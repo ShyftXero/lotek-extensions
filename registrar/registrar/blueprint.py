@@ -26,6 +26,7 @@ from registrar.deps import (
     host_can_write,
     host_is_interactive,
     host_visible_engagement_ids,
+    host_visible_engagements,
     operator_denied,
     provider_secrets,
     provision_defaults,
@@ -75,12 +76,28 @@ def _client_ip() -> str:
     return xff or (request.remote_addr or "")
 
 
-def _visible_engagement_choices() -> list[str]:
-    """Visible engagement ids for the picker. A by-NAME picker needs a core engagement-name hook that does
-    not exist yet (tracked with the M:N work, #452); until then the form offers the ids it can see and the
-    labeled shared default. None (standalone / admin-sees-all) -> empty, and the field is free text."""
-    vis = host_visible_engagement_ids()
-    return sorted(str(e) for e in vis) if vis else []
+def _visible_engagement_choices() -> list[dict]:
+    """Operable engagements for the by-NAME picker: ``[{"id": <uuid str>, "label": "<client> — <eng>"}]``.
+
+    Built from the host ``engagement_summaries`` hook (id + engagement name + client name), filtered to the
+    ones the initiator can actually operate on — ``resolve_staged_engagement`` requires operator capability,
+    so an un-operable choice would only 403 at submit. Engagement name is unique only per client, so the
+    globally-unique client name is the label's disambiguator. ``None`` (standalone / no host) -> empty list,
+    and the template falls back to a free id field."""
+    summaries = host_visible_engagements()
+    if not summaries:
+        return []
+    choices = []
+    for e in summaries:
+        eid = e.get("id")
+        if eid is None or not host_can_operate_on(eid):
+            continue
+        client = (e.get("client_name") or "").strip()
+        name = (e.get("name") or "").strip()
+        label = f"{client} — {name}" if client else (name or str(eid))
+        choices.append({"id": str(eid), "label": label})
+    choices.sort(key=lambda c: c["label"].lower())
+    return choices
 
 
 def _provision_context(*, provider: str, form: dict | None = None, errors: dict | None = None) -> dict:
