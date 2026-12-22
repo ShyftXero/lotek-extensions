@@ -20,6 +20,7 @@ from registrar.deps import (
     host_is_interactive,
     host_setting,
     host_visible_engagement_ids,
+    operator_denied,
     provider_secrets,
     resolve_staged_engagement,
 )
@@ -29,6 +30,7 @@ from registrar.service import (
     ConfirmationRequired,
     _scope_included,
     approve,
+    execute_self_serve,
     reject,
     stage,
     visible_domains,
@@ -96,11 +98,10 @@ def dashboard():
 
 @bp.get("/provision")
 def provision_form():
-    """Human form to provision a server. Submitting STAGES a confirm-tier ``create_node`` — it does not
-    provision immediately; a DIFFERENT interactive operator approves it on the dashboard (two-person
-    control, INV-EXT-02). There is no solo path: a PAT stages under the issuing user's id, so staging via
-    PAT and then approving in the browser is the same actor and ``approve`` refuses it (confirmer !=
-    initiator)."""
+    """Human form to provision a server. An interactive, non-denied operator provisions DIRECTLY on submit
+    (self-serve, #451). A PAT/agent (never interactive) or an operator on the admin deny-list instead
+    STAGES a confirm-tier ``create_node`` for a different operator to approve — "an agent may stage, never
+    fire" still holds, and a denied operator also cannot be the approver."""
     if not host_can_write():
         abort(403)
     return render_template(
@@ -169,11 +170,27 @@ def provision_submit():
         # per-engagement tag firewall covers it (drivers attach firewalls by tag).
         args["engagement_id"] = str(engagement_id)
         args = firewall_default_args("create_node", args)  # fail-closed firewall source (never world-open)
+        # Self-serve: an interactive, non-denied operator provisions directly (no second person). A PAT/
+        # agent (not interactive) or a denied operator (admin deny-list) falls back to the two-person
+        # staged path — "an agent may stage, never fire" holds, and interns/contractors go through review.
+        if host_is_interactive() and not operator_denied():
+            try:
+                execute_self_serve(
+                    db, verb="create_node", provider=provider, args=args,
+                    actor=current_actor_username(), engagement_id=engagement_id,
+                    is_interactive=host_is_interactive(), can_write=host_can_write(),
+                    can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
+                    host_audit=host_audit(), secrets=provider_secrets())
+            except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
+                return redirect(url_for("registrar.provision_form", error=str(e)))
+            except Exception as e:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
+                return redirect(url_for("registrar.provision_form", error=f"Provision failed: {e}"))
+            return redirect(url_for("registrar.dashboard", notice="Server provisioned."))
         stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
               engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
     return redirect(url_for(
         "registrar.dashboard",
-        notice="Provision staged. A different operator approves it below to create the server.",
+        notice="Provision staged — you are on the deny-list, so a different operator approves it below.",
     ))
 
 
@@ -202,8 +219,8 @@ def approve_staged_ui(staged_id):
             approve(db, staged, confirmer_id=current_actor_id(),
                     confirmer_name=current_actor_username(), is_interactive=host_is_interactive(),
                     can_write=host_can_write(), can_operate_on=host_can_operate_on,
-                    is_admin=current_actor_is_admin(), host_audit=host_audit(),
-                    secrets=provider_secrets())
+                    is_admin=current_actor_is_admin(), confirmer_denied=operator_denied(),
+                    host_audit=host_audit(), secrets=provider_secrets())
             notice = "Staged action approved and executed."
             return redirect(url_for("registrar.dashboard", notice=notice))
         except (ApprovalDenied, ConfirmationRequired) as e:

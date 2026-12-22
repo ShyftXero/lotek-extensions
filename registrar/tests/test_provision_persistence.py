@@ -1,11 +1,12 @@
-"""The provision path must end in a visible server row, and the form must stage (never fire).
+"""The provision path must end in a visible server row.
 
 These cover the two gaps that made provisioning unusable even though the driver + gate existed:
 1. ``service.approve`` of a compute verb now reflects the result into ``registrar_servers`` — without
    this an approved ``create_node`` booted a droplet that never appeared in lotek (invisible billable
    orphan, no SSH link).
-2. The dashboard ``/provision`` form stages a confirm-tier ``create_node`` (202-equivalent redirect),
-   it never provisions inline.
+2. The dashboard ``/provision`` form reaches a server row. Since #451 an interactive, non-denied operator
+   self-serves (direct create, no staged row); a denied/non-interactive caller still stages (see
+   test_phase3_self_serve.py).
 """
 
 from __future__ import annotations
@@ -341,22 +342,21 @@ def test_provision_form_renders(client):
 _VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
 
 
-def test_provision_submit_stages_create_node(client, session_factory):
+def test_provision_submit_self_serve_creates_directly(client, session_factory):
+    # The default actor is interactive + admin + not on the deny-list -> self-serve (#451): the form
+    # provisions DIRECTLY, with no staged row. The null dry-run provider executes with no egress.
     r = client.post("/registrar/provision", data={
-        "name": "eng-box", "provider": "digitalocean", "size": "s-1vcpu-1gb",
+        "name": "eng-box", "provider": "null", "size": "s-1vcpu-1gb",
         "region": "nyc1", "username": "operator", "ssh_public_key": _VALID_KEY,
     })
     assert r.status_code in (302, 303)  # redirect to dashboard with a notice
     with session_factory() as db:
         staged = db.scalars(select(StagedAction)).all()
         servers = db.scalars(select(Server)).all()
-    assert len(staged) == 1
-    assert staged[0].verb == "create_node"
-    assert staged[0].provider == "digitalocean"
-    assert staged[0].status == "pending"
+    assert staged == []        # self-serve does NOT stage
+    assert len(servers) == 1   # it provisioned inline
     # No engagement was chosen -> the server defaults to the lotek-adhoc engagement (always associated).
-    assert staged[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
-    assert servers == []  # staging must NOT provision inline
+    assert servers[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
 
 
 def test_provision_submit_requires_name(client, session_factory):

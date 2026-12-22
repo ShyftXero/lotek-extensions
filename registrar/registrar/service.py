@@ -358,6 +358,61 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
     return ActionResult(status="executed", detail=result)
 
 
+def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
+                       actor: str | None = None, engagement_id=None, is_interactive: bool,
+                       can_write: bool, can_operate_on=None, is_admin: bool = False,
+                       host_audit=None, secrets: dict | None = None) -> ActionResult:
+    """Execute a confirm-tier verb WITHOUT two-person control — self-serve provisioning by a single
+    interactive, non-denied operator (amends INV-EXT-02: two-person control is no longer mandatory for an
+    interactive operator; see lotek-extensions #451).
+
+    Applies EVERY :func:`approve` safety gate except confirmer≠initiator:
+
+    * ``is_interactive`` — a PAT / non-interactive agent is refused ("an agent may stage, never fire").
+      This is the hard line that keeps the loosening human-only; it fails closed.
+    * ``can_write`` — live host write authz.
+    * for a bound action, the actor's OWN operator capability on the engagement (``can_operate_on``);
+    * for an UNBOUND (org-level) action, ``is_admin`` — org-level infra stays admin-only;
+    * path-segment hygiene (``_path_arg_error``) and the target-ownership tenancy gate
+      (``_authorize_target``), identical to the staged path.
+
+    The admin self-serve DENY-LIST (interns/contractors) is enforced by the CALLER (it owns the host
+    setting) — a denied operator is routed to :func:`stage` instead. This function never sees the list; it
+    fail-closes on ``is_interactive`` regardless, so a caller bug cannot let a PAT through.
+
+    No staged row is written: the action is direct. It is auditable as a single-actor confirm-tier
+    ``executed`` with no preceding ``staged`` event (that absence is how a self-serve execute is told apart
+    from a two-person approval in the log).
+    """
+    args = args or {}
+    if tier_of(verb) is not Tier.confirm:
+        raise ValueError(f"verb '{verb}' is not confirm-tier; use execute_direct for direct-tier verbs")
+    if not is_interactive:
+        raise ApprovalDenied(
+            "self-serve execution requires an interactive dashboard session, not a machine/PAT caller")
+    if not can_write:
+        raise ApprovalDenied("not authorized to provision")
+    if engagement_id is not None and can_operate_on is not None and not can_operate_on(engagement_id):
+        raise ApprovalDenied("not an operator on the target engagement")
+    if engagement_id is None and not is_admin:
+        raise ApprovalDenied("org-level (unbound) actions require an admin")
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ValueError(path_err)
+    # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
+    _authorize_target(db, verb=verb, provider=provider, args=args,
+                      engagement_id=engagement_id, is_admin=is_admin)
+    result = _dispatch(verb, provider, args, secrets=secrets)
+    # Reflect into inventory in the SAME transaction as the audit, so a provisioned droplet is never an
+    # invisible orphan (identical to approve's success path).
+    _persist_result(db, verb=verb, provider=provider, args=args, result=result,
+                    engagement_id=engagement_id)
+    record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                 result="executed", args=args, host_audit=host_audit)
+    db.commit()
+    return ActionResult(status="executed", detail=result)
+
+
 def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
           initiator_id: uuid.UUID | None, engagement_id=None, actor: str | None = None,
           host_audit=None) -> StagedAction:
@@ -377,8 +432,8 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, is_admin: bool = False, host_audit=None,
-            secrets: dict | None = None) -> ActionResult:
+            can_operate_on=None, is_admin: bool = False, confirmer_denied: bool = False,
+            host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
     an interactive session, a confirmer different from the initiator, live write authz, AND:
 
@@ -396,6 +451,10 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
         raise ApprovalDenied("the confirmer must be a different user than the initiator")
     if not can_write:
         raise ApprovalDenied("not authorized to approve")
+    # The self-serve deny-list (interns/contractors) also bars APPROVING: approving executes the action,
+    # so a denied operator who could approve would provision by proxy. Admins are never denied.
+    if confirmer_denied and not is_admin:
+        raise ApprovalDenied("this operator is on the provisioning deny-list and may not approve actions")
     eng = staged.engagement_id
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
