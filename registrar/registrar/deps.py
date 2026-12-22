@@ -130,6 +130,33 @@ def host_can_operate_on(engagement_id: uuid.UUID) -> bool:
         return False
 
 
+# lotek's well-known ad-hoc engagement id (core's ``models.LOTEK_ADHOC_ENGAGEMENT_ID``). Every
+# write-capable user is auto-made a member, so it is the safe DEFAULT engagement for a newly-created
+# resource when the operator picks none. It is mirrored here as a stable constant because the host
+# contract does not yet expose it — NOT an import of lotek (the rail forbids importing lotek, not
+# referencing a documented, stable, well-known id). A host hook (``extras["default_engagement_id"]``) is
+# PREFERRED when present, so this coupling disappears the moment lotek adds one. Tracked as a follow-up.
+_LOTEK_ADHOC_ENGAGEMENT_ID = uuid.UUID("019858d0-0000-7000-8000-0000000ad40c")
+
+
+def default_engagement_id() -> uuid.UUID:
+    """The engagement a newly-created resource (e.g. a provisioned server) binds to when the operator
+    chooses none: lotek-adhoc. Prefers a host-provided ``default_engagement_id`` hook; otherwise the
+    well-known ad-hoc id. Every created resource is therefore engagement-associated and auditable."""
+    try:
+        hook = get_config().extras.get("default_engagement_id")
+    except RuntimeError:  # pragma: no cover - off-request / standalone
+        hook = None
+    if callable(hook):
+        try:
+            val = hook()
+            if val is not None:
+                return val if isinstance(val, uuid.UUID) else uuid.UUID(str(val))
+        except Exception:  # noqa: BLE001 - a throwing host hook must not break provisioning
+            pass
+    return _LOTEK_ADHOC_ENGAGEMENT_ID
+
+
 def resolve_staged_engagement(raw) -> uuid.UUID | None:
     """Parse + authorize the engagement a confirm-tier action is staged *for*.
 

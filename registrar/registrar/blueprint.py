@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, abort, redirect, render_template, url_for
+from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
+from registrar.cloudinit import _safe_public_key
 from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
+    default_engagement_id,
+    firewall_default_args,
     get_config,
     host_audit,
     host_can_operate_on,
     host_can_write,
     host_is_interactive,
+    host_setting,
     host_visible_engagement_ids,
     provider_secrets,
+    resolve_staged_engagement,
 )
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
@@ -25,10 +30,15 @@ from registrar.service import (
     _scope_included,
     approve,
     reject,
+    stage,
     visible_domains,
     visible_servers,
     visible_staged,
 )
+
+# Compute providers offered in the provision form. "null" is the in-memory dry-run backend (no egress);
+# "digitalocean" is the real libcloud backend. Others land as their drivers are proven (phase 4: aws).
+_PROVISION_PROVIDERS = ("digitalocean", "null")
 
 bp = Blueprint("registrar", __name__, template_folder="templates")
 
@@ -84,6 +94,89 @@ def dashboard():
                            staged=staged, can_write=host_can_write())
 
 
+@bp.get("/provision")
+def provision_form():
+    """Human form to provision a server. Submitting STAGES a confirm-tier ``create_node`` — it does not
+    provision immediately; a DIFFERENT interactive operator approves it on the dashboard (two-person
+    control, INV-EXT-02). There is no solo path: a PAT stages under the issuing user's id, so staging via
+    PAT and then approving in the browser is the same actor and ``approve`` refuses it (confirmer !=
+    initiator)."""
+    if not host_can_write():
+        abort(403)
+    return render_template(
+        "registrar/provision.html",
+        providers=_PROVISION_PROVIDERS,
+        default_region=str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
+    )
+
+
+@bp.post("/provision")
+def provision_submit():
+    """Stage a ``create_node`` from the form. Never executes here (confirm-tier) — approval is the gated,
+    two-person step. The provider firewall source defaults to the configured guacd source (fail closed,
+    never world-open) when the form leaves it blank."""
+    if not host_can_write():
+        abort(403)
+    f = request.form
+    name = (f.get("name") or "").strip()
+    if not name:
+        return redirect(url_for("registrar.provision_form", error="A server name is required."))
+    provider = (f.get("provider") or "null").strip()
+    if provider not in _PROVISION_PROVIDERS:
+        return redirect(url_for("registrar.provision_form", error=f"Unknown provider {provider!r}."))
+    args: dict = {
+        "name": name,
+        "size": (f.get("size") or "s-1vcpu-1gb").strip(),
+        "region": (f.get("region") or "nyc1").strip(),
+    }
+    for key in ("image", "role"):
+        val = (f.get(key) or "").strip()
+        if val:
+            args[key] = val
+    # Username + a valid SSH key are REQUIRED: provision_args only renders the locked-down cloud-init
+    # (engagement user, injected key, ufw default-deny baseline) when BOTH are present, so a box provisioned
+    # without them would boot with no host firewall and rely solely on the separate provider-firewall
+    # action — fail-open. Requiring them here keeps every form-provisioned box fail-closed at first boot.
+    args["username"] = (f.get("username") or "operator").strip() or "operator"
+    pubkey = (f.get("ssh_public_key") or "").strip()
+    if not pubkey:
+        return redirect(url_for(
+            "registrar.provision_form",
+            error="An SSH public key is required — it is how you reach the box and what arms the "
+                  "locked-down cloud-init/ufw baseline.",
+        ))
+    if _safe_public_key(pubkey) == "":
+        return redirect(url_for(
+            "registrar.provision_form",
+            error="That is not a valid single-line SSH public key (expected: <type> <base64> [comment]).",
+        ))
+    args["ssh_public_key"] = pubkey
+    cfg = get_config()
+    with cfg.session_factory() as db:
+        try:
+            # A provisioned server is always engagement-associated and auditable: when the operator picks
+            # no engagement, bind it to the default (lotek-adhoc), never leave it unbound. Resolve BOTH the
+            # chosen and the default engagement through the SAME operator gate, so a non-operator gets the
+            # PermissionError redirect either way. (Associating a server with MULTIPLE engagements is the
+            # next step — see the M:N follow-up.)
+            engagement_id = (resolve_staged_engagement(f.get("engagement_id"))
+                             or resolve_staged_engagement(default_engagement_id()))
+        except ValueError as e:
+            return redirect(url_for("registrar.provision_form", error=str(e)))
+        except PermissionError as e:
+            return redirect(url_for("registrar.provision_form", error=str(e)))
+        # Carry the engagement into the args too, so provision_args tags the droplet eng-<id> and the
+        # per-engagement tag firewall covers it (drivers attach firewalls by tag).
+        args["engagement_id"] = str(engagement_id)
+        args = firewall_default_args("create_node", args)  # fail-closed firewall source (never world-open)
+        stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
+              engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
+    return redirect(url_for(
+        "registrar.dashboard",
+        notice="Provision staged. A different operator approves it below to create the server.",
+    ))
+
+
 def _load_visible_staged_or_404(db, staged_id):
     """Fetch a staged row the current actor is allowed to see, or 404 — mirrors the read scope so a
     staged id from another tenant can't be approved/rejected by guessing it (INV-TENANCY-06)."""
@@ -109,7 +202,8 @@ def approve_staged_ui(staged_id):
             approve(db, staged, confirmer_id=current_actor_id(),
                     confirmer_name=current_actor_username(), is_interactive=host_is_interactive(),
                     can_write=host_can_write(), can_operate_on=host_can_operate_on,
-                    host_audit=host_audit(), secrets=provider_secrets())
+                    is_admin=current_actor_is_admin(), host_audit=host_audit(),
+                    secrets=provider_secrets())
             notice = "Staged action approved and executed."
             return redirect(url_for("registrar.dashboard", notice=notice))
         except (ApprovalDenied, ConfirmationRequired) as e:

@@ -16,11 +16,12 @@ Kept free of Flask so it is unit-testable. Invariants enforced here:
 from __future__ import annotations
 
 import json
+import re
 import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from registrar.cloudinit import default_firewall_rules, render_cloud_init
@@ -98,6 +99,194 @@ def provision_args(args: dict) -> dict:
     return out
 
 
+# Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
+# the ones that can cross tenancy if the ref is not checked against the action's engagement.
+_NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node")
+# Verbs that act on an existing DOMAIN identified by name; scoped by the domain's engagement checkout.
+_DNS_DOMAIN_VERBS = ("upsert_record", "delete_record")
+
+
+# A conservative hostname/droplet-name charset: an alnum-bounded label of dots/hyphens. Rejects spaces,
+# slashes, shell/path metacharacters and control chars, so the name is safe as a provider resource name
+# and as the stored Server.name.
+_HOSTNAME_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+
+
+def _norm_domain(value) -> str:
+    """Canonical form for comparing a DNS name: case-folded, no trailing root dot, trimmed. Applied to
+    BOTH the arg and the stored name so the tenancy check has no validator/consumer differential (a
+    ``Victim.Example.`` stored name and a ``victim.example`` arg must compare equal, not slip the gate)."""
+    return (value or "").strip().rstrip(".").lower()
+
+
+# An opaque provider id (a droplet/instance ref, a DNS record id): alnum-led, then alnum/._- . Rejects
+# '/', '?', '#', '%', '..', whitespace and control chars so the value is safe as a URL path segment.
+_OPAQUE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _path_arg_error(verb: str, args: dict) -> str | None:
+    """Return a message if a value that becomes a provider API PATH SEGMENT is malformed, else None.
+
+    Shared by the confirm-tier gate (:func:`_authorize_target`) and the direct-tier executor
+    (:func:`execute_direct`), so NO tier — a read like ``get_node``/``list_records`` or an approved
+    outward action — can reach a driver's path builder (NameComDns ``.../domains/<domain>/records/<id>``,
+    Incus ``.../instances/<ref>``) with a traversing or injecting value. Pure input hygiene; tenancy is
+    separate (``_authorize_target`` / the read scope)."""
+    if verb in ("list_records", "upsert_record", "delete_record"):
+        if not _HOSTNAME_RE.fullmatch(_norm_domain(args.get("domain"))):
+            return "a valid domain is required for this action"
+        rid = str(args.get("record_id") or "")
+        if verb == "delete_record" and rid and not _OPAQUE_ID_RE.fullmatch(rid):
+            return "record_id has an unexpected format"
+    elif verb in _NODE_REF_VERBS or verb == "get_node":
+        ref = str(args.get("provider_ref") or "")
+        if ref and not _OPAQUE_ID_RE.fullmatch(ref):
+            return "provider_ref has an unexpected format"
+    return None
+
+
+def _target_servers(db: Session, provider: str, ref, engagement_id):
+    """Inventory rows a by-ref action may touch. Scoped to the action's engagement when it is bound, so a
+    persist never mutates another engagement's server; unbound (admin) actions match by ref alone."""
+    stmt = select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+    if engagement_id is not None:
+        stmt = stmt.where(Server.engagement_id == engagement_id)
+    return db.scalars(stmt).all()
+
+
+def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, engagement_id,
+                      is_admin: bool = False) -> None:
+    """Refuse a confirm-tier action that targets infra OUTSIDE the action's engagement (tenancy).
+
+    The staging gate proves the initiator operates on ``staged.engagement_id`` and the approval gate
+    re-proves it for the confirmer — but neither checks that the action's TARGET (a droplet ref, a domain
+    name, a firewall tag) actually BELONGS to that engagement. Without this, an operator could stage e.g.
+    ``destroy_node(provider_ref=<another engagement's droplet>)`` or ``delete_record(domain=<another
+    engagement's domain>)`` bound to their OWN engagement, clear both gates, and act on infrastructure
+    they cannot see. So:
+
+    * ``register_domain`` creates org-level inventory -> admin only (no engagement owns a domain yet).
+    * Unbound (``engagement_id is None``) actions are gated on ``is_admin`` by :func:`approve`; nothing to
+      re-scope here (an admin manages org infra). ``create_node`` has no existing target and is exempt.
+    * A bound ``destroy/start/stop/restart`` may only touch a Server tracked for that engagement.
+    * A bound ``upsert_record/delete_record`` may only touch a Domain checked out to that engagement.
+    * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``).
+    * ``create_node`` names must be a valid hostname label (bound and unbound).
+    """
+    if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
+        raise ApprovalDenied("create_node name must be a valid hostname label")
+    # Path-segment hygiene for EVERY caller (bound AND unbound/admin), ahead of the unbound return and the
+    # engagement checks below — a DNS domain/record_id or a node provider_ref must never reach a driver's
+    # path builder malformed. (execute_direct runs the same check for direct-tier reads.)
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ApprovalDenied(path_err)
+    if verb in ("register_domain", "upload_ssh_key"):
+        # Both mutate ORG-LEVEL provider state shared across engagements (a registered domain; an SSH key
+        # in the shared cloud account), so neither is engagement-scopable: admin approver only.
+        if not is_admin:
+            raise ApprovalDenied(f"{verb} is org-level (shared account) and requires an admin approver")
+        return
+    if engagement_id is None:
+        return
+    if verb == "create_node":
+        # create_node has no existing target, but a BOUND create must not smuggle a different engagement:
+        # the droplet tag (eng-<id>) decides which engagement firewall covers it and how the row binds.
+        # Force agreement with the authoritative staged engagement; reject a foreign engagement/tag.
+        arg_eng = args.get("engagement_id")
+        if arg_eng is not None and str(arg_eng) != str(engagement_id):
+            raise ApprovalDenied("create_node engagement does not match the staged engagement")
+        for tag in (args.get("tags") or []):
+            if str(tag).startswith("eng-") and str(tag) != f"eng-{engagement_id}":
+                raise ApprovalDenied("create_node carries a foreign engagement tag")
+        return
+    if verb in _NODE_REF_VERBS:
+        ref = args.get("provider_ref")
+        if not ref:
+            return
+        server = db.scalar(
+            select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+        )
+        if server is None or server.engagement_id != engagement_id:
+            raise ApprovalDenied(
+                "target server is not tracked for this engagement (cross-engagement action refused)"
+            )
+    elif verb in _DNS_DOMAIN_VERBS:
+        # Shape already validated at the top (bound + unbound). Domain.name is unique (one row per name),
+        # so a normalized-name match is unambiguous; compare normalized on BOTH sides (no case/dot
+        # differential).
+        name = _norm_domain(args.get("domain"))
+        match = next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == name), None)
+        if match is None or match.checked_out_to != engagement_id:
+            raise ApprovalDenied(
+                "target domain is not checked out to this engagement (cross-engagement action refused)"
+            )
+    elif verb == "set_firewall_rules":
+        # A bound firewall op must name its own engagement tag. An empty ref no longer skips the gate
+        # (it would otherwise apply a firewall tagged "" at the provider — a stray org-level artifact).
+        ref = str(args.get("provider_ref") or "")
+        if ref != f"eng-{engagement_id}":
+            raise ApprovalDenied(
+                "firewall tag does not match this engagement (cross-engagement action refused)"
+            )
+
+
+def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
+                    engagement_id=None) -> None:
+    """Reflect an executed compute action into the ``registrar_servers`` inventory.
+
+    The dashboard and the SSH tunnel both read ``Server`` rows. Without this, an approved ``create_node``
+    would boot a droplet on the provider that NEVER appears in lotek — an invisible, billable orphan with
+    no SSH link and no reconcile anchor. Runs in the SAME transaction as the staged-status flip and the
+    audit (the caller commits once), so inventory, audit, and status land atomically; a failure here
+    aborts the whole action exactly like an audit failure does (INV-AUDIT-03 posture), rather than
+    silently diverging the inventory from reality.
+
+    Keyed on ``(provider, provider_ref)`` and idempotent, so a replayed execution never double-inserts.
+    """
+    if verb == "create_node":
+        node = (result or {}).get("node") or {}
+        ref = node.get("provider_ref")
+        if not ref:
+            return
+        existing = db.scalar(
+            select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
+        )
+        if existing is None:
+            db.add(Server(
+                kind=ServerKind.transient,
+                state=ServerState.active,
+                name=str(node.get("name") or args.get("name") or "node")[:255],
+                provider=provider,
+                provider_ref=str(ref),
+                ip=node.get("ip"),
+                role=(str(args.get("role"))[:120] if args.get("role") else None),
+                engagement_id=engagement_id,
+            ))
+        else:
+            existing.state = ServerState.active
+            if node.get("ip"):
+                existing.ip = node.get("ip")
+    elif verb == "destroy_node":
+        # Only record a destroy the driver actually confirmed — a failed/again-billable droplet must not
+        # read as destroyed in the inventory (reconcile marks a truly-gone one `missing` separately).
+        if not (result or {}).get("destroyed"):
+            return
+        ref = args.get("provider_ref")
+        if ref:
+            for s in _target_servers(db, provider, ref, engagement_id):
+                s.state = ServerState.destroyed
+                s.destroyed_at = datetime.now(UTC)
+    elif verb in ("start_node", "restart_node"):
+        ref = args.get("provider_ref")
+        if ref:
+            node = (result or {}).get("node") or {}
+            for s in _target_servers(db, provider, ref, engagement_id):
+                s.state = ServerState.active
+                if node.get("ip"):
+                    s.ip = node.get("ip")
+
+
 def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
                 "start_node", "stop_node", "restart_node",
@@ -156,6 +345,12 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
     args = args or {}
     if tier_of(verb) is not Tier.direct:
         raise ConfirmationRequired(f"verb '{verb}' is confirm-tier; it must be staged, not executed inline")
+    # Same path-segment hygiene the confirm gate applies, so a direct-tier read (get_node, list_records)
+    # cannot reach a driver's path builder with a traversing/injecting value. (Tenancy scoping of
+    # direct-tier reads is tracked separately — see the DNS read-scope follow-up.)
+    path_err = _path_arg_error(verb, args)
+    if path_err:
+        raise ValueError(path_err)
     result = _dispatch(verb, provider, args, secrets=secrets)
     record_audit(db, verb=verb, provider=provider, tier=Tier.direct, actor=actor, result="executed",
                  args=args, host_audit=host_audit)
@@ -182,11 +377,17 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, host_audit=None, secrets: dict | None = None) -> ActionResult:
+            can_operate_on=None, is_admin: bool = False, host_audit=None,
+            secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
-    an interactive session, a confirmer different from the initiator, live write authz, AND — for an
-    engagement-bound action — the confirmer's own operator capability on that engagement re-checked at
-    execution time (never inherited from the initiator)."""
+    an interactive session, a confirmer different from the initiator, live write authz, AND:
+
+    * for an engagement-bound action, the confirmer's own operator capability on that engagement
+      re-checked at execution time (never inherited from the initiator); plus the by-ref target must be
+      tracked for that engagement (``_authorize_target``);
+    * for an UNBOUND (org-level) action, ``is_admin`` — unbound infra is admin-only to read, so it must be
+      admin-only to execute too, otherwise a non-admin could stage+approve an unbound by-ref verb against
+      any droplet and dodge the engagement scope entirely (fail-open tenancy gate)."""
     if staged.status != "pending":
         raise ConfirmationRequired(f"staged action is already {staged.status}")
     if not is_interactive:
@@ -198,11 +399,45 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     eng = staged.engagement_id
     if eng is not None and can_operate_on is not None and not can_operate_on(eng):
         raise ApprovalDenied("the confirmer is not an operator on the action's engagement")
+    if eng is None and not is_admin:
+        raise ApprovalDenied("org-level (unbound) actions require an admin approver")
     args = json.loads(staged.args_json or "{}")
-    result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
+    # Tenancy: an action may only touch infra tracked for its engagement (INV-TENANCY).
+    _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
+                      engagement_id=staged.engagement_id, is_admin=is_admin)
+    # Atomically CLAIM the row BEFORE the (non-idempotent, real-money) provider side-effect: flip
+    # pending->executing with a conditional UPDATE and COMMIT the claim before dispatch. A concurrent
+    # approver or a re-approve after a mid-flight failure then finds the row no longer 'pending' and
+    # cannot dispatch it a second time; a crash leaves a non-re-approvable 'executing' row for an operator
+    # to reconcile, never a silent duplicate droplet. (Rolling back the DB can't un-create a droplet, so
+    # the claim must be durable before the call, not merely in the same transaction after it.)
+    now = datetime.now(UTC)
+    claimed = db.execute(
+        update(StagedAction)
+        .where(StagedAction.id == staged.id, StagedAction.status == "pending")
+        .values(status="executing", confirmed_by=confirmer_id, confirmed_at=now)
+    ).rowcount
+    db.commit()
+    if claimed != 1:
+        db.refresh(staged)
+        raise ConfirmationRequired(f"staged action is already {staged.status}")
+    db.refresh(staged)
+    try:
+        result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
+    except Exception:
+        # The provider call failed (or never ran): leave the row 'executing' (not re-approvable) and
+        # audit the failure, so an operator reconciles rather than the UI offering a second provision.
+        staged.status = "failed"
+        record_audit(db, verb=staged.verb, provider=staged.provider, tier=Tier.confirm,
+                     actor=confirmer_name, result="failed", args=args, host_audit=host_audit,
+                     subject_id=staged.id)
+        db.commit()
+        raise
     staged.status = "executed"
-    staged.confirmed_by = confirmer_id
-    staged.confirmed_at = datetime.now(UTC)
+    # Reflect the executed action into the server inventory (same transaction) so a provisioned droplet
+    # actually shows up in lotek instead of running as an invisible orphan. See _persist_result.
+    _persist_result(db, verb=staged.verb, provider=staged.provider, args=args, result=result,
+                    engagement_id=staged.engagement_id)
     record_audit(db, verb=staged.verb, provider=staged.provider, tier=Tier.confirm, actor=confirmer_name,
                  result="executed", args=args, host_audit=host_audit, subject_id=staged.id)
     db.commit()
@@ -242,7 +477,12 @@ def visible_servers(db: Session, *, visible_engagement_ids, is_admin: bool) -> l
         if s.kind is ServerKind.static:
             if is_admin or visible_engagement_ids is None:
                 out.append(s)
-        elif visible_engagement_ids is None or (s.engagement_id in visible_engagement_ids):
+        # Transient rows follow the shared scope rule, which also surfaces an UNBOUND (org-level) row to
+        # admins. Without this an admin-provisioned unbound droplet would be written to inventory yet
+        # invisible to everyone (mounted lotek never passes visible_engagement_ids=None), reintroducing
+        # the invisible-orphan bug for the default unbound provision.
+        elif _scope_included(s.engagement_id, visible_engagement_ids=visible_engagement_ids,
+                             is_admin=is_admin):
             out.append(s)
     return out
 

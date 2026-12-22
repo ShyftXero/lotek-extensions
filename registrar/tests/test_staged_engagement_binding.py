@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import uuid
 
-from registrar.models import StagedAction
+from registrar.enums import ServerKind, ServerState
+from registrar.models import Server, StagedAction
 
 API = "/registrar/api"
 MACHINE = "/registrar/machine"
@@ -104,6 +105,12 @@ def test_approve_denied_when_confirmer_is_not_an_operator_on_the_engagement(clie
 def test_approve_succeeds_when_confirmer_is_an_operator_on_the_engagement(client, hooks, session_factory):
     eng = uuid.uuid7()
     sid = _stage_as(client, hooks, eng)
+    # The by-ref target must be tracked for this engagement (tenancy gate in approve). In production the
+    # droplet was created by a prior create_node that persisted this row; seed it directly here.
+    with session_factory() as db:
+        db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="c2",
+                      provider="null", provider_ref="null-x", engagement_id=eng))
+        db.commit()
     from tests.conftest import FakeUser
     hooks["actor"] = FakeUser(username="confirmer", role="operator")
     hooks["can_operate_on"] = lambda _e: True  # this confirmer IS an operator on eng

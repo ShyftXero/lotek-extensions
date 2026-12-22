@@ -1,0 +1,65 @@
+{% extends registrar_base %}
+{% block title %}Registrar — Provision{% endblock %}
+{% block appbar_title %}Provision a server{% endblock %}
+{% block content %}
+<div style="max-width:640px;margin:0 auto;padding:28px 20px;width:100%">
+  <h1 style="font-size:20px;margin:0 0 4px">Provision a server</h1>
+  <p style="color:#7f93a3;margin:0 0 18px;font-size:13px">
+    Submitting <strong>stages</strong> the request — it does not create the server yet. A different
+    operator approves it on the dashboard (two-person control). The provider token comes from the
+    extension settings; leave the firewall to default and only the configured relay source can reach it.
+  </p>
+
+  {% if request.args.get('error') %}<div style="margin:0 0 14px;padding:9px 12px;border-radius:6px;background:#3a1720;color:#ff9db0;font-size:13px">{{ request.args.get('error') }}</div>{% endif %}
+
+  <form method="post" action="{{ url_for('registrar.provision_submit') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
+
+    {% macro field(label, name, value='', placeholder='', help='') %}
+    <label style="display:block;margin:0 0 14px">
+      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">{{ label }}</span>
+      <input name="{{ name }}" value="{{ value }}" placeholder="{{ placeholder }}"
+             style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px">
+      {% if help %}<span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">{{ help }}</span>{% endif %}
+    </label>
+    {% endmacro %}
+
+    <label style="display:block;margin:0 0 14px">
+      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">Provider</span>
+      <select name="provider"
+              style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px">
+        {% for p in providers %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+      </select>
+      <span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">
+        <code>digitalocean</code> provisions a real droplet. <code>null</code> is an in-memory dry run (no egress).
+      </span>
+    </label>
+
+    {{ field("Name", "name", placeholder="eng-acme-redir-01", help="A label for this server.") }}
+    {{ field("Size", "size", value="s-1vcpu-1gb", help="Provider size slug. DigitalOcean example: s-1vcpu-1gb.") }}
+    {{ field("Region", "region", value=default_region, help="Provider region slug, e.g. nyc1, sfo3, ams3.") }}
+    {{ field("Image", "image", placeholder="ubuntu-22-04-x64", help="Optional. Provider image slug; blank picks Ubuntu 22.04.") }}
+    {{ field("Engagement ID", "engagement_id", placeholder="(blank = lotek-adhoc)", help="Binds the server + its tag firewall to an engagement. Blank defaults to the SHARED lotek-adhoc engagement — associated and auditable, but visible and reachable to every lotek-adhoc member. Pick a specific engagement to scope it.") }}
+
+    <hr style="border:0;border-top:1px solid #1d3346;margin:18px 0">
+    <p style="font-size:12px;color:#9fb2c0;margin:0 0 10px">Access — the operator user and public key injected at first boot (cloud-init).</p>
+    {{ field("Username", "username", value="operator", help="The engagement user created on the box.") }}
+
+    <label style="display:block;margin:0 0 14px">
+      <span style="display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px">SSH public key</span>
+      <textarea name="ssh_public_key" rows="3" placeholder="ssh-ed25519 AAAA... you@host"
+                style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:12px;font-family:monospace"></textarea>
+      <span style="display:block;font-size:11px;color:#7f93a3;margin:4px 0 0">A single-line public key. Its matching private key stays on your machine — this is how you SSH in.</span>
+    </label>
+
+    {{ field("Role", "role", placeholder="redirector / c2 / ...", help="Optional label for what the server is for.") }}
+
+    <div style="margin:18px 0 0;display:flex;gap:10px">
+      <button type="submit"
+              style="padding:9px 16px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:6px;cursor:pointer;font-size:13px">Stage provision</button>
+      <a href="{{ url_for('registrar.dashboard') }}"
+         style="padding:9px 16px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:6px;text-decoration:none;font-size:13px">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

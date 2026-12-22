@@ -16,6 +16,12 @@ dependencies = [
     # The SSH tunnel (registrar/tunnel.py) bridges a browser WebSocket to guacd. Same package core
     # uses for the runner terminal. Imported lazily so a host without it still mounts the REST API.
     "flask-sock>=0.7.0",
+    # Compute + DNS provisioning (DigitalOcean, AWS, ...) runs through apache-libcloud. This is the
+    # whole point of the extension now (it provisions real infrastructure), not an optional add-on, so
+    # it is a hard runtime dependency: a mounted lotek install must get it on `uv sync` or provisioning
+    # raises "apache-libcloud not installed". (It used to be the `providers` extra, which lotek never
+    # installs — the gap that left provisioning dead when mounted.)
+    "apache-libcloud>=3.8",
 ]
 
 [project.optional-dependencies]
@@ -24,9 +30,9 @@ dev = [
     "ruff>=0.6.0",
     "pyrefly>=0.16.0",
 ]
-# Real provider backends (opt-in): libcloud for compute+DNS, twilio for SMS. The MVP ships in-memory
-# `null` backends so the gate/audit machinery runs with no egress or credentials.
-providers = ["apache-libcloud>=3.8", "twilio>=9.0"]
+# SMS (Twilio) stays opt-in: it is a niche side-feature, not on the provisioning path, so a host that
+# does not send SMS need not carry it. Compute/DNS (apache-libcloud) is now a hard dependency above.
+providers = ["twilio>=9.0"]
 
 # Discovery signal: lotek enumerates installed extensions via this entry-point group
 # (importlib.metadata.entry_points(group="lotek.extensions")). The value is the entrypoint MODULE that
