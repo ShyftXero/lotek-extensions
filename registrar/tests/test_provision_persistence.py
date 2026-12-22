@@ -38,7 +38,7 @@ def test_approve_create_node_persists_active_server(session_factory):
         db.commit()
         # unbound (org-level) create -> admin approver required
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True, is_admin=True)
+                        is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
         rows = db.scalars(select(Server)).all()
     assert len(rows) == 1
     s = rows[0]
@@ -57,7 +57,7 @@ def test_approve_create_node_binds_engagement(session_factory):
         staged = _stage(db, "create_node", {"name": "box-eng"}, initiator, engagement_id=eng)
         db.commit()
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                        is_interactive=True, can_write=True)
+                        is_interactive=True, can_write=True, confirmer_denied=False)
         s = db.scalar(select(Server).where(Server.name == "box-eng"))
     assert s.engagement_id == eng
 
@@ -110,7 +110,7 @@ def test_approve_refuses_cross_engagement_by_ref_action(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False)
         s = db.scalar(select(Server).where(Server.provider_ref == "null-victim"))
     assert s.state is ServerState.active  # victim never touched
 
@@ -124,7 +124,7 @@ def test_approve_unbound_action_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=False)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=False)
 
 
 def test_approve_refuses_cross_engagement_dns_record(session_factory):
@@ -138,7 +138,8 @@ def test_approve_refuses_cross_engagement_dns_record(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
         d = db.scalar(select(Domain).where(Domain.name == "victim.example"))
     assert d.checked_out_to == eng_b  # untouched
 
@@ -154,7 +155,8 @@ def test_approve_allows_same_engagement_dns_record(session_factory):
                         initiator, engagement_id=eng)
         db.commit()
         res = service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                              is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                              is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
     assert res.status == "executed"  # normalized name matches the engagement's domain
 
 
@@ -166,7 +168,8 @@ def test_approve_register_domain_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):  # bound + operator-ok, but still admin-only
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True,
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True,
                             is_admin=False)
 
 
@@ -180,7 +183,8 @@ def test_approve_refuses_firewall_for_foreign_tag(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_foreign_engagement_tag(session_factory):
@@ -192,7 +196,8 @@ def test_approve_refuses_create_node_with_foreign_engagement_tag(session_factory
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_factory):
@@ -204,7 +209,8 @@ def test_approve_refuses_create_node_with_mismatched_engagement_arg(session_fact
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_create_node_with_invalid_name(session_factory):
@@ -214,7 +220,7 @@ def test_approve_refuses_create_node_with_invalid_name(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_refuses_delete_record_with_traversal_record_id(session_factory):
@@ -228,7 +234,8 @@ def test_approve_refuses_delete_record_with_traversal_record_id(session_factory)
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_approve_refuses_unbound_delete_record_with_traversal_record_id(session_factory):
@@ -240,7 +247,7 @@ def test_approve_refuses_unbound_delete_record_with_traversal_record_id(session_
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_refuses_unbound_delete_record_with_traversal_domain(session_factory):
@@ -250,7 +257,7 @@ def test_approve_refuses_unbound_delete_record_with_traversal_domain(session_fac
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_visible_servers_surfaces_unbound_transient_to_admin_only(session_factory):
@@ -281,13 +288,13 @@ def test_approve_dispatch_failure_marks_failed_and_blocks_reapprove(session_fact
         db.commit()
         with pytest.raises(RuntimeError):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
         db.refresh(staged)
         assert staged.status == "failed"
         assert db.scalars(select(Server)).all() == []  # nothing persisted on failure
         with pytest.raises(service.ConfirmationRequired):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_approve_upload_ssh_key_requires_admin(session_factory):
@@ -300,7 +307,8 @@ def test_approve_upload_ssh_key_requires_admin(session_factory):
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, can_operate_on=lambda _e: True)
+                            is_interactive=True, can_write=True, confirmer_denied=False,
+                            can_operate_on=lambda _e: True)
 
 
 def test_execute_direct_rejects_traversal_domain_on_list_records(session_factory):
@@ -329,7 +337,7 @@ def test_approve_rejects_unbound_node_verb_with_bad_provider_ref(session_factory
         db.commit()
         with pytest.raises(service.ApprovalDenied):
             service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
-                            is_interactive=True, can_write=True, is_admin=True)
+                            is_interactive=True, can_write=True, confirmer_denied=False, is_admin=True)
 
 
 def test_provision_form_renders(client):

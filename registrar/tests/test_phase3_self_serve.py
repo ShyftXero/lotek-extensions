@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from registrar import service
-from registrar.models import Server, StagedAction
+from registrar.models import AuditRecord, Server, StagedAction
 from registrar.service import ApprovalDenied, execute_self_serve
 
 _VALID_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleblob op@laptop"
@@ -44,6 +44,31 @@ def test_execute_self_serve_refuses_direct_tier_verb(session_factory):
     with session_factory() as db, pytest.raises(ValueError):
         execute_self_serve(db, verb="get_node", provider="null",
                            args={}, is_interactive=True, can_write=True)
+
+
+def test_execute_self_serve_refuses_denied_operator(session_factory):
+    """Defense in depth: even if a caller forgets the deny-list routing, passing denied=True is refused, so
+    a deny-listed operator can never self-fire through a caller bug."""
+    with session_factory() as db, pytest.raises(ApprovalDenied):
+        execute_self_serve(db, verb="create_node", provider="null", args={"name": "x"},
+                           is_interactive=True, can_write=True, denied=True)
+
+
+def test_execute_self_serve_records_failed_audit_on_dispatch_failure(session_factory, monkeypatch):
+    """A provider failure during self-serve is audited ('executing' committed before the call, then
+    'failed') and re-raised, and NO server is persisted — a self-serve create can never become a silent,
+    invisible, billable orphan (parity with approve's pre-dispatch claim)."""
+    def boom(*a, **k):
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(service, "_dispatch", boom)
+    with session_factory() as db:
+        with pytest.raises(RuntimeError):
+            execute_self_serve(db, verb="create_node", provider="null", args={"name": "box"},
+                               actor="op", is_interactive=True, can_write=True, is_admin=True)
+        results = db.scalars(select(AuditRecord.result)).all()
+        assert "executing" in results and "failed" in results  # durable attempt + failure both recorded
+        assert db.scalars(select(Server)).all() == []          # nothing persisted on failure
 
 
 # --- form routing: self-serve vs staged ----------------------------------------

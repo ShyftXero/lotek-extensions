@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
+
 from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
@@ -173,24 +176,34 @@ def provision_submit():
         # Self-serve: an interactive, non-denied operator provisions directly (no second person). A PAT/
         # agent (not interactive) or a denied operator (admin deny-list) falls back to the two-person
         # staged path — "an agent may stage, never fire" holds, and interns/contractors go through review.
-        if host_is_interactive() and not operator_denied():
+        interactive = host_is_interactive()
+        denied = operator_denied()
+        if interactive and not denied:
             try:
                 execute_self_serve(
                     db, verb="create_node", provider=provider, args=args,
                     actor=current_actor_username(), engagement_id=engagement_id,
-                    is_interactive=host_is_interactive(), can_write=host_can_write(),
+                    is_interactive=interactive, can_write=host_can_write(),
                     can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
-                    host_audit=host_audit(), secrets=provider_secrets())
+                    denied=denied, host_audit=host_audit(), secrets=provider_secrets())
             except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
                 return redirect(url_for("registrar.provision_form", error=str(e)))
-            except Exception as e:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
-                return redirect(url_for("registrar.provision_form", error=f"Provision failed: {e}"))
+            except Exception:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
+                # Do not leak the driver exception (it can carry request bodies / token fragments) into the
+                # UI; log it server-side under a correlation ref and show only that ref.
+                ref = uuid.uuid4().hex[:12]
+                logging.getLogger("registrar").exception("self-serve provision failed ref=%s", ref)
+                return redirect(url_for(
+                    "registrar.provision_form",
+                    error=f"Provision failed (ref {ref}). Check the registrar provider token/settings, "
+                          "or ask an admin to read the server log for this ref."))
             return redirect(url_for("registrar.dashboard", notice="Server provisioned."))
         stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
               engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
+    reason = "you are on the provisioning deny-list" if denied else "this is not an interactive session"
     return redirect(url_for(
         "registrar.dashboard",
-        notice="Provision staged — you are on the deny-list, so a different operator approves it below.",
+        notice=f"Provision staged ({reason}) — a different operator approves it below to create the server.",
     ))
 
 

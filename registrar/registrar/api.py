@@ -24,6 +24,7 @@ from registrar.deps import (
     host_can_write,
     host_is_interactive,
     host_visible_engagement_ids,
+    operator_denied,
     provider_secrets,
     resolve_staged_engagement,
 )
@@ -156,6 +157,7 @@ def approve_staged(staged_id: uuid.UUID):
             result = approve(db, staged, confirmer_id=current_actor_id(),
                              confirmer_name=current_actor_username(),
                              is_interactive=host_is_interactive(), can_write=host_can_write(),
+                             confirmer_denied=operator_denied(),
                              can_operate_on=host_can_operate_on,
                              is_admin=current_actor_is_admin(), host_audit=host_audit(),
                              secrets=provider_secrets())

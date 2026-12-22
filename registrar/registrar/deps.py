@@ -263,23 +263,35 @@ def _as_bool(value, default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _deny_list() -> frozenset[str]:
-    """Lower-cased usernames the admin has denied self-serve provisioning (``provision_deny_operators``
-    setting), comma- or whitespace-separated."""
-    raw = str(host_setting("provision_deny_operators", "") or "")
-    return frozenset(p.strip().lower() for p in re.split(r"[,\s]+", raw) if p.strip())
+def _parse_names(raw) -> frozenset[str]:
+    """Lower-cased, comma- or whitespace-separated username set from a raw setting value."""
+    return frozenset(p.strip().lower() for p in re.split(r"[,\s]+", str(raw or "")) if p.strip())
 
 
 def operator_denied(username: str | None = None) -> bool:
-    """True when the operator is on the admin self-serve deny-list (interns, contractors, …).
+    """True when the operator is on the admin self-serve deny-list (interns, contractors, …), OR
+    (fail-closed) when mounted and the deny-list cannot be determined.
 
-    ``username`` defaults to the current actor. A denied operator cannot provision directly (the gate
-    routes them to stage-for-approval); everyone else self-serves. Standalone / no username / no actor
-    -> False (not denied). This is a UI+gate convenience; it never widens access."""
+    A denied operator cannot provision directly (the gate routes them to stage-for-approval) and cannot be
+    the approver (approving executes the action). ``username`` defaults to the current actor.
+
+    Fail-closed, because this decision gates real provisioning:
+    - No settings hook at all (standalone, or a host without a settings seam) -> no deny-list -> NOT denied
+      (single local user).
+    - Mounted (settings hook present) but the actor is unresolvable, or the hook raises -> treated as
+      DENIED, so an error reading the list can never silently grant self-serve."""
+    extras = _extras()
+    hook = extras.get("extension_setting")
+    if hook is None:
+        return False  # standalone / no settings seam -> no deny-list configurable
     name = username if username is not None else current_actor_username()
     if not name:
-        return False
-    return name.strip().lower() in _deny_list()
+        return True  # mounted + list configurable but no resolvable actor -> fail closed
+    try:
+        raw = hook("provision_deny_operators", "")
+    except Exception:  # noqa: BLE001 - a mounted deny-list that cannot be read fails closed (denied)
+        return True
+    return name.strip().lower() in _parse_names(raw)
 
 
 def provision_defaults() -> dict:
@@ -333,10 +345,16 @@ def host_audit():
 
 def host_is_interactive() -> bool:
     """Whether the current request is an interactive dashboard session (a human), via the host seam.
-    Standalone -> True (single local user). Mounted error -> False (fail closed: not interactive)."""
-    hook = _extras().get("is_interactive")
+
+    This is now load-bearing: it is the sole barrier that keeps self-serve provisioning human-only
+    (``service.execute_self_serve`` refuses a non-interactive caller). So it FAILS CLOSED when mounted — a
+    mounted host that did not inject ``is_interactive`` (version skew) is treated as NOT interactive, never
+    as a human. Only true standalone (no host hooks at all) is interactive by default (single local user).
+    A raising hook also fails closed."""
+    extras = _extras()
+    hook = extras.get("is_interactive")
     if hook is None:
-        return True
+        return not extras  # standalone (empty extras) -> True; mounted-without-hook -> False (fail closed)
     try:
         return bool(hook())
     except Exception:  # noqa: BLE001

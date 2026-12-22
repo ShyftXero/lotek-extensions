@@ -361,7 +361,7 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
 def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
                        actor: str | None = None, engagement_id=None, is_interactive: bool,
                        can_write: bool, can_operate_on=None, is_admin: bool = False,
-                       host_audit=None, secrets: dict | None = None) -> ActionResult:
+                       denied: bool = False, host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a confirm-tier verb WITHOUT two-person control — self-serve provisioning by a single
     interactive, non-denied operator (amends INV-EXT-02: two-person control is no longer mandatory for an
     interactive operator; see lotek-extensions #451).
@@ -370,19 +370,23 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
 
     * ``is_interactive`` — a PAT / non-interactive agent is refused ("an agent may stage, never fire").
       This is the hard line that keeps the loosening human-only; it fails closed.
+    * ``denied`` — defense in depth for the admin self-serve deny-list (interns/contractors). The caller
+      already routes a denied operator to :func:`stage`; passing ``denied=True`` here is refused anyway,
+      so a future caller that forgets the deny-list check cannot let a denied operator self-fire.
     * ``can_write`` — live host write authz.
     * for a bound action, the actor's OWN operator capability on the engagement (``can_operate_on``);
     * for an UNBOUND (org-level) action, ``is_admin`` — org-level infra stays admin-only;
     * path-segment hygiene (``_path_arg_error``) and the target-ownership tenancy gate
       (``_authorize_target``), identical to the staged path.
 
-    The admin self-serve DENY-LIST (interns/contractors) is enforced by the CALLER (it owns the host
-    setting) — a denied operator is routed to :func:`stage` instead. This function never sees the list; it
-    fail-closes on ``is_interactive`` regardless, so a caller bug cannot let a PAT through.
+    Durability: a committed ``executing`` audit row is written BEFORE the irreversible provider call, and a
+    provider failure is recorded ``failed`` and re-raised — parity with ``approve``'s pre-dispatch claim,
+    so a self-serve create can never become a live, unaudited, invisible droplet. (A double-SUBMIT of the
+    form can still create two droplets; that needs a ``(provider, engagement, name)`` inventory uniqueness
+    and is a tracked follow-up — it affects the staged path equally.)
 
     No staged row is written: the action is direct. It is auditable as a single-actor confirm-tier
-    ``executed`` with no preceding ``staged`` event (that absence is how a self-serve execute is told apart
-    from a two-person approval in the log).
+    ``executing`` → ``executed`` pair with no preceding ``staged`` event.
     """
     args = args or {}
     if tier_of(verb) is not Tier.confirm:
@@ -390,6 +394,8 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     if not is_interactive:
         raise ApprovalDenied(
             "self-serve execution requires an interactive dashboard session, not a machine/PAT caller")
+    if denied:
+        raise ApprovalDenied("operator is on the provisioning deny-list and may not provision directly")
     if not can_write:
         raise ApprovalDenied("not authorized to provision")
     if engagement_id is not None and can_operate_on is not None and not can_operate_on(engagement_id):
@@ -402,9 +408,19 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
     _authorize_target(db, verb=verb, provider=provider, args=args,
                       engagement_id=engagement_id, is_admin=is_admin)
-    result = _dispatch(verb, provider, args, secrets=secrets)
-    # Reflect into inventory in the SAME transaction as the audit, so a provisioned droplet is never an
-    # invisible orphan (identical to approve's success path).
+    # Durable attempt marker COMMITTED before the real-money provider call, so a crash or a commit failure
+    # after the call still leaves an audit trail — never a silent, invisible, billable orphan.
+    record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                 result="executing", args=args, host_audit=host_audit)
+    db.commit()
+    try:
+        result = _dispatch(verb, provider, args, secrets=secrets)
+    except Exception:
+        record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
+                     result="failed", args=args, host_audit=host_audit)
+        db.commit()
+        raise
+    # Reflect into inventory in the SAME transaction as the success audit.
     _persist_result(db, verb=verb, provider=provider, args=args, result=result,
                     engagement_id=engagement_id)
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
@@ -432,7 +448,7 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
 
 def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None,
             confirmer_name: str | None, is_interactive: bool, can_write: bool,
-            can_operate_on=None, is_admin: bool = False, confirmer_denied: bool = False,
+            confirmer_denied: bool, can_operate_on=None, is_admin: bool = False,
             host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a staged action — the ONLY path that runs a confirm-tier verb (INV-EXT-02). Server-side:
     an interactive session, a confirmer different from the initiator, live write authz, AND:

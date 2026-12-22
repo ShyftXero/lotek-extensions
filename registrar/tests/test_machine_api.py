@@ -71,7 +71,7 @@ def test_approve_itself_refuses_a_non_interactive_caller(session_factory, hooks)
         db.commit()
         with pytest.raises(ApprovalDenied, match="interactive"):
             approve(db, staged, confirmer_id=hooks["pat_actor"].id, confirmer_name="agent",
-                    is_interactive=False, can_write=True)
+                    is_interactive=False, can_write=True, confirmer_denied=False)
         assert staged.status == "pending", "a refused approval must not advance the action"
 
 
@@ -85,7 +85,7 @@ def test_approve_refuses_the_initiator_as_their_own_confirmer(session_factory):
         db.commit()
         with pytest.raises(ApprovalDenied, match="different user"):
             approve(db, staged, confirmer_id=initiator, confirmer_name="same",
-                    is_interactive=True, can_write=True)
+                    is_interactive=True, can_write=True, confirmer_denied=False)
         assert staged.status == "pending"
 
 
