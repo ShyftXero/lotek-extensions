@@ -9,6 +9,7 @@ enforcement — the ``can_write`` hook only drives UI nudges.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from contextlib import contextmanager
 
@@ -249,6 +250,64 @@ def firewall_default_args(verb: str, args: dict) -> dict:
     out.setdefault("source", source)
     out.setdefault("guacd_source", source)
     return out
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    """Coerce a host setting (bool / int / "true"/"false"/"1" string) to a bool. None -> default."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _deny_list() -> frozenset[str]:
+    """Lower-cased usernames the admin has denied self-serve provisioning (``provision_deny_operators``
+    setting), comma- or whitespace-separated."""
+    raw = str(host_setting("provision_deny_operators", "") or "")
+    return frozenset(p.strip().lower() for p in re.split(r"[,\s]+", raw) if p.strip())
+
+
+def operator_denied(username: str | None = None) -> bool:
+    """True when the operator is on the admin self-serve deny-list (interns, contractors, …).
+
+    ``username`` defaults to the current actor. A denied operator cannot provision directly (the gate
+    routes them to stage-for-approval); everyone else self-serves. Standalone / no username / no actor
+    -> False (not denied). This is a UI+gate convenience; it never widens access."""
+    name = username if username is not None else current_actor_username()
+    if not name:
+        return False
+    return name.strip().lower() in _deny_list()
+
+
+def provision_defaults() -> dict:
+    """Operator-set provision-form defaults, from settings: size / region / image / username.
+
+    Blank/absent settings fall back to sane built-ins. The FORM populates its pickers from the provider;
+    these are only the pre-selected values."""
+    return {
+        "size": str(host_setting("default_size", "s-1vcpu-1gb") or "s-1vcpu-1gb"),
+        "region": str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
+        "image": str(host_setting("default_image", "") or ""),
+        "username": str(host_setting("default_username", "operator") or "operator"),
+    }
+
+
+def firewall_defaults() -> dict:
+    """Default firewall posture from settings.
+
+    - ``relay_host``: hostname resolved at create time; its IP is the ONLY default inbound SSH source,
+      so lotek always keeps reach (``fw_relay_host``, default ``lotek-pentest.com``).
+    - ``allow_current_ip``: whether to offer/pre-check the operator's current IP for inbound SSH.
+    - ``outbound_open``: whether egress is unrestricted by default.
+    """
+    return {
+        "relay_host": str(host_setting("fw_relay_host", "lotek-pentest.com") or "lotek-pentest.com").strip(),
+        "allow_current_ip": _as_bool(host_setting("fw_allow_current_ip", False)),
+        "outbound_open": _as_bool(host_setting("fw_outbound_open", True), default=True),
+    }
 
 
 def provider_secrets() -> dict:
