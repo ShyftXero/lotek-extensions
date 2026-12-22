@@ -122,6 +122,26 @@ def _truthy(value) -> bool:
 # but long and not decision-relevant as raw text).
 _SUMMARY_REDACT = {"ssh_public_key": "key provided"}
 
+# Sources that open a rule to the whole internet — flagged prominently so an approver cannot miss a
+# world-open firewall rule folded into a staged action.
+_WORLD_OPEN = {"0.0.0.0/0", "::/0", "0.0.0.0", "*", "any"}
+
+
+def _fmt_rules(rules) -> str:
+    """One readable line per firewall rule for the approve summary, flagging world-open sources."""
+    out = []
+    for r in rules:
+        if not isinstance(r, dict):
+            out.append(str(r))
+            continue
+        direction = r.get("direction", "inbound")
+        proto = r.get("protocol", "tcp")
+        port = r.get("port", "all")
+        src = r.get("source") or r.get("destination") or "?"
+        flag = " ⚠WORLD-OPEN" if str(src) in _WORLD_OPEN else ""
+        out.append(f"{direction} {proto}/{port} {src}{flag}")
+    return "; ".join(out) or "(none)"
+
 
 def _staged_summary(args_json: str) -> dict:
     """A COMPLETE, human-readable parse of the staged args for the approve-confirm modal — the approver's
@@ -138,7 +158,16 @@ def _staged_summary(args_json: str) -> dict:
         if k in _SUMMARY_REDACT:
             out[k] = _SUMMARY_REDACT[k]
         elif k == "user_data":
-            out["⚠ user_data"] = f"CUSTOM cloud-init ({len(str(v))} chars) — runs as root at boot; review"
+            # The warning rides on the ORIGINAL key, value-side — never a derived key like "⚠ user_data"
+            # that a second attacker-supplied key of the same name could collide with and overwrite,
+            # suppressing the warning while the payload still runs. Any user_data value triggers this.
+            out["user_data"] = f"⚠ CUSTOM cloud-init ({len(str(v))} chars) — runs as ROOT at boot; review"
+        elif isinstance(v, (list, tuple)):
+            # Non-scalars must not render as "[object Object]" / a comma-mangled blob in the modal: format
+            # them server-side into a readable string, flagging world-open sources prominently.
+            out[k] = _fmt_rules(v) if k == "rules" else ", ".join(str(x) for x in v)
+        elif isinstance(v, dict):
+            out[k] = json.dumps(v, separators=(",", ":"))
         else:
             out[k] = v
     return out

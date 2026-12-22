@@ -109,3 +109,18 @@ def test_set_firewall_rules_dispatch_reasserts_relay_reach():
     applied = res["firewall"]["rules"]
     assert any(r.get("direction", "inbound") == "inbound" and r["port"] == 22 and r["source"] == "10.1.1.1"
                for r in applied)
+
+
+def test_set_firewall_rules_dispatch_reasserts_relay_from_config_without_an_arg(monkeypatch):
+    """The guarantee must NOT depend on a caller threading relay_ip: with NO relay_ip in args, _dispatch
+    resolves the relay from the configured fw_relay_host and still prepends the non-removable relay rule.
+    (The prior test injected relay_ip by hand, which was vacuous — a real surface, e.g. the JSON API,
+    never sets it.)"""
+    monkeypatch.setattr(service, "_configured_relay_ip", lambda: "10.1.1.1")
+    res = service._dispatch("set_firewall_rules", "null", {
+        "provider_ref": "eng-1",
+        "rules": [{"direction": "inbound", "protocol": "tcp", "port": 80, "source": "9.9.9.9"}],
+    })
+    applied = res["firewall"]["rules"]
+    assert any(r.get("direction", "inbound") == "inbound" and r["port"] == 22 and r["source"] == "10.1.1.1"
+               for r in applied)

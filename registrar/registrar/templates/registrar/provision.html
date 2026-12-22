@@ -26,6 +26,8 @@
   .pv-btn{padding:9px 16px;border-radius:6px;cursor:pointer;font-size:13px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0}
   .pv-btn.ghost{border-color:#27455c;background:#0d1a26;color:#9fb2c0;text-decoration:none;display:inline-block}
   .pv-mini{padding:5px 9px;font-size:11px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:5px;cursor:pointer}
+  .pv-btn:focus-visible,.pv-mini:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
+  .pv-fw input[type=checkbox]{accent-color:#37c9d6}
   .pv-card{border:1px solid #1d3346;border-radius:8px;padding:14px 16px;background:#0b141d;align-self:start;position:sticky;top:16px}
   .pv-card h2{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6ea8c4;margin:0 0 10px}
   .pv-sum{list-style:none;margin:0;padding:0;font-size:12px}
@@ -35,7 +37,7 @@
   .pv-fw table{width:100%;border-collapse:collapse;margin:6px 0 2px;font-size:12px}
   .pv-fw th{text-align:left;color:#6ea8c4;font-weight:600;padding:3px 6px;border-bottom:1px solid #16293a}
   .pv-fw td{padding:3px 6px;border-bottom:1px solid #10202e;font-family:ui-monospace,Menlo,Consolas,monospace;color:#cfe0ec}
-  .pv-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;background:#0f2a1a;color:#8ff0b0;border:1px solid #2f6b3f}
+  .pv-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;background:#0f2a1a;color:#8ff0b0;border:1px solid #2f6b3f}
   .pv-tag.warn{background:#2a220f;color:#f0d98f;border-color:#6b5a2f}
 </style>
 {% endblock %}
@@ -45,13 +47,13 @@
   {% if errors.get('form') %}<div class="pv-banner" role="alert">{{ errors['form'] }}</div>{% endif %}
 
   {% if self_serve %}
-  <div class="pv-mode">You provision <strong>directly</strong> — submitting creates the server now (self-serve). The box boots locked to the lotek relay; only lotek can reach it until you open more.</div>
+  <div class="pv-mode">You provision <strong>directly</strong> — submitting creates the server now (self-serve). The box boots fail-closed: its host firewall (ufw) allows only the configured guacd source, so it is not world-exposed at first boot.</div>
   {% else %}
-  <div class="pv-mode">Submitting <strong>stages</strong> the request for a different operator to approve (two-person control) — a PAT/agent, or an operator on the admin deny-list.</div>
+  <div class="pv-mode">You're staging because you're a PAT/agent or on the admin deny-list — submitting <strong>stages</strong> the request (two-person control), and a different operator approves it below.</div>
   {% endif %}
 
-  <p class="pv-lead">The provider token comes from the extension settings. Inbound defaults to the resolved
-    <code>{{ fw.relay_host }}</code> only; outbound is {{ 'open' if fw.outbound_open else 'restricted' }} by default.</p>
+  <p class="pv-lead">The provider token comes from the extension settings. The firewall below is the box's
+    <strong>target</strong> engagement posture (relay inbound {{ 'with open egress' if fw.outbound_open else 'with egress locked' }}), applied by the firewall engine — <em>not</em> at create; the box itself boots with its host ufw locked to the configured guacd source.</p>
 
   <form method="post" action="{{ url_for('registrar.provision_submit') }}" id="pv-form" class="pv-grid">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
@@ -71,16 +73,16 @@
           {% if errors.get('provider') %}<span class="pv-err">{{ errors['provider'] }}</span>{% endif %}
         </label>
 
-        <label class="pv-field{{ ' bad' if errors.get('name') }}">
-          <span class="lab">Name</span>
+        <div class="pv-field{{ ' bad' if errors.get('name') }}">
+          <label class="lab" for="pv-name">Name</label>
           <span class="pv-row">
             <input class="pv-input" name="name" id="pv-name" value="{{ form.get('name') or suggested_name }}"
                    placeholder="quiet-raven-1a2b">
-            <button type="button" class="pv-mini" id="pv-regen" title="Suggest another name">↻</button>
+            <button type="button" class="pv-mini" id="pv-regen" title="Suggest another name" aria-label="Suggest another name">↻</button>
           </span>
           <span class="pv-help">A hostname label (letters, digits, dashes). A name is suggested; change it or regenerate.</span>
           {% if errors.get('name') %}<span class="pv-err">{{ errors['name'] }}</span>{% endif %}
-        </label>
+        </div>
 
         <label class="pv-field{{ ' bad' if errors.get('engagement_id') }}">
           <span class="lab">Engagement</span>
@@ -158,8 +160,9 @@
         {% if errors.get('firewall') %}<span class="pv-err" style="margin:0 0 8px">{{ errors['firewall'] }}</span>{% endif %}
         <div class="pv-fw">
           <div>Relay <code>{{ fw.relay_host }}</code> →
-            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek keeps SSH{{ ' + RDP' if 'windows' in (form.get('image','')|lower) }} reach.{% else %}<span class="pv-tag warn">unresolved</span> — provisioning will be refused.{% endif %}
+            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek keeps SSH{{ ' + RDP' if 'windows' in (form.get('image','')|lower) }} reach (re-asserted on every firewall edit).{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
           </div>
+          <p class="pv-help" style="margin:2px 0 4px">Target engagement firewall — applied via the firewall engine, <strong>not</strong> at create. Inbound is allowed only from these sources; everything else is denied.</p>
           <table>
             <thead><tr><th>dir</th><th>proto</th><th>port</th><th>source / dest</th></tr></thead>
             <tbody>
@@ -176,7 +179,7 @@
               <input type="checkbox" name="fw_add_current_ip" value="1" {{ 'checked' if form.get('fw_add_current_ip') or fw.allow_current_ip }}>
               Also allow my current IP{% if current_ip %} (<code>{{ current_ip }}</code>){% endif %} inbound
             </span>
-            <span class="pv-help">Preview updates on submit. Outbound is {{ 'wide open' if fw.outbound_open else 'restricted (set in settings)' }}.</span>
+            <span class="pv-help">Adds your IP to the target firewall's inbound sources. Preview updates on submit. Outbound is {{ 'wide open' if fw.outbound_open else 'restricted (set in settings)' }}.</span>
           </label>
         </div>
       </fieldset>
@@ -197,8 +200,8 @@
         <li><span class="k">region</span><span class="v" id="sum-region">{{ form.get('region') or defaults.region }}</span></li>
         <li><span class="k">image</span><span class="v" id="sum-image">{{ form.get('image') or defaults.image or 'ubuntu 22.04' }}</span></li>
         <li><span class="k">user</span><span class="v" id="sum-user">{{ form.get('username') or defaults.username }}</span></li>
-        <li><span class="k">inbound</span><span class="v">{{ fw_preview.relay_ip or fw.relay_host }} only</span></li>
-        <li><span class="k">outbound</span><span class="v">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
+        <li><span class="k">inbound (target)</span><span class="v">{{ fw_preview.relay_ip or fw.relay_host }} only</span></li>
+        <li><span class="k">outbound (target)</span><span class="v">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
       </ul>
     </aside>
   </form>

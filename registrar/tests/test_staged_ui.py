@@ -78,7 +78,7 @@ def test_approve_summary_flags_custom_user_data(client, session_factory):
         db.commit()
     body = client.get(f"{PREFIX}/").get_data(as_text=True)
     assert "user_data" in body          # surfaced, not dropped
-    assert "runs as root at boot" in body  # and flagged as dangerous for the approver
+    assert "runs as ROOT at boot" in body  # and flagged as dangerous for the approver
 
 
 def test_initiator_sees_their_own_row_but_no_approve_button(client, hooks, session_factory):

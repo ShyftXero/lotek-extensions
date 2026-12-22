@@ -145,7 +145,10 @@ type = "bool"
 default = true
 group = "Firewall"
 help = """Composed engagement firewall defaults to unrestricted egress; turn off to require explicit
-outbound rules. Applied via set_firewall_rules (a DO firewall with no outbound rules blocks all egress)."""
+outbound rules (egress default-deny). Enforced on the provider firewall by set_firewall_rules — turning
+this off makes the engine emit no outbound rules, which a DO firewall treats as deny-all egress. NOT applied
+automatically at create (the box boots relay/guacd-locked via cloud-init ufw); auto-apply-at-create is a
+tracked follow-up (#451)."""
 
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]

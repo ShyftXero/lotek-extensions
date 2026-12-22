@@ -15,6 +15,7 @@ Kept free of Flask so it is unit-testable. Invariants enforced here:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import socket
@@ -315,6 +316,7 @@ def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
         hit = _catalog_cache.get(provider)
         if hit is not None and (now - hit[0]) < _CATALOG_TTL_SECONDS:
             return hit[1]
+    probe_failed = False
     try:
         driver = get_compute(provider, secrets=secrets)
         catalog = {
@@ -330,7 +332,12 @@ def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
                     catalog[axis] = fallback[axis]
     except Exception:  # noqa: BLE001 - a probe failure must not break the form; serve the static fallback
         catalog = _null_catalog()
-    _catalog_cache[provider] = (now, catalog)
+        probe_failed = True
+    # Do NOT cache a failed probe's fallback under the real provider key: a transient failure (a bad token
+    # at startup, a blip) would otherwise pin DO-static slugs for the whole TTL and mask recovery once the
+    # credential is fixed. Only a real, successful probe (or the genuine null backend) is cached.
+    if not probe_failed:
+        _catalog_cache[provider] = (now, catalog)
     return catalog
 
 
@@ -345,21 +352,36 @@ def _null_catalog() -> dict[str, list[dict]]:
 
 
 def resolve_relay_ip(host: str) -> str | None:
-    """Resolve the lotek relay hostname to an IPv4 address at provision time. An IP literal passes through.
-    Returns None on failure — the caller decides whether to refuse rather than create a box lotek cannot
-    reach."""
+    """Resolve the lotek relay hostname to an IP address at provision time. A CANONICAL IP literal passes
+    through; a hostname is resolved via DNS. Returns None on failure — the caller decides whether to refuse
+    rather than create a box lotek cannot reach.
+
+    The literal check uses ``ipaddress.ip_address`` (not ``inet_aton``, which accepts non-canonical forms
+    like ``10.0.0`` / ``127.1`` and would return a bogus firewall source unchanged); a mistyped relay host
+    now falls through to DNS and, failing that, to None instead of silently becoming a malformed source."""
     host = (host or "").strip()
     if not host:
         return None
     try:
-        socket.inet_aton(host)
-        return host  # already a dotted-quad IP
-    except OSError:
+        return str(ipaddress.ip_address(host))  # already a canonical IP literal
+    except ValueError:
         pass
     try:
         return socket.gethostbyname(host)
     except OSError:
         return None
+
+
+def _configured_relay_ip() -> str | None:
+    """The resolved relay IP from the configured ``fw_relay_host``, or None. Fail-soft: outside a Flask app
+    context (a pure service-level unit test), or with no network, this returns None and the caller simply
+    skips the relay re-assert — it never raises."""
+    try:
+        from registrar.deps import firewall_defaults
+        relay_host = (firewall_defaults().get("relay_host") or "").strip()
+    except Exception:
+        return None
+    return resolve_relay_ip(relay_host) if relay_host else None
 
 
 def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
@@ -413,10 +435,14 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
                 # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
                 # fills `source` from the configured guacd_source; an explicit caller value is honored.
                 rules = default_firewall_rules(source=args.get("source"))
-            # Re-assert lotek reach on every edit when a relay IP is threaded through (the firewall engine
-            # sets it): the relay SSH:22 (+ RDP:3389) rule is non-removable, so an edit cannot lock lotek
-            # out of a box it provisioned.
+            # Re-assert lotek reach UNCONDITIONALLY on every edit, from EVERY surface: the relay SSH:22
+            # (+ RDP:3389 on Windows) rule is non-removable, so a firewall edit can never lock lotek out of a
+            # box it provisioned. The relay IP is the caller's threaded `relay_ip` when present, else is
+            # resolved HERE from the configured `fw_relay_host` — so the guarantee does not depend on a caller
+            # remembering to thread it (an invariant that relied on a caller-supplied arg was no invariant).
             relay_ip = args.get("relay_ip")
+            if not relay_ip:
+                relay_ip = _configured_relay_ip()
             if relay_ip:
                 rules = ensure_relay_reach(rules, relay_ip=relay_ip,
                                            is_windows=bool(args.get("is_windows")))

@@ -545,16 +545,6 @@ def _do_inbound(rules: list[dict]) -> list[dict]:
     return inbound
 
 
-# Allow-all egress, in the DigitalOcean outbound shape. The DEFAULT when a rule set names no outbound rules:
-# a DO firewall with NO outbound rules blocks ALL egress, which is never what we want for a redirector/C2
-# box, so we open egress unless the caller composed explicit outbound rules (fw_outbound_open = false).
-_OUTBOUND_ALLOW_ALL: list[dict] = [
-    {"protocol": "tcp", "ports": "all", "destinations": {"addresses": ["0.0.0.0/0", "::/0"]}},
-    {"protocol": "udp", "ports": "all", "destinations": {"addresses": ["0.0.0.0/0", "::/0"]}},
-    {"protocol": "icmp", "destinations": {"addresses": ["0.0.0.0/0", "::/0"]}},
-]
-
-
 def _do_outbound(rules: list[dict]) -> list[dict]:
     """Map Registrar outbound rule dicts to the DigitalOcean outbound firewall shape."""
     out = []
@@ -575,13 +565,17 @@ def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
     """Create or update the one DigitalOcean firewall bound to ``tag``.
 
     The firewall is named ``registrar-<tag>``. A later edit finds it and updates it in place, so the
-    change reaches every droplet carrying the tag at once. Inbound rules come from the rule set; outbound
-    rules come from the rule set too, defaulting to ALLOW-ALL egress when none are named (a DO firewall
-    with no outbound rules blocks all egress — never the intent for an engagement box).
+    change reaches every droplet carrying the tag at once. Inbound and outbound rules both come from the
+    rule set AS COMPOSED — egress is NEVER inferred from an empty list (that was a fail-open: any caller
+    passing inbound-only rules got silent allow-all egress). The engagement firewall ENGINE
+    (compose_firewall_rules) emits explicit outbound allow-all rules when ``fw_outbound_open`` is set, so an
+    open-egress posture is always an explicit decision in the rule set, not a default here. A rule set that
+    names no outbound rules therefore creates a firewall with deny-all egress (fail-closed); on UPDATE it
+    preserves the existing firewall's outbound rules rather than clobbering them to empty.
     """
     name = f"registrar-{tag}"[:255]
     inbound = _do_inbound(rules)
-    outbound = _do_outbound(rules) or [dict(r) for r in _OUTBOUND_ALLOW_ALL]
+    outbound = _do_outbound(rules)
     existing = None
     if hasattr(driver, "ex_list_firewalls"):
         for fw in driver.ex_list_firewalls():
@@ -589,7 +583,9 @@ def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
                 existing = fw
                 break
     if existing is not None and hasattr(driver, "ex_update_firewall"):
-        driver.ex_update_firewall(existing, inbound_rules=inbound, outbound_rules=outbound)
+        # Don't let an inbound-only edit wipe egress: keep the existing outbound rules when none are named.
+        out_rules = outbound if outbound else list(getattr(existing, "outbound_rules", None) or [])
+        driver.ex_update_firewall(existing, inbound_rules=inbound, outbound_rules=out_rules)
         return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": True}
     if hasattr(driver, "ex_create_firewall"):
         driver.ex_create_firewall(name, inbound_rules=inbound, outbound_rules=outbound, tags=[tag])
