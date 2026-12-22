@@ -54,7 +54,7 @@
 
   <p class="pv-lead">The provider token comes from the extension settings. The firewall below is a
     <strong>preview</strong> of the target engagement posture — provider-firewall apply is not yet wired for
-    DigitalOcean (<a href="#" style="color:#6ea8c4">#451</a>). What the box actually gets at boot: its host
+    DigitalOcean. What the box actually gets at boot: its host
     ufw, inbound locked to the configured guacd source (fail-closed if unset), outbound open.</p>
 
   <form method="post" action="{{ url_for('registrar.provision_submit') }}" id="pv-form" class="pv-grid">
@@ -96,7 +96,7 @@
           <input class="pv-input" name="engagement_id" id="pv-eng"
                  value="{{ form.get('engagement_id', '') }}" placeholder="(blank = lotek-adhoc shared)">
           {% endif %}
-          <span class="pv-help">Binds the server + its tag firewall to an engagement. Blank = the SHARED <strong>lotek-adhoc</strong> engagement (associated + auditable, but visible to every adhoc member). Pick a specific engagement to scope it. <em>(A by-name picker needs a core hook — tracked in #452.)</em></span>
+          <span class="pv-help">Binds the server + its tag firewall to an engagement. Blank = the SHARED <strong>lotek-adhoc</strong> engagement (associated + auditable, but visible to every adhoc member). Pick a specific engagement to scope it. <em>(A by-name picker needs a core hook — planned.)</em></span>
           {% if errors.get('engagement_id') %}<span class="pv-err">{{ errors['engagement_id'] }}</span>{% endif %}
         </label>
       </fieldset>
@@ -146,7 +146,7 @@
           <span class="lab">SSH public key</span>
           <textarea class="pv-area" name="ssh_public_key" rows="3"
                     placeholder="ssh-ed25519 AAAA... you@host">{{ form.get('ssh_public_key', '') }}</textarea>
-          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Its private key stays on your machine. <em>(Picking from saved keys / adding 0-or-more needs a core hook — tracked in #452.)</em></span>
+          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Its private key stays on your machine. <em>(Picking from saved keys / adding 0-or-more needs a core hook — planned.)</em></span>
           {% if errors.get('ssh_public_key') %}<span class="pv-err">{{ errors['ssh_public_key'] }}</span>{% endif %}
         </label>
 
@@ -164,7 +164,7 @@
           <div>Relay <code>{{ fw.relay_host }}</code> →
             {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek's relay in the target firewall.{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
           </div>
-          <p class="pv-help" style="margin:2px 0 4px"><strong>Preview</strong> of the target engagement firewall (inbound allowed only from these sources). Not applied to DigitalOcean boxes yet — the live control is the box's cloud-init ufw at boot (inbound = guacd source). Tracked in #451.</p>
+          <p class="pv-help" style="margin:2px 0 4px"><strong>Preview</strong> of the target engagement firewall (inbound allowed only from these sources). Not applied to DigitalOcean boxes yet — the live control is the box's cloud-init ufw at boot (inbound = guacd source).</p>
           <table>
             <thead><tr><th>dir</th><th>proto</th><th>port</th><th>source / dest</th></tr></thead>
             <tbody>

@@ -126,7 +126,7 @@ group = "Firewall"
 help = """Hostname whose resolved IP is the default inbound source for the engagement provider firewall, so
 lotek keeps reach. PREVIEW ONLY TODAY: it is shown in the provision form and re-asserted by set_firewall_rules
 for drivers that expose a firewall API, but the shipped libcloud DigitalOcean driver has NO firewall API, so
-no provider firewall is applied for DO yet (tracked in #451 — needs the DO REST API). The live inbound control
+no provider firewall is applied for DO yet (needs the DO REST API). The live inbound control
 is the box's cloud-init ufw at boot, locked to the configured guacd source."""
 
 [[settings]]
@@ -147,7 +147,7 @@ group = "Firewall"
 help = """Egress posture of the COMPOSED engagement firewall (the preview): on = unrestricted egress, off =
 egress default-deny. PREVIEW ONLY TODAY — this does NOT affect a provisioned box's egress: cloud-init sets
 `ufw default allow outgoing` (outbound open) at boot regardless, and no DO provider firewall is applied
-(libcloud has no DO firewall API). Wiring the composed firewall for DO is tracked in #451."""
+(libcloud has no DO firewall API). Wiring the composed firewall for DO is planned."""
 
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]
