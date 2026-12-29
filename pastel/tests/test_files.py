@@ -122,6 +122,53 @@ def test_upload_requires_allow_uploads(client, session_factory):
 
 
 # ---------------------------------------------------------------------------
+# issue #457: the public GUID surface is a READ credential, not a write
+# capability. A MOUNTED host with no authenticated actor (anonymous) must not
+# be able to WRITE via the public upload routes, even to an allow_uploads paste.
+# ---------------------------------------------------------------------------
+
+def test_anonymous_put_upload_refused(client, session_factory, blobs, hooks):
+    """Anonymous (no session) PUT to a drop-box is refused with a flat 404 and writes nothing."""
+    guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True)
+    hooks["actor"] = None  # mounted host, nobody logged in
+    r = _put(client, guid, data=b"attacker-bytes", name="evil.bin")
+    assert r.status_code == 404  # no existence oracle on the public surface
+    assert _file_rows(session_factory, pid) == []  # no PasteFile row created
+    assert len(blobs.data) == 0  # no blob streamed into the host object store
+
+
+def test_anonymous_post_upload_refused(client, session_factory, blobs, hooks):
+    """Anonymous (no session) multipart POST to a drop-box is refused and writes nothing."""
+    guid, pid = _mk(session_factory, allow_uploads=True, upload_only=True)
+    hooks["actor"] = None
+    r = _post(client, guid, data=b"attacker-bytes", name="evil.bin")
+    assert r.status_code == 404
+    assert _file_rows(session_factory, pid) == []
+    assert len(blobs.data) == 0
+
+
+def test_authenticated_upload_still_allowed(client, session_factory, blobs, hooks):
+    """Positive control: a logged-in host actor keeps full upload access after the #457 gate."""
+    assert hooks["actor"] is not None  # default client is authenticated (alice)
+    guid, pid = _mk(session_factory, allow_uploads=True)
+    r = _put(client, guid, data=b"ok", name="f.txt")
+    assert r.status_code == 201
+    assert len(_file_rows(session_factory, pid)) == 1
+
+
+def test_standalone_upload_allowed(standalone_app, blobs):
+    """Standalone Pastel (no host identity hook) treats its single local user as admin, so the
+    fail-closed #457 gate must NOT refuse its uploads."""
+    cfg = standalone_app.extensions["pastel"]
+    cfg.extras["blobs"] = blobs
+    client = standalone_app.test_client()
+    guid, pid = _mk(cfg.session_factory, allow_uploads=True)
+    r = _put(client, guid, data=b"local", name="f.txt")
+    assert r.status_code == 201
+    assert len(_file_rows(cfg.session_factory, pid)) == 1
+
+
+# ---------------------------------------------------------------------------
 # download
 # ---------------------------------------------------------------------------
 
