@@ -94,6 +94,20 @@ def _require_write():
         abort(403)
 
 
+def _writer_is_anonymous() -> bool:
+    """True when a MOUNTED host is serving this request with no authenticated actor.
+
+    The public ``/p`` surface is read-only by contract (``lotek-extension.toml`` ``[host] public_prefix``:
+    "Read-only GET"). The GUID is a READ credential, not a write capability, so the mutating upload routes
+    must refuse an anonymous mounted caller (issue #457): knowing a drop-box GUID must not grant the power
+    to create a ``PasteFile`` row and stream an unbounded blob into the host object store. Standalone Pastel
+    injects no identity hook and its single local user is the admin, so it is never anonymous.
+    """
+    if is_standalone():
+        return False
+    return current_actor_id() is None
+
+
 def _back(*, notice: str | None = None, error: str | None = None):
     return redirect(url_for("pastel.index", notice=notice, error=error))
 
@@ -336,6 +350,8 @@ def public_raw(guid: str):
 @bp.post("/p/<guid>/files")
 def public_file_upload_post(guid: str):
     """Browser multipart file upload. Redirects on success."""
+    if _writer_is_anonymous():
+        abort(404)  # anonymous writes are not part of the public GUID surface; flat 404, no existence oracle
     blobs = host_blobs()
     if blobs is None:
         abort(503)
@@ -370,6 +386,9 @@ def public_file_upload_put(guid: str):
     ``?name=filename`` sets the display name. The request body is streamed directly, nothing is
     buffered to disk.
     """
+    if _writer_is_anonymous():
+        # anonymous writes are not part of the public GUID surface; flat 404, no existence oracle
+        return jsonify({"error": "not found"}), 404
     blobs = host_blobs()
     if blobs is None:
         return jsonify({"error": "storage unavailable"}), 503
