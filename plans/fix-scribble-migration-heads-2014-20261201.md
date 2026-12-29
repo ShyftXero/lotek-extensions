@@ -3,7 +3,7 @@
 - **Branch:** `fix/scribble-migration-heads-2014-20261201`
 - **Worktree:** `/home/user/lotek-extensions.fix-scribble-heads-2014-20261201`
 - **Base:** `bc92d37fe89c02a62de8271058bc7d50f5496ddd`
-- **Incident:** ShyftXero/lotek#2014
+- **Incident:** ShyftXero/lotek-core#2014
 - **PR:** not opened yet
 - **Status:** migration repair verified. Mounted and release proof remain in progress.
 

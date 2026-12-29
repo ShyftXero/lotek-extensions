@@ -1,7 +1,7 @@
 # Plan: feat/extension-settings-seam
 
 - **Branch:** `feat/extension-settings-seam` (off `main`)
-- **Paired core branch:** `feat/ext-settings-and-attackpaths` in `ShyftXero/lotek` — **that** branch
+- **Paired core branch:** `feat/ext-settings-and-attackpaths` in `ShyftXero/lotek-core` — **that** branch
   carries the host mechanism; this one is the consumer side and cannot be verified without it.
 - **PR:** not opened yet
 - **Status:** 🟡 in progress

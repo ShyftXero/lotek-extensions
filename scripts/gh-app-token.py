@@ -9,7 +9,7 @@ PR's author approve their own PR, so a human approval only means something when 
 This script mints the installation token an agent uses to push and to run ``gh pr create`` as the bot.
 
 This is a copy of lotek's ``scripts/gh-app-token.py`` — the SAME GitHub App (``lotek-agent``) and the
-SAME installation serve both ``ShyftXero/lotek`` and ``ShyftXero/lotek-extensions``, and the credentials
+SAME installation serve both ``ShyftXero/lotek-core`` and ``ShyftXero/lotek-extensions``, and the credentials
 live once at ``~/.config/lotek-agent/``. It is kept here so a session working only in this repo has the
 tool locally instead of reaching into the lotek checkout.
 
@@ -53,7 +53,7 @@ CONFIGURATION  (env vars; defaults suit this org + this repo)
     LOTEK_GH_APP_KEY          default ~/.config/lotek-agent/app.pem    (must be mode 0600)
     LOTEK_GH_TOKEN_CACHE      default ~/.config/lotek-agent/token.json (written mode 0600)
     LOTEK_GH_REPO             default ShyftXero/lotek-extensions — what `--check` proves reachability
-                              against (this copy defaults to THIS repo; set ShyftXero/lotek to check that).
+                              against (this copy defaults to THIS repo; set ShyftXero/lotek-core to check that).
 
 Requires the ``cryptography`` package at runtime (it signs the RS256 App JWT). The private key never
 leaves this process and is never logged; ``--check`` prints only metadata.
@@ -81,7 +81,7 @@ INSTALLATION_ID = os.environ.get("LOTEK_GH_INSTALLATION_ID", "150438876")
 KEY_PATH = Path(os.environ.get("LOTEK_GH_APP_KEY", "~/.config/lotek-agent/app.pem")).expanduser()
 CACHE_PATH = Path(os.environ.get("LOTEK_GH_TOKEN_CACHE", "~/.config/lotek-agent/token.json")).expanduser()
 #: What `--check` proves reachability against. This copy lives in the monorepo, so it defaults to the
-#: monorepo; override with LOTEK_GH_REPO=ShyftXero/lotek to check the framework repo from here.
+#: monorepo; override with LOTEK_GH_REPO=ShyftXero/lotek-core to check the framework repo from here.
 TARGET_REPO = os.environ.get("LOTEK_GH_REPO", "ShyftXero/lotek-extensions")
 
 API = "https://api.github.com"

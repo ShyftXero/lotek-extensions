@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The lotek-extensions "rails" PreToolUse gate.
 
-Ports lotek core's commit/PR-gate machinery (git@github.com:ShyftXero/lotek,
+Ports lotek core's commit/PR-gate machinery (git@github.com:ShyftXero/lotek-core,
 `.claude/hooks/rails_gate.py`, same author's design) onto this repo — a monorepo of four
 independent `uv` subprojects (`cream/`, `registrar/`, `scribble/`, `vector/`), each with its own
 `pyproject.toml` + `tests/`, and no root-level Python project.
@@ -102,7 +102,7 @@ _SUBPROJECTS = ("cream", "kit", "registrar", "scribble", "vector")
 # reminder can point at a real path when one exists; falls back to the public URL. This repo must
 # run standalone without lotek core present, so absence here is NEVER an error — see
 # `_lotek_invariants_hint`.
-_LOTEK_INVARIANTS_URL = "https://github.com/ShyftXero/lotek/blob/main/INVARIANTS.md"
+_LOTEK_INVARIANTS_URL = "https://github.com/ShyftXero/lotek-core/blob/main/INVARIANTS.md"
 _LOTEK_INVARIANTS_LOCAL_CANDIDATES = (
     os.path.expanduser("~/Dropbox/code/lotek/INVARIANTS.md"),
     os.path.expanduser("~/code/lotek/INVARIANTS.md"),

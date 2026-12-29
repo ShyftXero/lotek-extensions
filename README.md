@@ -1,7 +1,7 @@
 # lotek-extensions
 
 The home for **lotek platform extensions** — mounted Flask sub-applications that add platform features on
-top of the [lotek](https://github.com/ShyftXero/lotek) framework. One repo, one flow, all extensions.
+top of the [lotek](https://github.com/ShyftXero/lotek-core) framework. One repo, one flow, all extensions.
 
 | Extension | `/prefix` | What |
 |---|---|---|

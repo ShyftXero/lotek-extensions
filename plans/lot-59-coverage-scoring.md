@@ -24,7 +24,7 @@ never as "nothing exploitable" (INV-DATA-08).
 - [x] `ruff` clean, `pyrefly` clean, `pytest -q` green.
 
 ## Remaining
-- [ ] Cross-repo harness wiring lives in `ShyftXero/lotek` (NOT this repo): read `/_manifest?token=...`
+- [ ] Cross-repo harness wiring lives in `ShyftXero/lotek-core` (NOT this repo): read `/_manifest?token=...`
       (`targets/webrange/app.py`) + `FOOTHOLDS` (`tests/busybody/fondue.py`), translate to `DesignedPath`
       list, inject into `score_coverage`, and run the §6.4 plan-assert acceptance. Filed as a follow-up
       child issue under LOT-46. Out of scope for this extension PR.

@@ -7,8 +7,8 @@
 > **The "stacked integration handoff" recorded below never happened.** No orchestrator run occurred and
 > `main` moved **49 commits** underneath this branch. Re-measured on 2026-08-28 against current `main`
 > — see "Catch-up merge" at the bottom.
-- **Issues:** ShyftXero/lotek-extensions#111 · cross-post ShyftXero/lotek#485
-- **Paired branch:** `feat/extension-settings-ui` in `ShyftXero/lotek` (the host half)
+- **Issues:** ShyftXero/lotek-extensions#111 · cross-post ShyftXero/lotek-core#485
+- **Paired branch:** `feat/extension-settings-ui` in `ShyftXero/lotek-core` (the host half)
 
 ## Purpose
 

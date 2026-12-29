@@ -2,7 +2,7 @@
 
 - **Branch:** `feat/scribble-engagementfinding-superset` (off `origin/main`)
 - **PR:** <opened at gate time — DRAFT into lotek-extensions `main`>
-- **Tracking:** lotek build issue #636, executing map ShyftXero/lotek#616 decision #617.
+- **Tracking:** lotek build issue #636, executing map ShyftXero/lotek-core#616 decision #617.
 - **Status:** 🟡 in progress
 
 ## Purpose
