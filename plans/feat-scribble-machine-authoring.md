@@ -1,7 +1,7 @@
 # Plan: feat/scribble-machine-authoring
 
 - **Branch:** `feat/scribble-machine-authoring` (off `origin/main`)
-- **Companion:** `ShyftXero/lotek` branch `feat/pat-lifecycle-clients-idempotency` (core half: clients CRUD, host `idempotent` seam, visibility owner path)
+- **Companion:** `ShyftXero/lotek-core` branch `feat/pat-lifecycle-clients-idempotency` (core half: clients CRUD, host `idempotent` seam, visibility owner path)
 - **Status:** 🟡 in progress
 
 ## Purpose

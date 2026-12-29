@@ -1,7 +1,7 @@
 # chore/scribble-rename-report-board — Engagement → ReportBoard (PR1 of the Report Board rework)
 
 - **Status:** in review — mechanical rename + table-rename migration; suite green. PR1 of
-  ShyftXero/lotek's Report Board rework (see lotek `plans/feat-scribble-report-board-rework.md`).
+  ShyftXero/lotek-core's Report Board rework (see lotek `plans/feat-scribble-report-board-rework.md`).
 
 ## Purpose
 

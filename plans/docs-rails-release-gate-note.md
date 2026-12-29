@@ -7,7 +7,7 @@
 ## Purpose
 
 lotek core is moving its hard gate from `gh pr create` to cutting a release
-(**ShyftXero/lotek#638**, branch `chore/rails-release-gate`, opened 2026-09-04, on Eli's directive:
+(**ShyftXero/lotek-core#638**, branch `chore/rails-release-gate`, opened 2026-09-04, on Eli's directive:
 *"the new gate for the project is cutting a release. prs want tests but can be flexible."*) — **still
 open as a draft as of 2026-09-05**. This repo's `AGENTS.md` describes its own PR gate as
 "the real one", which is still true **here** — and the reason it is still true is worth writing down,
@@ -54,7 +54,7 @@ because the obvious next move (mirror core, loosen this gate too) would be wrong
 - **Docs-only branch**, so `--ack-tests` does not apply (this repo's gate exempts a branch whose every
   changed path is `.md`); both reviews still do — and they were earned, not overridden.
 - Security review of the diff: the change adds only prose to two `.md` files. No code, no hook, no
-  workflow, no dependency, no credential, no URL beyond `ShyftXero/lotek#638` and the existing PR link.
+  workflow, no dependency, no credential, no URL beyond `ShyftXero/lotek-core#638` and the existing PR link.
   Nothing here is executed by anything; `.claude/hooks/rails_gate.py` is untouched (`git diff
   origin/main...HEAD --name-only` is exactly `AGENTS.md` + `plans/docs-rails-release-gate-note.md`).
   The one security-relevant property of a docs change to `AGENTS.md` is that it *instructs future

@@ -8,7 +8,7 @@ Required approving reviews on `main` were dropped from `1` to `0` on **this repo
 core** on 2026-08-27, at Eli's direction, while testing and the rails are being
 overhauled. This branch makes this repo's `AGENTS.md` describe what is now true.
 
-Companion to ShyftXero/lotek#501. Tracking issue: ShyftXero/lotek#500.
+Companion to ShyftXero/lotek-core#501. Tracking issue: ShyftXero/lotek-core#500.
 
 ## What changed on GitHub
 
@@ -50,7 +50,7 @@ returns only this branch's own past-tense sentence.
 
 Stale claims survive in **code comments**, not docs. Fixing them makes a branch
 non-docs-only, so they are left for the rails overhaul already underway — tracked as
-checkboxes on ShyftXero/lotek#500:
+checkboxes on ShyftXero/lotek-core#500:
 
 - `.claude/hooks/rails_gate.py:205,274`
 - `scripts/agent-push.sh:4`

@@ -9,7 +9,7 @@
 # lotek core). The worktree configs are fixed; this maps the commits already
 # written. GitHub resolves attribution by email at render time and does NOT read
 # this file — the web UI is corrected separately, by moving the address between
-# accounts. See ShyftXero/lotek#498.
+# accounts. See ShyftXero/lotek-core#498.
 Eli McRae <shyft@shyft.us> <emcrae@synoptek.com>
 
 # Forensics note: once this mapping exists, `git log --author=emcrae@synoptek.com`

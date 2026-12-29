@@ -6,7 +6,7 @@
 
 61 commits here were authored under a stale work address, `emcrae@synoptek.com`,
 instead of `shyft@shyft.us`. Add a `.mailmap` so git reports them under the
-canonical identity without rewriting history. Companion to ShyftXero/lotek#499,
+canonical identity without rewriting history. Companion to ShyftXero/lotek-core#499,
 which does the same for the 170 affected commits in core.
 
 ## Background
@@ -45,7 +45,7 @@ verified: `--no-use-mailmap` still finds all 61, the default finds 0.
 **`.mailmap` does not fix github.com.** GitHub does not read it. The web UI is
 corrected by moving `emcrae@synoptek.com` off the other account and onto
 `ShyftXero` in Settings -> Emails, which reattributes all 231 commits across both
-repos at render time with no history rewrite. Tracked in ShyftXero/lotek#498.
+repos at render time with no history rewrite. Tracked in ShyftXero/lotek-core#498.
 
 ## Notes / gotchas
 

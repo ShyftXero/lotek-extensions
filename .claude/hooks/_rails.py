@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared utilities for the lotek-extensions "rails" PreToolUse gate.
 
-Ported from lotek's `.claude/hooks/_rails.py` (git@github.com:ShyftXero/lotek, same author's
+Ported from lotek's `.claude/hooks/_rails.py` (git@github.com:ShyftXero/lotek-core, same author's
 design) — this module is stdlib-only and repo-agnostic: quoting/segment parsing, git plumbing,
 and JSONL audit logging don't know or care which repo they're running in. `rails_gate.py` is the
 part that differs (this repo has no INVARIANTS.md / branch-owner / merge-gate machinery — see its

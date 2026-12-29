@@ -18,7 +18,7 @@ the browser assets and the Flask asset blueprint land in `feat/kit-reorder-asset
 
 Both facts below were measured, not assumed, and both eliminate the obvious alternatives:
 
-- **`ShyftXero/lotek` is PRIVATE; `ShyftXero/lotek-extensions` is PUBLIC.** A shared package published
+- **`ShyftXero/lotek-core` is PRIVATE; `ShyftXero/lotek-extensions` is PUBLIC.** A shared package published
   out of core's repo would put a GitHub token into every public extension's `uv.lock`. "Inside core but
   independently installable" is dead on mechanics.
 - **A hand-bumped semver has no machinery behind it here.** All six extension subprojects are
