@@ -28,6 +28,7 @@ from sshim.deps import (
     exclusive_container_release,
     get_config,
     host_audit,
+    host_can_write,
     is_standalone,
     max_ttl_minutes,
     relay_connected,
@@ -108,6 +109,18 @@ def _sweep_hook():
             maybe_sweep(db)
     except Exception:  # noqa: BLE001 - housekeeping must not 500 a page
         _log.warning("sshim expiry sweep failed", exc_info=True)
+
+
+def _require_write() -> None:
+    """Refuse a browser MUTATION when the host says this actor may not write (ext#460).
+
+    The GET surfaces stay owner/admin-scoped as before; this is the write-capability gate the mutation
+    routes lacked, so a read-only/viewer role can no longer mint pivots, kill sessions, or add/delete
+    profiles through the UI — matching the PAT twins' ``require_scope("write")``. Fails OPEN standalone
+    (no ``can_write`` hook), which is why it never weakens the tenancy filter that already scopes rows.
+    """
+    if not host_can_write():
+        abort(403)
 
 
 def _split_host_port(value: str) -> tuple[str, int]:
@@ -300,6 +313,7 @@ def mint_form():
 @bp.post("/mint")
 def mint():
     """Mint a pivot and render its detail page with the identity that was just generated for it."""
+    _require_write()
     form = request.form
     profile_id = None
     saved_id = (form.get("profile_id") or "").strip()
@@ -407,6 +421,7 @@ def _render_detail(db, row):
 
 @bp.post("/sessions/<uuid:session_id>/kill")
 def kill(session_id: uuid.UUID):
+    _require_write()
     with get_config().session_factory() as db:
         row = _load_session_or_404(db, session_id)
         # A kill is one-way: the operator must re-stage the anchor side and re-dial. When a leg is
@@ -454,6 +469,7 @@ def bulk_kill():
     profile + rendezvous + port for each visible target; ids the caller may not see are carried
     through to the result as `not_found` rather than being hidden from the report.
     """
+    _require_write()
     ids = _bulk_ids()
     with get_config().session_factory() as db:
         if (request.form.get("confirm") or "") != "1":
@@ -493,6 +509,7 @@ def profiles():
 
 @bp.post("/profiles")
 def create_profile_route():
+    _require_write()
     form = request.form
     with get_config().session_factory() as db:
         try:
@@ -517,6 +534,7 @@ def create_profile_route():
 
 @bp.post("/profiles/<uuid:profile_id>/delete")
 def delete_profile_route(profile_id: uuid.UUID):
+    _require_write()
     with get_config().session_factory() as db:
         row = load_profile_visible(db, profile_id, **_actor_kw())
         if row is None:

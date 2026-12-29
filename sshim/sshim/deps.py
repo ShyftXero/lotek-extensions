@@ -162,6 +162,32 @@ def current_actor_is_admin() -> bool:
         return False
 
 
+def host_can_write() -> bool:
+    """Live host WRITE-capability for the browser mutation surface, per the optional
+    ``extras['can_write']`` hook. Mirrors ``registrar.deps.host_can_write`` and the PAT twins'
+    ``require_scope("write")`` so the browser and machine surfaces cannot drift (ext#460).
+
+    Fails OPEN — absent hook / any error -> ``True``:
+
+    * **no ``can_write`` hook** -> standalone, single local user who is their own admin, always writable
+      (same shape as :func:`is_standalone` treating that user as admin);
+    * **a hook that throws** -> a broken capability probe must not wedge an operator out of their own
+      pivots. The hook only drives THIS surface's role gate alongside the host's own enforcement, so a
+      fail-open here matches registrar and opens no tenancy hole: the owner filter in
+      :func:`current_actor_id` still scopes every row.
+
+    A mounted host that wires a read-only/viewer role returns ``False`` here, and the mutation routes
+    refuse (403) — closing the gap this gate exists to close.
+    """
+    hook = _extras().get("can_write")
+    if hook is None:
+        return True
+    try:
+        return bool(hook())
+    except Exception:  # noqa: BLE001 - a throwing capability probe must not break the mutation it gates
+        return True
+
+
 def secret_key_path() -> Path:
     """Path of the instance-dir key that SEALS each session's stored password (``sshim.secretbox``).
 
