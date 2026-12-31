@@ -66,6 +66,8 @@ BLOCK_KEYS: tuple[str, ...] = (
     "chains",
     "retest",
     "strategic",
+    "goals",
+    "strengths",
     "methodology",
     "evidence",
     "host_appendix",
@@ -85,6 +87,8 @@ BLOCK_LABELS: dict[str, str] = {
     "chains": "Attack Chains",
     "retest": "Remediation Retest",
     "strategic": "Strategic Recommendations",
+    "goals": "Goals",
+    "strengths": "Identified Strengths",
     "methodology": "Methodology",
     "evidence": "Evidence Appendix",
     "host_appendix": "Host Appendix",
@@ -131,6 +135,23 @@ _LAYOUTS: tuple[ReportLayout, ...] = (
         ("cover", "toc", "summary", "severity_ratings", "chains", "methodology", "rollups", "findings",
          "diagrams", "retest", "strategic", "evidence"),
     ),
+    # #470: a report STYLE for an engagement that produced no findings (or only Informational ones).
+    # It answers "why aren't there any findings?" in prose, so it drops the findings ANALYSIS (rollups,
+    # severity_ratings, chains, retest). It keeps ``findings`` and ``diagrams``, in the order
+    # ``context.number_figures`` counts them: the Summary names and links every finding, so an
+    # Informational one has to be readable, and a dropped figure-bearing block leaves a gap in the
+    # numbering. Both render nothing when there is nothing to show (``context.findings_block_omitted``).
+    # It leans on two prose blocks: ``goals`` (what the engagement set out to do) and ``strengths``
+    # (what held up well). ``summary`` already renders the "No Findings" banner and the clean-result
+    # narrative at zero findings, ``strategic`` is the forward-looking Recommendations (and omits itself
+    # when the client passed cleanly). Block order follows the issue: Goals, Approach/Methodology,
+    # Summary/Assessment, Identified Strengths, Recommendations, with cover/toc first and evidence last.
+    ReportLayout(
+        "no-findings",
+        "No findings",
+        ("cover", "toc", "goals", "methodology", "summary", "findings", "diagrams", "strengths",
+         "strategic", "evidence"),
+    ),
 )
 
 LAYOUTS: dict[str, ReportLayout] = {layout.name: layout for layout in _LAYOUTS}
@@ -143,6 +164,13 @@ def get_layout(name: str | None) -> ReportLayout:
     Never raises for callers that pass through an untrusted ``?layout=`` query value.
     """
     return LAYOUTS.get((name or "").strip().lower(), LAYOUTS[DEFAULT_LAYOUT])
+
+
+def is_no_findings_mode(blocks: tuple[str, ...]) -> bool:
+    """True when a block composition is the no-findings mode (#470). Decided from the BLOCKS, not a Layout
+    name: an applied preset persists only its section order, and the ``.docx`` sees nothing else. Goals
+    without the severity ratings is the mode; a standard report that merely switches Goals on is not."""
+    return "goals" in blocks and "severity_ratings" not in blocks
 
 
 def list_layouts() -> list[ReportLayout]:
@@ -164,8 +192,14 @@ def list_layouts() -> list[ReportLayout]:
 # (ext#254 — the operator was unsure they wanted it, so turning it on is a per-report choice, and a report
 # that leaves it off is byte-identical to before this block existed). ``methodology`` stays where it is,
 # before the appendices — its placement, like every block's, is the operator's to move via section_order.
-DEFAULT_SECTION_ORDER: tuple[str, ...] = (*_STANDARD_BLOCKS, "host_appendix", "activity_log")
-_DEFAULT_DISABLED: frozenset[str] = frozenset({"host_appendix", "activity_log"})
+# ``goals`` and ``strengths`` (#470) sit here as OPT-IN blocks, OFF by default, exactly like the two
+# appendices: no shipped layout but ``no-findings`` references them, so the default composition and every
+# saved report that predates them is byte-identical. They are content (not appendices), so they order
+# before ``host_appendix``/``activity_log`` for an operator who turns one on without reordering.
+DEFAULT_SECTION_ORDER: tuple[str, ...] = (
+    *_STANDARD_BLOCKS, "goals", "strengths", "host_appendix", "activity_log",
+)
+_DEFAULT_DISABLED: frozenset[str] = frozenset({"goals", "strengths", "host_appendix", "activity_log"})
 assert set(DEFAULT_SECTION_ORDER) == set(BLOCK_KEYS), "DEFAULT_SECTION_ORDER must cover BLOCK_KEYS"
 
 

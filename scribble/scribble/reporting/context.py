@@ -31,9 +31,9 @@ from scribble.enums import (
 )
 from scribble.models import normalize_strategic_recommendations
 from scribble.reporting import narrative as _narrative
-from scribble.reporting.layouts import enabled_section_keys
+from scribble.reporting.layouts import enabled_section_keys, is_no_findings_mode
 from scribble.templating import build_context
-from scribble.templating.resolver import client_display_name
+from scribble.templating.resolver import client_display_name, resolve_text
 
 
 @dataclass
@@ -218,6 +218,8 @@ class GroupCtx:
     type_slug: str | None
     color: str | None
     findings: list[FindingCtx]
+    # #470: the section's authored no-findings statement; rendered only while ``findings`` is empty.
+    no_findings_text: str = ""
 
 
 @dataclass
@@ -350,6 +352,17 @@ class ReportContext:
     # text. "" => use the generated standing text; a value REPLACES it. Both renderers branch on these.
     methodology_text: str = ""
     scope_limitations_text: str = ""
+    # #470 no-findings mode prose overrides. ``goals_text`` falls back to the generated standing Goals
+    # default at render; ``strengths_text`` empty => the Identified Strengths section omits entirely.
+    goals_text: str = ""
+    strengths_text: str = ""
+
+
+def findings_block_omitted(ctx: ReportContext, blocks: tuple[str, ...]) -> bool:
+    """True when the ``findings`` block renders nothing: the no-findings mode (#470) with no finding to
+    print and no section statement. The one predicate for the HTML block, its contents entries and the
+    ``.docx``. Asks for findings that RENDER, not ``rollup.total``: a remediated one still prints."""
+    return is_no_findings_mode(blocks) and not any(g.findings or g.no_findings_text for g in ctx.groups)
 
 
 def _order_findings(group_findings, order_mode: OrderMode):
@@ -573,9 +586,9 @@ def number_figures(
     That is structural for the Layouts that exist, not for every Layout that could. ``layouts.py``
     advertises that a Layout may reorder or DROP whole blocks, and the ``.docx`` has no Layout concept
     at all — so a Layout that dropped ``diagrams`` would leave a gap in the HTML sequence that the
-    ``.docx`` does not have. Both registered Layouts (``default``, ``compliance``) keep
+    ``.docx`` does not have. Every registered Layout (``default``, ``compliance``, ``no-findings``) keeps
     ``findings`` -> ``diagrams`` -> ``evidence`` in relative order, so the two agree TODAY. Anyone
-    adding a third should either keep that relative order or make this function Layout-aware.
+    adding another should either keep that relative order or make this function Layout-aware.
 
     EVERY gallery artifact is numbered, embeddable or not. Whether an artifact's bytes actually make it
     into a given deliverable depends on that renderer's inlining budget and on whether the caller
@@ -926,6 +939,7 @@ def build_report_context(engagement, *, artifact_url=None) -> ReportContext:
                 type_slug=at.slug if at else None,
                 color=at.color if at else None,
                 findings=_collapse_by_kind(_nest_findings(ordered, artifact_url=artifact_url)),
+                no_findings_text=group.no_findings_text or "",
             )
         )
 
@@ -973,6 +987,16 @@ def build_report_context(engagement, *, artifact_url=None) -> ReportContext:
     variables = build_context(engagement)
     if assessor:
         variables["ASSESSOR"] = assessor
+    if company_name:  # the host client's name counts too, as on the cover
+        variables["COMPANY_NAME"] = company_name
+
+    def _prose(text: str | None) -> str:
+        # Every authored prose field resolves ``{{VARIABLE}}`` HERE, once, through the resolver the findings
+        # use, so both renderers read (and then escape) the same resolved text (#470).
+        return resolve_text(text or "", variables)
+
+    for g in groups_out:
+        g.no_findings_text = _prose(g.no_findings_text)
     # Cover logo: the report's picked library logo, or the stock lotek mark — one resolver for both renderers.
     from scribble.reporting.logos import resolve_cover_logo
     _cover_logo = resolve_cover_logo(engagement, session)
@@ -1051,6 +1075,8 @@ def build_report_context(engagement, *, artifact_url=None) -> ReportContext:
         section_order=enabled_section_keys(getattr(engagement, "section_order", None)),
         cover_logo=_cover_logo[0],
         cover_logo_content_type=_cover_logo[1],
-        methodology_text=(engagement.methodology_text or ""),
-        scope_limitations_text=(engagement.scope_limitations_text or ""),
+        methodology_text=_prose(engagement.methodology_text),
+        scope_limitations_text=_prose(engagement.scope_limitations_text),
+        goals_text=_prose(engagement.goals_text),
+        strengths_text=_prose(engagement.strengths_text),
     )

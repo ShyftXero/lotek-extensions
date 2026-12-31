@@ -43,7 +43,8 @@ API (``api_bp``, mounted at ``<url_prefix>/api``), all JSON:
     POST /findings/<id>/move                {"group_id": int|null, "order_index": int}
                                              -> cross-group reassign + within-group reorder; the target
                                              group flips to OrderMode.manual (see PLAN.md §4).
-    POST /groups/<id>                       {"name"?, "order_mode"?, "include_in_report"?}
+    POST /groups/<id>                       {"name"?, "order_mode"?, "include_in_report"?,
+                                             "no_findings_text"?}
                                              -> rename / toggle / "re-rank by severity"
                                              (order_mode="auto_severity" resets a manually-ordered group).
 
@@ -825,11 +826,14 @@ def register(api_bp, bp) -> None:
             from scribble import prose
             methodology_default = prose.methodology_default_text()
             scope_default = prose.scope_limitations_default_text()
+            goals_default = prose.goals_default_text()
 
             return render_template(
                 "scribble/engagement.html",
                 methodology_default=methodology_default,
                 scope_default=scope_default,
+                goals_default=goals_default,
+                prose_variable_keys=prose.PROSE_VARIABLE_KEYS,
                 engagement=engagement,
                 client_name=(client.name if client is not None else None),
                 board_groups=board_groups,
@@ -1655,6 +1659,8 @@ def register(api_bp, bp) -> None:
         from scribble import prose
         methodology = request.form.get("methodology_text")
         scope = request.form.get("scope_limitations_text")
+        goals = request.form.get("goals_text")
+        strengths = request.form.get("strengths_text")
         with open_session() as db:
             eng = db.get(ReportBoard, engagement_id)
             if eng is None:
@@ -1662,6 +1668,11 @@ def register(api_bp, bp) -> None:
             eng.methodology_text = prose.override_for_storage(methodology, prose.methodology_default_text())
             eng.scope_limitations_text = prose.override_for_storage(
                 scope, prose.scope_limitations_default_text())
+            # #470: Goals dedups against its generated default (like methodology); Identified Strengths has
+            # NO standing default (the block omits when empty), so any non-blank text is stored and an
+            # empty box clears it back to "no section".
+            eng.goals_text = prose.override_for_storage(goals, prose.goals_default_text())
+            eng.strengths_text = prose.override_for_storage(strengths, "")
             db.commit()
         return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id))
 
@@ -1956,6 +1967,13 @@ def register(api_bp, bp) -> None:
                 group.include_in_report = bool(payload["include_in_report"])
                 touched = True
 
+            if "no_findings_text" in payload:  # #470: this section's own no-findings statement
+                text = payload["no_findings_text"]
+                if text is not None and not isinstance(text, str):
+                    return jsonify(error="no_findings_text must be a string or null"), 400
+                group.no_findings_text = (text or "").strip() or None
+                touched = True
+
             # PROVENANCE (ext#402, Plague r2): this route IS the human authoring surface -- the adopt path
             # never calls it (it goes through `findings_service.create_group` directly) -- so any accepted
             # edit here means a person configured this section, and it is no longer "a section nobody
@@ -1964,7 +1982,7 @@ def register(api_bp, bp) -> None:
             # destroy + re-adopt (a pruned section is re-created by `create_group` with the default,
             # silently re-including an excluded section in a client report).
             #
-            # Any of the three fields clears it, not just `name`: an exclusion decision is a STRONGER
+            # Any of these fields clears it, not just `name`: an exclusion decision is a STRONGER
             # statement of ownership than a rename. `order_mode` is deliberately NOT a signal at the
             # MODEL level (`place_finding` flips it to `manual` for a machine placement too) -- it is only
             # one HERE, because a request to this route is a person asking for it.

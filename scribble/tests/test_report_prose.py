@@ -133,6 +133,43 @@ def test_prose_editor_is_prefilled_with_the_standing_defaults(client, session_fa
     assert "phases below" in prose.methodology_default_text()
 
 
+def test_save_prose_sets_goals_and_strengths(client, session_factory):
+    """#470: the same save route stores the two no-findings-mode fields. Goals dedups against its generated
+    default (empty => NULL); Identified Strengths has no default, so empty => NULL (omit the section) and a
+    non-blank value is stored verbatim."""
+    from scribble import prose
+    eng_id = _eng(session_factory)
+    r = client.post(f"{UI}/engagements/{eng_id}/report/prose",
+                    data={"methodology_text": "", "scope_limitations_text": "",
+                          "goals_text": "Verify the segmentation holds.",
+                          "strengths_text": "MFA everywhere."})
+    assert r.status_code == 302
+    with session_factory() as db:
+        board = db.get(fm.ReportBoard, eng_id)
+        assert board.goals_text == "Verify the segmentation holds."
+        assert board.strengths_text == "MFA everywhere."
+    # Goals prefilled default saved untouched => NULL; empty strengths => NULL (section omitted).
+    r2 = client.post(f"{UI}/engagements/{eng_id}/report/prose",
+                     data={"methodology_text": "", "scope_limitations_text": "",
+                           "goals_text": prose.goals_default_text(), "strengths_text": "  "})
+    assert r2.status_code == 302
+    with session_factory() as db:
+        board = db.get(fm.ReportBoard, eng_id)
+        assert board.goals_text is None and board.strengths_text is None
+
+
+def test_prose_editor_offers_the_no_findings_fields(client, session_factory):
+    """#470: the board page renders a Goals field (prefilled with its standing default) and an Identified
+    Strengths field (empty, prompt placeholder) so the no-findings prose is editable, not hard-coded."""
+    from scribble import prose
+    eng_id = _eng(session_factory)
+    html = client.get(f"{UI}/engagements/{eng_id}").get_data(as_text=True)
+    assert 'name="goals_text"' in html
+    assert 'name="strengths_text"' in html
+    assert "statement of intent" in html             # goals default prefilled into the textarea
+    assert "statement of intent" in prose.goals_default_text()
+
+
 def test_normalize_and_differs_substantially_unit():
     from scribble.prose import prose_differs_substantially
     assert prose_differs_substantially("a", "b") is True

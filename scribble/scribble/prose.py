@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import re
 
+# The ``{{VARIABLE}}`` keys the prose editors offer: those with a value for a whole engagement. The
+# per-finding ones (TARGET_HOST, SEVERITY, …) have none there and would print as a literal tag.
+PROSE_VARIABLE_KEYS = ("COMPANY_NAME", "ENGAGEMENT_NAME", "ASSESSOR", "TODAY", "START_DATE", "END_DATE")
+
 
 def _normalize_prose(text: str | None) -> str:
     """Collapse all runs of whitespace to one space and strip the ends — the canonical form two prose
@@ -54,3 +58,14 @@ def scope_limitations_default_text() -> str:
     from scribble.reporting.render_html import _LIMITATIONS
 
     return "\n\n".join(_LIMITATIONS)
+
+
+def goals_default_text() -> str:
+    """The generated standing Goals prose (#470) as plain text, matching the report's standing render
+    (``reporting.render_html._GOALS_LEAD``) with its ``{{COMPANY_NAME}}`` still unresolved. Present-tense,
+    method/intent framing — the goals of an assessment of this kind, not an unverifiable claim about what
+    this engagement did — so it is honest to emit over the assessor's name on any engagement, the same rule
+    the Methodology default follows."""
+    from scribble.reporting.render_html import _GOALS_LEAD
+
+    return _GOALS_LEAD

@@ -445,9 +445,37 @@ default, the report's existing `beforeprint` handler is what keeps **Ctrl+P / Sa
 sequence that opens at Figure 1 rather than Figure 2 — it was a readability nicety before and is
 load-bearing now, so it is pinned by a browser test.
 
-The two shipped Layouts (`default`, `compliance`) both keep `findings → diagrams → evidence` in relative
-order, which is what makes the agreement structural. The `.docx` has no Layout concept, so a future
-Layout that **dropped** a figure-bearing block would need `number_figures` to become Layout-aware.
+The shipped Layouts (`default`, `compliance`, `no-findings`) keep `findings → diagrams → evidence` in
+relative order where they carry those blocks, which is what makes the agreement structural. The `.docx` has
+no Layout concept, so a future Layout that **dropped** a figure-bearing block would need `number_figures`
+to become Layout-aware.
+
+**The `no-findings` report mode** (#470) is a report *style* for an engagement that produced no findings,
+or only Informational ones — selectable from the Layout switcher and persistable by applying its *No
+findings* preset in the section composer (which writes `section_order`, so the `.docx` honours it too). It
+drops the findings analysis (rollups, severity ratings, chains, retest) and leans on the existing Summary (which already renders the
+*No Findings* banner and the clean-result narrative at zero findings) plus two editable prose blocks that
+answer *why aren't there any findings?*: **Goals** and **Identified Strengths**, with **Recommendations**
+supplied by the existing Strategic Recommendations block. The block order is `cover → toc → goals →
+methodology → summary → findings → diagrams → strengths → strategic → evidence`. `findings` and `diagrams`
+render nothing in a clean report; an Informational finding prints in full, because the Summary names and
+links it. A finding rated above Informational prints too, and the live preview (never the export) warns the
+operator that the mode doesn't fit. Both new blocks are **OFF by default** in every
+other Layout (added to `DEFAULT_SECTION_ORDER` disabled, like the appendices), so a standard report is
+byte-identical to before they existed. Their prose is editable per report (the *Report Prose* card on the
+engagement page) and reuses the standing-prose seam: **Goals** prefills a generated, honest, present-tense
+default and dedups against it exactly like Methodology; **Identified Strengths** has no generated default
+and **omits the whole section when empty** — the renderer cannot invent a strength, and the issue says to
+omit it when scope was too limited to praise.
+
+**A no-findings section within a larger report**: each section's card on the board has a *No-findings
+statement* box (`FindingGroup.no_findings_text`). It prints under *No findings in this section.* in the HTML
+and the `.docx`, and only while the section has no finding in the report.
+
+All authored prose (Methodology, Scope, Goals, Identified Strengths, section statements) resolves the
+engagement-wide `{{VARIABLE}}` keys, which the prose editors offer under *Insert variable…*: `COMPANY_NAME`,
+`ENGAGEMENT_NAME`, `ASSESSOR`, `TODAY`, `START_DATE`, `END_DATE`. A key without a value stays visible as its
+tag.
 
 A Report Board-level artifact is exposed to the renderers as `ReportContext.artifacts` (an additive field
 on the otherwise frozen contract) and rendered by the `evidence` block; the section — and its toolbar

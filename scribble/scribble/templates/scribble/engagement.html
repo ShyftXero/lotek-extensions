@@ -335,6 +335,14 @@
       <li class="scribble-board-findings-empty muted">Drop findings here.</li>
       {% endif %}
     </ul>
+    {% if scribble_can_write %}
+    <details class="scribble-board-group-statement"{% if group.no_findings_text %} open{% endif %}>
+      <summary class="muted">No-findings statement</summary>
+      <textarea class="scribble-board-group-no-findings" rows="3"
+                aria-label="No-findings statement for {{ group.name }}"
+                placeholder="What was tried in this section, and why nothing was found. Printed only while the section has no findings.">{{ group.no_findings_text or '' }}</textarea>
+    </details>
+    {% endif %}
   </div>
   {% endfor %}
 
@@ -530,6 +538,9 @@
   .scribble-board-group-name:hover, .scribble-board-group-name:focus { border-color: var(--line-strong); outline: none; }
   .scribble-board-group-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
   .scribble-board-group-delete { margin: 0; }
+  .scribble-board-group-statement { margin-top: 10px; font-size: 13px; }
+  .scribble-board-group-statement summary { cursor: pointer; }
+  .scribble-board-group-no-findings { width: 100%; box-sizing: border-box; margin-top: 6px; font: inherit; }
   .scribble-board-findings {
     list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; min-height: 40px;
   }

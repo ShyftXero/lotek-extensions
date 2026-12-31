@@ -55,8 +55,14 @@ from scribble.reporting.context import (
     ReportContext,
     figure_anchor,
     figure_caption,
+    findings_block_omitted,
 )
-from scribble.reporting.layouts import DEFAULT_LAYOUT, ReportLayout, list_layouts
+from scribble.reporting.layouts import (
+    DEFAULT_LAYOUT,
+    ReportLayout,
+    is_no_findings_mode,
+    list_layouts,
+)
 from scribble.reporting.marks import ResolvedMark
 from scribble.reporting.selection import resolve_selection
 from scribble.reporting.theme_css import build_theme_assets
@@ -66,6 +72,7 @@ from scribble.reporting.theme_registry import (
     list_all_themes,
     resolve_theme,
 )
+from scribble.templating.resolver import resolve_text
 
 # The Theme every report rendered under before Themes were selectable: stamps nothing, so the viewer's
 # prefers-color-scheme decides. Used as ``_render_document``'s default so a caller that cares only about
@@ -105,6 +112,8 @@ _NAV_LABELS = {
     "chains": "Attack Chains",
     "retest": "Retest Closeout",
     "strategic": "Strategic Recommendations",
+    "goals": "Goals",
+    "strengths": "Identified Strengths",
     "methodology": "Methodology",
     "evidence": "Evidence",
     "activity_log": "Activity Log",
@@ -789,7 +798,7 @@ def _render_group(group: GroupCtx, resolver: _AssetResolver) -> str:
     swatch = f'<span class="swatch" style="background:{_esc(group.color)}"></span>' if group.color else ""
     n = len(group.findings)
     findings_html = "".join(_render_finding(f, resolver) for f in group.findings) or (
-        '<p class="empty">No findings in this section.</p>'
+        '<p class="empty">No findings in this section.</p>' + _prose_to_html(group.no_findings_text)
     )
     return (
         f'<section class="sec group" id="{_esc(_group_anchor(group))}" '
@@ -1463,6 +1472,40 @@ def _render_checklist_compliance(cl) -> str:
 # method is honest and is what a Methodology section is for; asserting unrecorded work is neither, and no
 # operator control exists to remove it (the report-template registry is frozen data, not an editor).
 
+# #470 no-findings mode: the standing GOALS prose. A module constant (not inline) so
+# ``scribble.prose.goals_default_text`` prefills the editor with the SAME text the report renders, and the
+# two can't drift. Present-tense intent, honest to emit on any engagement (same rule as the methodology
+# lead): it states the goal of an assessment of this KIND, never an unverifiable claim about work done.
+_GOALS_LEAD = (
+    "The goal of an assessment of this kind is to identify and validate the security weaknesses that put "
+    "the agreed scope at risk, to establish the real impact of any that are found, and to give "
+    "{{COMPANY_NAME}} an accurate, evidence-based account of the security posture of what was tested. This "
+    "is a standing statement of intent. The specific objectives agreed for a given engagement are recorded "
+    "with its scope and rules of engagement."
+)
+
+
+def _goals_lead(ctx: ReportContext) -> str:
+    """The generated Goals text for this engagement, for both renderers. Nobody typed its variable, so an
+    engagement with no client name reads "the client" instead of printing the tag."""
+    company = (ctx.variables.get("COMPANY_NAME") or "").strip()
+    return resolve_text(_GOALS_LEAD, {"COMPANY_NAME": company or "the client"})
+
+
+# The Strategic Recommendations intro, shared with the ``.docx``.
+_STRATEGIC_INTRO = (
+    "Longer-horizon recommendations that address the systemic causes behind the findings above, beyond "
+    "each finding's tactical fix."
+)
+# #470: a clean report has no "findings above".
+_STRATEGIC_INTRO_CLEAN = "Longer-horizon recommendations for future testing and continued hardening."
+
+
+def _strategic_intro(ctx: ReportContext) -> str:
+    clean = ctx.rollup is not None and ctx.rollup.total == 0
+    return _STRATEGIC_INTRO_CLEAN if clean else _STRATEGIC_INTRO
+
+
 # The lead paragraph of the standing methodology prose. A module constant (not inline) so ext#346's
 # prose-override default (``scribble.prose.methodology_default_text``) prefills the editor with the SAME
 # lead the report renders, and the two can't drift.
@@ -1895,6 +1938,41 @@ def _render_retest_closeout(ctx: ReportContext) -> str:
     )
 
 
+def _render_goals(ctx: ReportContext) -> str:
+    """The Goals block (#470) — what the engagement set out to do. A standing-prose block: the operator's
+    per-report override (``ctx.goals_text``) replaces the generated default, same seam as Methodology /
+    Scope. Always non-empty (it owns the ``#sec-goals`` anchor the toolbar links to), so it never leaves a
+    dangling nav link. Only the ``no-findings`` Layout enables it, so a standard report is byte-identical to
+    before this block existed."""
+    body = (
+        _prose_to_html(ctx.goals_text) if ctx.goals_text
+        else f'<p class="mth-lead">{_esc(_goals_lead(ctx))}</p>'
+    )
+    return (
+        '<section class="sec group" id="sec-goals"><h2 class="sec-h">Goals '
+        '<span class="chev">▾</span></h2>'
+        f'<div class="sec-body"><article class="mth">{body}</article></div></section>'
+    )
+
+
+def _render_strengths(ctx: ReportContext) -> str:
+    """The Identified Strengths block (#470) — the specific, technical things that held up well. Authored
+    only: returns ``""`` when the operator wrote nothing, so the section OMITS rather than inventing a
+    strength or printing boilerplate (the issue: omit when scope was too limited to praise; and the
+    renderer cannot know a strength that was not recorded). ``ctx.strengths_text`` is operator prose,
+    escaped through ``_prose_to_html``. The empty return plus ``_render_document``'s empty-block filter is
+    what makes a report without authored strengths byte-identical to before this block existed."""
+    if not ctx.strengths_text:
+        return ""
+    return (
+        '<section class="sec group" id="sec-strengths"><h2 class="sec-h">Identified Strengths '
+        '<span class="chev">▾</span></h2>'
+        '<div class="sec-body"><p class="muted evidence-intro">Controls and practices that held up well '
+        'under testing, called out so they are preserved rather than lost in a report that lists only what '
+        f'to fix.</p><article class="mth">{_prose_to_html(ctx.strengths_text)}</article></div></section>'
+    )
+
+
 def _render_strategic_recommendations(ctx: ReportContext) -> str:
     """Strategic Recommendations block (#623): an authored, longer-horizon recommendation list, rendered as
     a numbered list so a reader sees the engagement's forward-looking guidance in one place.
@@ -1912,8 +1990,7 @@ def _render_strategic_recommendations(ctx: ReportContext) -> str:
         '<h2 class="sec-h">Strategic Recommendations <span class="chev">▾</span>'
         f'<span class="count">{n} '
         f'recommendation{"s" if n != 1 else ""}</span></h2>'
-        '<div class="sec-body"><p class="muted evidence-intro">Longer-horizon recommendations that '
-        "address the systemic causes behind the findings above, beyond each finding's tactical fix.</p>"
+        f'<div class="sec-body"><p class="muted evidence-intro">{_strategic_intro(ctx)}</p>'
         f"<ol class=\"strat-recs\">{items}</ol></div></section>"
     )
 
@@ -2102,7 +2179,7 @@ def _toc_entries(ctx: ReportContext, blocks: tuple[str, ...]) -> list[tuple[int,
             if ctx.findings_by_kind or ctx.findings_by_host:
                 entries.append((1, "sec-rollups", "Findings by Vulnerability", ""))
         elif key == "findings":
-            for group in ctx.groups:
+            for group in () if findings_block_omitted(ctx, blocks) else ctx.groups:
                 entries.append((1, _group_anchor(group), group.name, ""))
                 for f in group.findings:
                     entries.append((2, f"finding-{f.id}", f.title, f.severity))
@@ -2122,6 +2199,15 @@ def _toc_entries(ctx: ReportContext, blocks: tuple[str, ...]) -> list[tuple[int,
         elif key == "strategic":
             if ctx.strategic_recommendations:
                 entries.append((1, "sec-strategic", "Strategic Recommendations", ""))
+        elif key == "goals":
+            # #470: Goals always renders (standing prose with a generated default), so it always has an
+            # entry — same unconditional rule as the Executive Summary above.
+            entries.append((1, "sec-goals", "Goals", ""))
+        elif key == "strengths":
+            # Same render condition as _render_strengths (authored-only), so the TOC entry appears iff the
+            # section does.
+            if ctx.strengths_text:
+                entries.append((1, "sec-strengths", "Identified Strengths", ""))
         elif key == "evidence":
             if ctx.artifacts:
                 entries.append((1, "sec-evidence", "Evidence", ""))
@@ -2170,7 +2256,8 @@ def _render_block_by_key(
     """Render one top-level document block by its block key (see ``reporting.layouts``). The filter
     bar travels with the ``findings`` block so it always sits directly above the finding groups, whatever
     order the template puts them in. ``blocks`` is the template's full block list — only the ``toc`` needs
-    it, because a table of contents is a statement about the whole document."""
+    it, because a table of contents is a statement about the whole document, and ``findings``, which is
+    empty in a clean no-findings report."""
     if key == "cover":
         return _render_cover(ctx, resolver)
     if key == "toc":
@@ -2182,6 +2269,8 @@ def _render_block_by_key(
     if key == "rollups":
         return _render_rollups(ctx)
     if key == "findings":
+        if findings_block_omitted(ctx, blocks):
+            return ""
         return (
             f"{_render_filter_bar(ctx)}\n"
             '<div id="sec-findings"></div>\n'
@@ -2195,6 +2284,10 @@ def _render_block_by_key(
         return _render_retest_closeout(ctx)
     if key == "strategic":
         return _render_strategic_recommendations(ctx)
+    if key == "goals":
+        return _render_goals(ctx)
+    if key == "strengths":
+        return _render_strengths(ctx)
     if key == "methodology":
         return _render_methodology(ctx)
     if key == "evidence":
@@ -2204,6 +2297,24 @@ def _render_block_by_key(
     if key == "activity_log":
         return _render_activity_appendix(ctx)
     return ""  # unknown key: templates.BLOCK_KEYS guards this; render nothing defensively
+
+
+def _mode_warning(ctx: ReportContext, blocks: tuple[str, ...]) -> str:
+    """Operator-only notice (#470): the no-findings mode is on, but the report carries findings rated above
+    Informational. They still print in full; what does not fit is the mode. The caller puts it on the live
+    preview only, never in an exported deliverable."""
+    counts = ctx.rollup.counts if ctx.rollup else {}
+    n = sum(c for sev, c in counts.items() if sev != "info")
+    if not n or not is_no_findings_mode(blocks):
+        return ""
+    return (
+        '<div class="no-print" role="alert" id="no-findings-warning" style="margin:16px 0;padding:12px 16px;'
+        'border:1px solid var(--sev-high);border-radius:8px;">'
+        f"<strong>This report uses the No findings mode, but has {n} finding{'s' if n != 1 else ''} rated "
+        "above Informational.</strong> Every finding is printed below. For a report with findings, choose "
+        "the Standard preset under Report Layout on the engagement page. This note is only in the "
+        "preview, not in the exported report.</div>"
+    )
 
 
 def _render_document(
@@ -2261,6 +2372,8 @@ def _render_document(
         f"<style>{_CSS}</style>\n{theme_style}</head>\n<body{body_class}>\n"
         f"{header}\n"
         '<main class="wrap">\n'
+        # ``export_url`` is set by the live preview route alone.
+        f"{_mode_warning(ctx, layout.blocks) if export_url else ''}"
         f"{blocks}\n"
         f"{_render_footer(ctx)}\n"
         "</main>\n"
