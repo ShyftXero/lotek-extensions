@@ -373,14 +373,17 @@ model in the loop.
 
 ## Deliverables
 
-Three outputs come off one Report Board (`ReportContext` — the single structure both renderers
-consume, so HTML and `.docx` cannot drift apart):
+The live HTML view and the downloadable exports use the same Report Board context (`ReportContext` —
+the single structure both renderers consume, so HTML and `.docx` cannot drift apart):
 
 | Route | Output |
 |---|---|
 | `GET /scribble/engagements/<id>/report` | Live self-contained HTML, assets embedded. |
 | `GET /scribble/engagements/<id>/report/export?format=html` | The same page as a downloaded `<name>-report.html`, artifacts inlined. |
 | `GET /scribble/engagements/<id>/report/export?format=zip` | `<name>-report.zip` — `report.html` beside an `artifacts/` folder it links into. |
+| `GET /scribble/engagements/<id>/report/export?format=pdf` | `<name>-report.pdf`, the DOCX output converted server-side; requires the configured converter (HTTP 503 when unavailable). |
+| `GET /scribble/engagements/<id>/report/export?format=csv` | `<name>-report.csv` — structured export. |
+| `GET /scribble/engagements/<id>/report/export?format=json` | `<name>-report.json` — structured export. |
 | `GET /scribble/engagements/<id>/report.docx` | `<name>-report.docx`, rendered via `docxtpl` from Scribble's own authored `default.docx`, evidence images embedded inline. Editable in Word. |
 
 What enters the report: groups in board order (a synthetic *Ungrouped* bucket last), findings ordered by
@@ -547,10 +550,10 @@ section links are derived from the anchors the blocks actually rendered, so a li
 section is structurally impossible (ext#42) — the toolbar also carries the back-links, leaving the
 masthead as the document's own title block (ext#45).
 
-There is **no server-side PDF renderer**. The HTML is a print-to-PDF deliverable; the `.docx` is the
-editable hand-off — and the cover page, the contents and the summary front matter are **HTML/PDF only**
-(Word owns pagination and has its own TOC field, so docx parity is a separate change against the authored
-`default.docx`).
+Scribble can export a PDF on the server using the configured Gotenberg converter. It converts the DOCX
+output, so it is not the same as printing the HTML view. If PDF conversion is unavailable, the export
+returns HTTP 503; browser print-to-PDF remains available from the HTML view. Choose DOCX when the
+recipient needs an editable copy.
 
 **The attack path reaches the `.docx` too** (ext#115). The HTML embeds vector's self-contained
 `export.html` in a sandboxed iframe and the animation plays; Word has no browser, so `render_docx`
