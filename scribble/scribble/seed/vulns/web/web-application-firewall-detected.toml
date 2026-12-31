@@ -1,0 +1,23 @@
+name     = "Web Application Firewall Detected"
+category = "Web Application"
+severity = "info"
+
+description = """
+<p>A Web Application Firewall (WAF) was detected in front of the application at {{TARGET_URL}}. A WAF is a filtering layer — appliance, reverse proxy, or cloud edge service — that inspects HTTP requests and responses and blocks, challenges, or rate-limits traffic that matches signatures of common web attacks (SQL injection, cross-site scripting, path traversal, and similar). It sits between the client and the origin, so from the outside its presence shows up as request patterns being dropped, redirected to a challenge page, or answered with a generic block response rather than the application's own behaviour.</p>
+<p>This is an informational observation, not a weakness. It is recorded because the presence of a WAF changes how the rest of the assessment should be read. A WAF is a defense-in-depth control that reduces the <em>reachability</em> of a vulnerability; it does not remove the vulnerability at the origin. Payloads that the WAF blocks in a quick test may still be exploitable through encoding, fragmentation, or an unfiltered path, and any later finding here reflects what got through a filtering layer rather than the raw exposure of the application.</p>
+"""
+
+impact = """
+<p>A WAF has no direct negative impact — it is a protective control, and its presence is generally a positive sign for the application's security posture. Its relevance to the engagement is twofold. First, it affects the <em>confidence</em> and <em>coverage</em> of other testing: an input-validation flaw that appears absent during a time-boxed test may simply be masked by a WAF rule rather than fixed in the code, so the WAF must not be read as evidence that the underlying class of issue does not exist. Second, a WAF is a tunable control that can be bypassed; relying on it as the only barrier in front of an un-remediated vulnerability leaves the origin exposed the moment a bypass is found or a rule is relaxed. Any finding reported alongside this one should therefore be fixed at the source, with the WAF treated as a second layer and not the fix.</p>
+"""
+
+replication = """
+<ul><li>Fingerprint the filtering layer: <code>wafw00f {{TARGET_URL}}</code>, and compare a benign request against a request carrying a known-malicious pattern (e.g. a reflected <code>&lt;script&gt;</code> or a <code>' OR 1=1--</code> parameter) to confirm one is blocked, challenged, or answered differently.</li><li>Corroborate with passive signals: a vendor-specific block/challenge page, interstitial CAPTCHA or JavaScript challenge, edge headers (<code>Server</code>, <code>cf-ray</code>, <code>x-amz-cf-*</code>, <code>x-sucuri-*</code>), and HTTP 403/406/429/503 responses returned only for attack-shaped input while normal browsing succeeds.</li></ul>
+<p>Observed at: {{AFFECTED}}</p>
+"""
+
+remediation = """
+<p>No remediation is required for the presence of a WAF — it is a recommended control, and keeping it in place is the right posture. The notes below are operational guidance, not fixes for a defect:</p>
+<ul><li>Treat the WAF as defense-in-depth, never as a substitute for fixing vulnerabilities at the origin. Remediate the underlying issues in the application code; a WAF rule is a stopgap that buys time, not a correction.</li><li>Tune the ruleset to the application and keep it current. Default rulesets drift out of date, and overly broad rules cause false positives that pressure operators into loosening protection.</li><li>Ensure the origin cannot be reached directly, bypassing the WAF. Restrict the origin to accept traffic only from the WAF/edge (allow-list its IP ranges or use authenticated origin pulls) so an attacker who discovers the origin address cannot route around the filter.</li><li>Enable and monitor WAF logging. Blocked requests are useful attack telemetry; feed them into detection and alerting rather than discarding them at the edge.</li></ul>
+<p><strong>References</strong></p><ul><li>OWASP Web Application Firewall (WAF) — guidance and reference</li><li>OWASP Top 10 A05:2021: Security Misconfiguration (defense-in-depth context)</li><li>CWE-693: Protection Mechanism Failure</li></ul>
+"""
