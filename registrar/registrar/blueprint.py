@@ -34,12 +34,14 @@ from registrar.deps import (
 )
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
+    FIREWALL_GRACE,
     ApprovalDenied,
     ConfirmationRequired,
     _scope_included,
     approve,
     build_engagement_firewall,
     execute_self_serve,
+    firewall_overdue_ids,
     provider_catalog,
     reject,
     stage,
@@ -226,10 +228,13 @@ def dashboard():
     is_admin = current_actor_is_admin()
     visible = host_visible_engagement_ids()
     with cfg.session_factory() as db:
+        server_rows = visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
+        overdue = firewall_overdue_ids(db, server_rows)
         servers = [
             {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
-             "provider": s.provider, "ip": s.ip or "-", "role": s.role or "-"}
-            for s in visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
+             "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip or "-",
+             "role": s.role or "-", "firewall_overdue": s.id in overdue}
+            for s in server_rows
         ]
         domains = [
             {"name": d.name, "provider": d.provider, "registered": d.registered}
@@ -258,7 +263,8 @@ def dashboard():
             )
         ]
     return render_template("registrar/list.html", servers=servers, domains=domains, audit=audit,
-                           staged=staged, can_write=host_can_write())
+                           staged=staged, can_write=host_can_write(), overdue_count=len(overdue),
+                           firewall_grace_minutes=int(FIREWALL_GRACE.total_seconds() // 60))
 
 
 @bp.get("/provision")

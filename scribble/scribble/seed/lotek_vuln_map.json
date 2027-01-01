@@ -60,5 +60,6 @@
   {"name": "Missing Authentication", "dedupe_prefix": "nuclei:unauthenticated-varnish-cache-purge:"},
   {"name": "Exposed Administration Interface", "dedupe_prefix": "nuclei:mfp-unauth-exposure:"},
   {"name": "Exposed Administration Interface", "dedupe_prefix": "nuclei:hp-laserjet-config:"},
-  {"name": "Path Traversal", "dedupe_prefix": "nuclei:sharp-printers-lfi:"}
+  {"name": "Path Traversal", "dedupe_prefix": "nuclei:sharp-printers-lfi:"},
+  {"name": "Web Application Firewall Detected", "dedupe_prefix": "nuclei:waf-detect:"}
 ]
