@@ -83,7 +83,7 @@ def test_plan_regenerates_the_stored_password_for_the_owner(db, owner, key_path)
     # the row stores CIPHERTEXT: neither the profile snapshot nor the column carries the cleartext
     assert secret not in str(row.params)
     assert row.ssh_password and secret not in row.ssh_password
-    assert service.reveal_password(row, secret_key_path=key_path) == secret
+    assert service.reveal_secret(row, secret_key_path=key_path) == secret
     regenerated = plan_for(row, secret_key_path=key_path)
     assert regenerated.session.ssh_password == secret
     # …and the password still never reaches a command
@@ -96,8 +96,8 @@ def test_an_unreadable_key_fails_closed_instead_of_showing_garbage(db, owner, ke
     """No key / wrong key => `None` (the surface offers a re-mint). It must never print a wrong secret."""
     row, secret = _mint(db, owner, key_path)
     foreign = secretbox.key_path(tmp_path / "someone-elses-instance")
-    assert service.reveal_password(row, secret_key_path=foreign) is None
-    assert service.reveal_password(row, secret_key_path=tmp_path / "missing-dir" / "nope.key") is None
+    assert service.reveal_secret(row, secret_key_path=foreign) is None
+    assert service.reveal_secret(row, secret_key_path=tmp_path / "missing-dir" / "nope.key") is None
     payload = service.plan_to_dict(plan_for(row, secret_key_path=foreign))
     assert payload["secret_available"] is False
     assert payload["ssh_password"] is None
