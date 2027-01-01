@@ -110,7 +110,7 @@ def env(tmp_path):
         "exclusive_container_state": probe,
         "exclusive_container_acquire": lambda name, **kw: {
             "handle_id": "core-relay-handle", "host": "relay.example", "port": 31032,
-            "ssh_user": "fixture-user", "ssh_password": "fixture-password-not-real",
+            "ssh_user": "fixture-user", "ssh_private_key": "fixture-key-not-real",
         },
     })
     with app.test_client() as client:
