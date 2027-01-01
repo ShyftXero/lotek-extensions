@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from conftest import record
+from sqlalchemy import event
 
 from waiter import blueprint
 
@@ -112,6 +113,16 @@ def test_the_stream_replays_after_the_cursor_and_ends_with_the_session(client, s
     assert [row["seq"] for row in later[1][1]] == [3]
     bad = client.get(f"/waiter/sessions/{stored}/stream", headers={"Last-Event-ID": "x"})
     assert bad.status_code == 400
+
+
+def test_the_live_list_never_loads_the_raw_records(client, cfg, stored):
+    """One batch holds 200 interactions, and each record may hold 4 MiB."""
+    statements: list[str] = []
+    event.listen(cfg.engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+    events = _events(client.get(f"/waiter/sessions/{stored}/stream").text)
+    assert len(events[1][1]) == 3
+    reads = [text for text in statements if "FROM waiter_interactions" in text]
+    assert reads and not [text for text in reads if "waiter_interactions.raw" in text]
 
 
 def test_the_stream_sends_what_arrives_while_it_is_open(client, operator, fake_client, monkeypatch):

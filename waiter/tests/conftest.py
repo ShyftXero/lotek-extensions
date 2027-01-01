@@ -134,9 +134,10 @@ def host(box):
 
 @pytest.fixture
 def app(tmp_path, host):
-    application = Flask(__name__)
+    application = Flask(__name__, instance_path=str(tmp_path / "instance"))
+    application.secret_key = "the persistent key of the host"
     engine = create_engine(f"sqlite:///{tmp_path / 'waiter.db'}")
-    cfg = waiter.register(application, engine, instance_path=tmp_path, drain=False)
+    cfg = waiter.register(application, engine, drain=False)
     cfg.extras.update(host.extras)
     application.register_blueprint(
         Blueprint("lotek_kit", "lotek_kit", static_folder=str(KIT_STATIC), static_url_path=""),

@@ -195,3 +195,24 @@ def test_a_time_as_lotek_shows_it_stays_in_its_column(site, page, operator, cfg,
           return wide;
         }""")
         assert len(found) == 2 and max(found) <= 0, found
+
+
+def test_the_session_list_shows_all_its_columns_at_once(site, page, operator):
+    operator.collecting()
+
+    def as_lotek_shows_it(route):
+        reply = route.fetch()
+        time = "2026-12-29 10:33:28 UTC+13:45"  # the longest that timefmt.js writes
+        long = {"address": "c" * 33 + ".oast.online", "server": "oast.online", "state": "interrupted",
+                "label": "", "created_at": time, "contact_at": time}
+        route.fulfill(response=reply, json=[row | long for row in reply.json()])
+
+    page.route("**/sessions.json", as_lotek_shows_it)
+    # In lotek's shell, a window of 1280 leaves the list 974.
+    page.set_viewport_size({"width": 1006, "height": 900})
+    page.goto(f"{site}/waiter/")
+    page.locator("tbody tr").wait_for()
+    box = page.locator(".lk-table-scroll")
+    assert box.evaluate("node => node.parentNode.clientWidth") == 974
+    assert box.evaluate("node => node.scrollWidth - node.clientWidth") == 0
+    assert page.locator("th[aria-sort=descending]").inner_text() == "Started"

@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import defer
 
 from waiter import deps
 from waiter.config import WaiterConfig
@@ -98,9 +99,13 @@ def all_sessions(db) -> list[CaptureSession]:
     return list(db.scalars(select(CaptureSession).order_by(CaptureSession.id.desc())))
 
 
-def interactions_after(db, session_id: uuid.UUID, cursor: int, count: int) -> list[Interaction]:
+def interactions_after(
+    db, session_id: uuid.UUID, cursor: int, count: int, *, with_raw: bool
+) -> list[Interaction]:
+    """``with_raw=False`` leaves the record in the database: each may hold 4 MiB, and a list shows none."""
     return list(db.scalars(
         select(Interaction)
+        .options(*([] if with_raw else [defer(Interaction.raw, raiseload=True)]))
         .where(Interaction.session_id == session_id, Interaction.seq > cursor)
         .order_by(Interaction.seq)
         .limit(count)

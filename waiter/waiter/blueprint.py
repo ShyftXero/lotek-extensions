@@ -146,7 +146,7 @@ def _events(cfg: WaiterConfig, session_id: uuid.UUID, cursor: int) -> Iterator[s
         with cfg.session_factory() as db:
             row = db.get(CaptureSession, session_id)
             status = service.session_json(row) if row is not None else None
-            rows = service.interactions_after(db, session_id, cursor, BATCH)
+            rows = service.interactions_after(db, session_id, cursor, BATCH, with_raw=False)
             batch = [service.interaction_json(item) for item in rows]
         if status is not None and status != sent:
             yield f"event: status\ndata: {json.dumps(status)}\n\n"
@@ -188,7 +188,7 @@ def evidence(session_id: uuid.UUID):
         while True:
             with cfg.session_factory() as db:
                 # Few at a time: one interaction may hold 4 MiB.
-                rows = service.interactions_after(db, session_id, cursor, 10)
+                rows = service.interactions_after(db, session_id, cursor, 10, with_raw=True)
                 text = "".join(service.export_line(row) for row in rows)
             if not rows:
                 return

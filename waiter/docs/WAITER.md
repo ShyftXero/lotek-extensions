@@ -15,6 +15,9 @@ similar faults, where the target's answer shows nothing.
 
 You can close the page. Collection goes on.
 
+The list of sessions starts with the most important columns. Open **Columns** above it for the others, such as
+the address, the interactions not stored, and who started the session.
+
 To use another service by hand, the page links to webhook.site. Waiter does not collect from it.
 
 ## Who can see it
@@ -51,8 +54,9 @@ evidence in total (1000 MB).
 
 - **Capture can lose interactions.** The server deletes what it hands out. If the collector stops between the
   hand-out and the store, those interactions are gone.
-- **A restart of lotek keeps the address.** The collector holds up to 32 MiB for each session until Waiter reads
-  it. Collection into the database goes on with the first request that lotek receives after the restart.
+- **A restart or a redeploy of lotek keeps the address.** The collector holds up to 32 MiB for each session
+  until Waiter reads it. Collection into the database goes on with the first request that lotek receives after
+  the restart.
 - **A restart of the collector ends its sessions.** This also happens when an update brings a new collector
   image. The address stops working, the session becomes `interrupted`, and its evidence stays. Waiter never
   makes a replacement address by itself. Start a new session.
@@ -70,15 +74,16 @@ public server in its place.
 | --- | --- |
 | `Docker is not available` | Waiter needs Docker on the lotek host |
 | `The collector container did not start` | Run `lotek services ensure` on the host and read its error |
-| `this collector belongs to another token` | Another local process claimed the collector, or the file `waiter-collector.token` was lost. Restart the collector container. Its sessions end |
+| `this collector belongs to another token` | Another local process claimed the collector, or the secret key of lotek changed. Restart the collector container. Its sessions end |
 | `certificate verify failed` | The server's certificate is not valid, or something between lotek and the server intercepts TLS. Waiter sends nothing through such a connection |
 | `This page is not up to date` | Your browser has no contact with lotek. Collection goes on. The page shows what it missed when the contact is back |
 | `/poll: HTTP status 502`, or another status | The interaction server refuses polls. Waiter goes on trying. Nothing new arrives until it recovers |
 
 ## Security
 
-- The collector listens on host loopback only and obeys the first token it sees. Waiter keeps that token in a
-  0600 file. The keys of a registration exist only inside the container.
+- The collector listens on host loopback only and obeys the first token it sees. Waiter derives that token
+  from the secret key of lotek and stores it nowhere. The keys of a registration exist only inside the
+  container.
 - The collector makes each connection to the server itself. It verifies the certificate, connects to the
   selected server only, and never falls back to HTTP.
 - Captured content is hostile. Waiter shows it as text, makes no link from it, and never requests a captured

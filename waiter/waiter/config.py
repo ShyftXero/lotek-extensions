@@ -6,8 +6,8 @@ hook late.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 
@@ -15,7 +15,8 @@ from typing import Any
 class WaiterConfig:
     session_factory: Any
     engine: Any
-    instance_path: Path
+    #: The host's persistent secret key, read late: the host may set it after ``register()``.
+    secret_key: Callable[[], str | bytes | None]
     url_prefix: str = "/waiter"
     base_template: str = "waiter/base.html"
     extras: dict[str, Any] = field(default_factory=dict)

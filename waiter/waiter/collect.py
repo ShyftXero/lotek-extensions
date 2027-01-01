@@ -6,17 +6,15 @@ stored cursor, and :func:`_apply` discards a reply whose cursor another worker a
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
-import os
-import secrets
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from sqlalchemy import func, select
 
@@ -58,16 +56,12 @@ class CollectorError(Exception):
 
 
 def _token(cfg: WaiterConfig) -> str:
-    """The secret that claims the collector, kept in a 0600 file beside the instance."""
-    path = Path(cfg.instance_path) / "waiter-collector.token"
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return path.read_text().strip()
-    with os.fdopen(fd, "w") as file:
-        token = secrets.token_urlsafe(32)
-        file.write(token)
-    return token
+    """The secret that claims the collector, derived from the host's secret key and stored nowhere. The
+    collector outlives the dashboard container, so the token must not depend on a file in there."""
+    key = cfg.secret_key()
+    if not key:
+        raise CollectorError("This host has no secret key, so Waiter cannot claim the collector.")
+    return hmac.digest(key.encode() if isinstance(key, str) else key, b"waiter-collector", "sha256").hex()
 
 
 def _collector_url(cfg: WaiterConfig, *, create: bool) -> str:

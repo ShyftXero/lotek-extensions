@@ -12,7 +12,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from registrar.models import Server
-from registrar.service import _scope_included
+from registrar.service import infra_visible
 
 
 class AccessDenied(PermissionError):
@@ -23,12 +23,11 @@ def resolve_server(db: Session, server_id: uuid.UUID, *, visible_engagement_ids,
                    is_admin: bool) -> Server:
     """Return the server iff the principal's read scope includes it. Otherwise raise AccessDenied.
 
-    Uses the same scope rule as every registrar list (INV-TENANCY-06): transient servers are
-    engagement-scoped, unbound/static rows are admin-only, standalone (visible is None) sees all.
+    Uses the same scope rule as every registrar list (INV-TENANCY-06), see ``infra_visible``.
     """
     server = db.get(Server, server_id)
-    if server is None or not _scope_included(
-        server.engagement_id, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin,
+    if server is None or not infra_visible(
+        server, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin,
     ):
         raise AccessDenied("server is not visible to this principal")
     return server

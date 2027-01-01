@@ -7,8 +7,10 @@ from datetime import datetime, timedelta
 
 import pytest
 from conftest import record, wait_for
-from sqlalchemy import update
+from flask import Flask
+from sqlalchemy import create_engine, update
 
+import waiter
 from waiter import collect
 from waiter.collector import collector
 from waiter.db import utcnow
@@ -254,24 +256,43 @@ def test_the_storage_limit_refuses_visibly_and_removes_nothing(operator, host, f
     assert operator.until(session_id, lambda row: row.stored_count == 2).rejected_count == 1
 
 
-def test_the_collector_token_is_private_and_stable(cfg):
+def _redeployed(tmp_path, host, folder: str, secret_key):
+    """Waiter in a new dashboard container: nothing is left but the database and the host's secret key."""
+    app = Flask(__name__, instance_path=str(tmp_path / folder))
+    cfg = waiter.register(app, create_engine(f"sqlite:///{tmp_path / 'waiter.db'}"), drain=False)
+    cfg.extras.update(host.extras)
+    app.secret_key = secret_key
+    return cfg
+
+
+def test_a_redeploy_of_lotek_keeps_the_collector_and_goes_on(operator, app, host, fake_client, tmp_path):
+    session_id = operator.collecting()
+    operator.cfg = _redeployed(tmp_path, host, "new-container", app.secret_key)
+    fake_client.feed(record())
+    row = operator.until(session_id, lambda row: row.stored_count == 1 or row.error)
+    assert (row.state, row.error, row.stored_count) == ("collecting", None, 1)
+
+
+def test_the_collector_token_comes_from_the_secret_key_and_does_not_show_it(app, cfg, host, tmp_path):
     token = collect._token(cfg)
-    assert collect._token(cfg) == token and len(token) >= 32
-    assert (cfg.instance_path / "waiter-collector.token").stat().st_mode & 0o777 == 0o600
+    assert len(token) >= 32 and app.secret_key not in token
+    assert collect._token(_redeployed(tmp_path, host, "same", app.secret_key.encode())) == token
+    assert collect._token(_redeployed(tmp_path, host, "other", "another key")) != token
+
+
+def test_a_host_without_a_secret_key_says_so(operator, app):
+    session_id = operator.start()
+    app.secret_key = None
+    assert "no secret key" in operator.until(session_id, lambda row: row.error).error
 
 
 def test_the_first_request_to_any_page_starts_one_collection_thread(tmp_path, monkeypatch):
     import threading
 
-    from flask import Flask
-    from sqlalchemy import create_engine
-
-    import waiter
-
     ticks = threading.Event()
     monkeypatch.setattr(collect, "tick", lambda cfg: ticks.set())
     app = Flask(__name__)
-    waiter.register(app, create_engine(f"sqlite:///{tmp_path / 'x.db'}"), instance_path=tmp_path)
+    waiter.register(app, create_engine(f"sqlite:///{tmp_path / 'x.db'}"))
     assert not ticks.is_set()
     client = app.test_client()
     client.get("/some/host/page")

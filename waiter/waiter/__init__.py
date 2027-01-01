@@ -7,8 +7,6 @@ host injects identity, audit, settings and the container. Waiter imports none of
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from waiter._version import __version__
 from waiter.config import WaiterConfig
 from waiter.db import create_all, make_session_factory
@@ -21,7 +19,6 @@ def register(
     engine,
     *,
     url_prefix: str = "/waiter",
-    instance_path: str | Path | None = None,
     base_template: str = "waiter/base.html",
     session_factory=None,
     create_tables: bool = True,
@@ -32,14 +29,12 @@ def register(
     from waiter.blueprint import bp
     from waiter.collect import Drainer
 
-    instance = Path(instance_path) if instance_path else Path(app.instance_path)
-    instance.mkdir(parents=True, exist_ok=True)
     if create_tables:
         create_all(engine)
     cfg = WaiterConfig(
         session_factory=session_factory or make_session_factory(engine),
         engine=engine,
-        instance_path=instance,
+        secret_key=lambda: app.secret_key,
         url_prefix=url_prefix,
         base_template=base_template,
     )

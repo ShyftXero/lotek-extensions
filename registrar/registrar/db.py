@@ -43,6 +43,29 @@ def make_session_factory(engine) -> sessionmaker:
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
+def _backfill_engagement_links(conn, pre_existing: set[str]) -> None:
+    """Copy the former one-engagement columns into the link tables, once.
+
+    Runs only when a link table is new. A later run would restore a link that an operator removed, and
+    with it that engagement's access. The old columns stay in the database, unread."""
+    from sqlalchemy import column, insert, inspect, select, table
+
+    from registrar.models import DomainEngagement, ServerEngagement
+
+    for link, parent, parent_key, old in (
+        (ServerEngagement, "registrar_servers", "server_id", "engagement_id"),
+        (DomainEngagement, "registrar_domains", "domain_id", "checked_out_to"),
+    ):
+        if link.__tablename__ in pre_existing or parent not in pre_existing:
+            continue
+        if old not in {c["name"] for c in inspect(conn).get_columns(parent)}:
+            continue
+        src = table(parent, column("id", Uuid), column(old, Uuid))
+        rows = conn.execute(select(src.c.id, src.c[old]).where(src.c[old].is_not(None))).all()
+        if rows:
+            conn.execute(insert(link), [{parent_key: pid, "engagement_id": eid} for pid, eid in rows])
+
+
 def create_all(engine) -> None:
     """Create REGISTRAR's tables, then additively add any new columns (and their indexes) to pre-existing
     tables. Additive-only, never drops/renames, safe on every mount. Only NULLABLE/DEFAULTED columns are
@@ -52,7 +75,9 @@ def create_all(engine) -> None:
     from registrar import models  # noqa: F401  (import for side effect: register the mapped tables)
 
     pre_existing = set(inspect(engine).get_table_names())
-    Base.metadata.create_all(engine)
+    with engine.begin() as conn:  # one transaction: a link table never lands without its backfill
+        Base.metadata.create_all(conn)
+        _backfill_engagement_links(conn, pre_existing)
 
     insp = inspect(engine)
     with engine.begin() as conn:
