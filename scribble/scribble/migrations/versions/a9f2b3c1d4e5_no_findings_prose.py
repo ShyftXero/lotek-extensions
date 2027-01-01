@@ -9,7 +9,7 @@ and stamped at head, so this only backfills a PRE-EXISTING deployment. Idempoten
 reflected columns).
 
 Revision ID: a9f2b3c1d4e5
-Revises: a3f1c9d4e072
+Revises: b9d3e7f1a5c2
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "a9f2b3c1d4e5"
-down_revision: str | tuple[str, ...] | None = "a3f1c9d4e072"
+down_revision: str | tuple[str, ...] | None = "b9d3e7f1a5c2"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
