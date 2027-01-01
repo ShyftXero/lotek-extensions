@@ -1,0 +1,59 @@
+{# Colors come from the host's theme tokens, with its dark values as the standalone fallback. The heatmap
+   cells carry their own background and ink, so they read the same in the light and the dark theme. #}
+<style>
+  .bk{--bk-line:var(--line,#2a3b4d);--bk-muted:var(--muted,#8fa4b8);--bk-card:var(--card,#131f2c);
+    color:var(--ink,#dce7f3);font:15px/1.5 Inter,system-ui,sans-serif;max-width:1400px;margin:0 auto;padding:20px}
+  .bk *{box-sizing:border-box}
+  .bk a{color:var(--accent,#22c55e)}
+  .bk h1{font-size:24px;margin:0}
+  .bk h2{font-size:18px;margin:0 0 12px}
+  .bk p{margin:0}
+  .bk section{background:var(--bk-card);border:1px solid var(--bk-line);border-radius:8px;padding:16px;margin:0 0 16px}
+  .bk .bar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;margin:0 0 16px}
+  .bk .bar h2{margin:0}
+  .bk .muted{color:var(--bk-muted)}
+  .bk .note{border:1px solid var(--bk-line);border-left:4px solid var(--accent,#22c55e);border-radius:4px;
+    padding:10px 12px;margin:0 0 16px}
+  .bk .note.warn{border-left-color:#eab308}
+  .bk .note.error{border-left-color:#ef4444}
+  .bk .scroll{overflow-x:auto}
+  .bk table{border-collapse:collapse;width:100%}
+  .bk th,.bk td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--bk-line);vertical-align:middle}
+  .bk thead th{color:var(--bk-muted);font-weight:500;font-size:13px}
+  .bk label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--bk-muted)}
+  .bk label.check{flex-direction:row;align-items:center;min-height:38px}
+  .bk input:not([type=checkbox]),.bk select{font:inherit;font-size:15px;height:38px;width:100%;padding:0 10px;
+    color:var(--ink,#dce7f3);background:var(--field-bg,#0d1722);border:1px solid var(--field-border,#2a3b4d);border-radius:6px}
+  .bk button,.bk .button{font:inherit;font-size:14px;display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:0 14px;
+    cursor:pointer;text-decoration:none;color:var(--btn-ink,#dce7f3);background:var(--btn-bg,#132435);
+    border:1px solid var(--btn-border,#2f4f6b);border-radius:6px}
+  .bk button.primary{color:var(--btn-primary-ink,#fff);background:var(--btn-primary-bg,#15803d);border-color:transparent}
+  .bk :is(button,a,input,select,.scroll):focus-visible{outline:2px solid var(--accent,#22c55e);outline-offset:2px}
+  .bk .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end}
+  .bk .actions{display:flex;flex-wrap:wrap;gap:8px}
+  .bk .lanes{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px;align-items:start}
+  .bk .lane{border:1px solid var(--bk-line);border-radius:6px;padding:12px}
+  .bk .lane h3{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:15px;margin:0}
+  .bk .lane li{border-top:1px solid var(--bk-line);padding:10px 0 0;margin:10px 0 0}
+  .bk .lane ul{list-style:none;margin:0;padding:0}
+  .bk .lane .actions{margin-top:8px}
+  .bk .name{overflow-wrap:anywhere}
+  .bk .level{display:inline-block;border-radius:4px;padding:2px 8px;font-size:13px;font-weight:600;white-space:nowrap}
+  .bk .green{background:#86efac;color:#052e16}
+  .bk .yellow{background:#fde047;color:#422006}
+  .bk .red{background:#b91c1c;color:#fff}
+  .bk .gray{background:#64748b;color:#fff}
+  .bk .heat{border-collapse:separate;border-spacing:2px}
+  .bk .heat th,.bk .heat td{border:0;padding:0;text-align:center;vertical-align:middle;min-width:34px;height:34px}
+  .bk .heat td{border-radius:4px;font-size:13px;font-weight:600}
+  .bk .heat thead th{font-size:12px;line-height:1.25;padding:2px 0;border-radius:4px}
+  .bk .heat thead th.today{color:var(--ink,#dce7f3);box-shadow:inset 0 0 0 2px var(--accent,#22c55e)}
+  .bk .heat .who{position:sticky;left:0;background:var(--bk-card);text-align:left;padding:0 10px 0 0;
+    min-width:110px;max-width:180px;font-weight:500;overflow-wrap:anywhere}
+  .bk .legend{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 8px}
+  @media(max-width:600px){.bk{padding:12px}.bk section{padding:12px}
+    .bk .stack,.bk .stack tbody,.bk .stack tr,.bk .stack td{display:block}
+    .bk .stack thead{display:none}
+    .bk .stack td{border:0;padding:2px 0}
+    .bk .stack tr{border-top:1px solid var(--bk-line);padding:10px 0}}
+</style>

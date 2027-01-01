@@ -1,0 +1,13 @@
+{# Standalone fallback. Mounted, the pages extend the host's base template instead. #}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Booking{% endblock %}</title>
+<style>html,body{margin:0;background:#060b12;color:#dce7f3;color-scheme:dark}</style>
+</head>
+<body>
+{% block content %}{% endblock %}
+</body>
+</html>

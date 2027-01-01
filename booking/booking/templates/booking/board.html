@@ -1,0 +1,98 @@
+{% extends booking_base %}
+{% from "booking/_macros.html" import csrf, span, actions, overload %}
+{% block title %}Bookings{% endblock %}
+{% block content %}{% include "booking/_style.html" %}
+<div class="bk">
+  <div class="bar">
+    <h1>Bookings</h1>
+    {% if booking_is_admin %}<a class="button" href="{{ url_for('booking.operators') }}">Operators and capacity</a>{% endif %}
+  </div>
+
+  {% if error %}<p class="note error" role="alert">{{ error }}</p>{% endif %}
+  {% if saved %}
+  <p class="note{% if saved.over %} warn{% endif %}" role="status">{{ saved.b.client_name }} is {{ saved.b.status }} for {{ saved.b.operator.name }}, {{ span(saved.b) }}.
+    {% if saved.over %}{{ overload(saved.b, saved.over) }}{% endif %}</p>
+  {% endif %}
+
+  {% if link_id and not handles_all %}<p class="note">No operator is linked to your account. If you are one, give an admin your account ID: <span class="name">{{ link_id }}</span></p>{% endif %}
+
+  {% if not rows %}
+  <section><h2>No operators yet</h2>
+    <p>{% if booking_is_admin %}<a href="{{ url_for('booking.operators') }}">Add the first operator</a> to start booking.{% else %}An admin has to add operators before anything can be booked.{% endif %}</p>
+  </section>
+  {% else %}
+
+  <section>
+    <h2>In flight today</h2>
+    <div class="lanes">
+      {% for r in rows if r.op.active or r.count %}
+      <div class="lane">
+        <h3><span class="name">{{ r.op.name }}{% if r.mine %} (you){% endif %}</span>
+          <span class="level {{ r.level }}">{{ r.count }} of {{ r.op.capacity }}{% if not r.op.active %}, inactive{% endif %}</span></h3>
+        {% if r.in_flight %}<ul>
+          {% for b in r.in_flight %}<li><div class="name">{{ b.client_name }}</div><div class="muted">{{ span(b) }}</div>{{ actions(b, transitions) }}</li>{% endfor %}
+        </ul>{% endif %}
+        {% if not r.count %}<p class="muted">Nothing in flight.</p>
+        {% elif r.count > r.in_flight|length %}<p class="muted">{{ r.count - r.in_flight|length }} not shown to you.</p>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section>
+    <div class="bar">
+      <h2>Load per day</h2>
+      <nav class="actions" aria-label="Dates">
+        <a class="button" href="{{ url_for('booking.board', **{'from': earlier}) }}">Earlier</a>
+        <a class="button" href="{{ url_for('booking.board') }}">Today</a>
+        <a class="button" href="{{ url_for('booking.board', **{'from': later}) }}">Later</a>
+      </nav>
+    </div>
+    <div class="scroll" tabindex="0" role="region" aria-label="Load per day, scrolls sideways">
+      <table class="heat">
+        <thead><tr><th class="who" scope="col">{{ days[0].strftime("%b %Y") }}</th>
+          {% for d in days %}<th scope="col"{% if d == today %} class="today" aria-current="date"{% endif %}>{{ d.strftime("%a")[:2] }}<br>{{ d.day }}{% if d.day == 1 %}<br>{{ d.strftime("%b") }}{% endif %}</th>{% endfor %}
+        </tr></thead>
+        <tbody>
+          {% for r in rows %}<tr><th class="who" scope="row">{{ r.op.name }}{% if r.mine %} (you){% endif %}</th>
+            {% for c in r.cells %}<td class="{{ c.level }}" title="{{ r.op.name }}, {{ c.day }}: {% if r.op.active %}{{ c.load }} of {{ r.op.capacity }}{% else %}unavailable{% endif %}">{% if r.op.active %}{{ c.load }}/{{ r.op.capacity }}{% else %}off{% endif %}</td>{% endfor %}
+          </tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="legend"><span class="level green">below half</span><span class="level yellow">half or more</span><span class="level red">full or over</span><span class="level gray">off: unavailable</span></p>
+    <p class="muted">Confirmed bookings out of the operator's capacity. Requested ones do not count.</p>
+  </section>
+
+  <section>
+    <h2>Other open bookings</h2>
+    {% if not handles_all %}<p class="muted">Only bookings that are yours or that you entered.</p>{% endif %}
+    {% if others %}
+    <table class="stack">
+      <thead><tr><th scope="col">Client</th><th scope="col">Operator</th><th scope="col">Days</th><th scope="col">Status</th><th scope="col">Decide</th></tr></thead>
+      <tbody>
+        {% for o in others %}<tr>
+          <td class="name">{{ o.b.client_name }}</td><td class="name">{{ o.b.operator.name }}</td><td>{{ span(o.b) }}</td>
+          <td>{{ o.b.status }}{% if o.b.end_date < today %}, past its last day{% endif %}{% if o.over %}<div class="muted">{{ overload(o.b, o.over) }}</div>{% endif %}</td>
+          <td>{{ actions(o.b, transitions) }}</td>
+        </tr>{% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">None.</p>{% endif %}
+  </section>
+
+  <section>
+    <h2>New booking</h2>
+    <form method="post" action="{{ url_for('booking.create_booking') }}" class="fields">{{ csrf() }}
+      <label>Client <input name="client_name" value="{{ form.client_name or '' }}" maxlength="{{ max_name }}" required autocomplete="off"></label>
+      <label>Operator <select name="operator_id" required><option value="">Pick one</option>
+        {% for r in rows if r.op.active %}<option value="{{ r.op.id }}"{% if form.operator_id == r.op.id|string %} selected{% endif %}>{{ r.op.name }}</option>{% endfor %}</select></label>
+      <label>First day <input type="date" name="start_date" value="{{ form.start_date or '' }}" required></label>
+      <label>Last day <input type="date" name="end_date" value="{{ form.end_date or '' }}" required></label>
+      <label>Status <select name="status">{% for s in statuses %}<option{% if form.status == s %} selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+      <button class="primary">Save booking</button>
+    </form>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
