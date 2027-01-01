@@ -211,7 +211,7 @@ Registrar-owned), unlike `engagement_id` which stays a soft ref to core.
 
 Unchanged from today's Registrar rules, reused, not rebuilt:
 
-- **Tenancy:** a transient server is bound to an `engagement_id`; every new action (provision, connect,
+- **Tenancy:** a transient server is linked to one or more engagements; every new action (provision, connect,
   firewall edit, DNS swap, IP rotation) resolves visibility through `host_visible_engagement_ids()` /
   `host_can_operate_on()`. The guac tunnel refuses a server outside the principal's visible set before
   it ever touches guacd. Static org infra stays admin-only. Standalone stays single local admin.
