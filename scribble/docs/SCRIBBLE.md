@@ -659,6 +659,19 @@ Fail-closed specifics: a mounted host that exposes no `can_view_client` gets a r
 to a local rule. Standalone Scribble (no host bundle) has no authorization model at all and enforces
 nothing — that is the one permissive path, and it cannot occur inside lotek.
 
+**A browser write needs write access, also on the shared libraries.** The gate above refuses a read-only
+user's write (403) on every route with a Report Board or one of its children in the URL. Routes without
+one check for themselves: the vuln templates, the vuln-map, assessment types, checklist templates, the
+cover-logo and section-preset libraries, and the evidence upload. Operators may edit the shared libraries.
+Only administrators may change report Themes. A new JSON route of this kind calls
+`authz.deny_without_write` first, and `tests/test_shared_library_write_authz.py` turns red when it does not.
+
+**A cover logo belongs to a client.** It takes the client of the report it is uploaded for, and only
+people who may see that client can see it in the picker, open its image, or pick it for a report. A report
+that already uses it still shows it. Logos from before this rule got the client of the reports that used
+them, when that was exactly one client. The others are hidden from the picker, not deleted: upload them
+again on a report of their client.
+
 **A route that moves data between two tenancy domains checks both ends.** `promote-job` spans the
 source job (host-decided) and the destination Report Board (`can_view_engagement`). Until 2026-08-12 it
 checked only the source, which meant a `write` token could pour its own scan results into any client's

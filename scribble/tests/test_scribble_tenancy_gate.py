@@ -154,11 +154,11 @@ _NON_SCOPED_ENDPOINTS = frozenset(
         # themes_api.py. `upload_report_logo` additionally authorizes a BODY-supplied engagement via a
         # direct `can_view_engagement` call (the same body-scoped pattern as create_artifact /
         # templating_preview above) before touching its cover; the rest mutate an ORG-WIDE library
-        # (cover-logo library, section presets) or install-wide settings and gate on `host_can_write()`.
+        # (section presets) or install-wide settings and gate on `host_can_write()`.
         # A non-admin/viewer refusal on each mutating one is proven in `tests/test_report_authz_selfgate.py`.
-        # The GET logo routes serve org-wide branding images (no client/engagement data), session-gated.
+        # `report_logo_raw` asks the host about the logo's own client: `tests/test_report_logo_tenancy.py`.
         "scribble.upload_report_logo",         # body-scoped: host_can_write + can_view_engagement(body eng)
-        "scribble.report_logo_raw",            # GET: serve an org-wide library logo (raster-only, nosniff)
+        "scribble.report_logo_raw",            # GET: self-gated on the logo's client (raster-only, nosniff)
         "scribble.report_logo_default_raw",    # GET: serve the stock default mark
         "scribble.delete_section_preset",      # org-wide section-preset library delete (host_can_write)
         "scribble.save_report_fonts",          # install-wide report fonts (themes_api, admin-gated)
