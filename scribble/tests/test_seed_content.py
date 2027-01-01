@@ -129,10 +129,10 @@ def test_empty_recommendation_yields_empty_doc_not_stray_header(session_factory)
 
 
 def test_seeded_template_count(session_factory):
-    # 44 FACTION default + 20 lotek AD/network + 260 curated entries. The suite file has 263
+    # 44 FACTION default + 21 lotek AD/network/web + 260 curated entries. The suite file has 263
     # records; 3 share a name with an existing entry and are idempotently skipped. See test_curated_library.
     with session_factory() as db:
-        assert db.query(VulnerabilityTemplate).count() == 324
+        assert db.query(VulnerabilityTemplate).count() == 325
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +171,7 @@ _EXPECTED_LOTEK_SEVERITY: dict[str, Severity] = {
     "Kubernetes Security Misconfiguration": Severity.medium,          # SeverityId 3
     "Exposed Network Service": Severity.low,                          # SeverityId 2
     "Server-Side Template Injection (SSTI)": Severity.high,            # severity = "high"
+    "Web Application Firewall Detected": Severity.info,                # severity = "info"
 }
 
 
