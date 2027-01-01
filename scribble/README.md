@@ -2,8 +2,9 @@
 
 A pentest **vulnerability-template library + reporting engine** — a Python re-imagining of OWASP
 FACTION's write-up library and report generation. It mounts into lotek at `/scribble` and turns scan
-output and hand-authored findings into a client deliverable (self-contained HTML, an HTML+artifacts zip,
-or an editable `.docx`).
+output and hand-authored findings into a client deliverable. Exports as self-contained HTML, an
+HTML-and-artifacts ZIP, an editable DOCX, or a PDF when the converter is available. CSV and JSON are
+available for structured export.
 
 - **Vuln template library** — reusable write-ups with `{{VARIABLE}}` placeholders; 63 seeded on first boot.
 - **Report boards** — per-engagement, two-level drag tree (assessment-type groups → findings); board
@@ -12,7 +13,9 @@ or an editable `.docx`).
   (screenshots/text/files) per finding with caption, include/exclude and ordering.
 - **Machine API** — nine PAT/Bearer routes under `/scribble/machine` so an agent can create engagements,
   promote a whole scan job, upload evidence and drive the vuln map.
-- **Two deliverables from one context** — HTML (print-to-PDF) and `.docx`.
+- **Deliverables from one context** — Exports a client deliverable as self-contained HTML, an
+  HTML-and-artifacts ZIP, an editable DOCX, or a PDF when the converter is available. CSV and JSON are
+  available for structured export.
 
 ## Operator documentation
 
