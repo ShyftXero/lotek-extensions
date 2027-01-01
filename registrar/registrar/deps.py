@@ -96,6 +96,16 @@ def current_actor_is_admin() -> bool:
         return False
 
 
+def current_actor_is_authenticated() -> bool:
+    """True when the host names a user for this request. Mounted: the actor must resolve to a host user
+    id, so a missing, raising or unusable actor is False. Standalone (no host hooks at all): True, the
+    single local user. A mounted host without the ``current_actor`` hook is False (fail closed)."""
+    extras = _extras()
+    if extras.get("current_actor") is None:
+        return not extras
+    return current_actor_id() is not None
+
+
 def host_can_write() -> bool:
     """Per the optional ``extras['can_write']`` hook; absent/raising -> True (standalone always writable).
     Only drives a UI nudge — the host role gate is the real enforcement, so failing open opens no hole."""

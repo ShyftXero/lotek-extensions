@@ -8,7 +8,8 @@ shell. Two layers:
   fail-closed principal. No shell is reachable without a resolvable actor.
 * MOUNTED-INTEGRATION — with flask-sock registered, an actorless WS upgrade to
   ``/registrar/ws/ssh/<id>`` is CLOSED and never reaches guacd (never yields a shell), for both a
-  bound and an unbound server.
+  bound and an unbound server. The same harness covers the handler's own user check and the
+  cross-tenant refusal (issue #461).
 
 A true end-to-end socket upgrade cannot be driven in-process: flask-sock registers ``websocket=True``
 rules and hijacks the raw socket, neither of which the Werkzeug test client provides. So the
@@ -21,13 +22,15 @@ allows, strengthened to exercise the actual handler up to the shell boundary.
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from registrar.access import AccessDenied, resolve_server
 from registrar.deps import current_actor_is_admin, host_visible_engagement_ids
 from registrar.enums import ServerKind
-from registrar.models import Server
+from registrar.models import AuditRecord, Server
 
 # ── (a) UNIT: the access gate denies every server for an actorless principal ──────────────────────────
 
@@ -92,7 +95,7 @@ class _FakeWS:
 
 class _GuacdTripwire:
     def __init__(self, *a, **k):
-        raise AssertionError("the gate opened a guacd shell for an actorless principal")
+        raise AssertionError("the gate opened a guacd shell for a refused caller")
 
 
 def _ws_rule(app):
@@ -111,48 +114,111 @@ def test_ws_ssh_route_registers_only_when_flask_sock_is_installed(app):
     assert rule.websocket is True
 
 
-@pytest.mark.parametrize("bound", [True, False])
-def test_actorless_ws_upgrade_is_closed_and_never_reaches_a_shell(
-    app, session_factory, hooks, monkeypatch, bound,
-):
-    """An actorless WS upgrade to ``/registrar/ws/ssh/<id>`` CLOSES and never opens a shell, for BOTH an
-    engagement-bound and an unbound/static server. The real flask-sock wrapper + the real ``ssh_ws``
-    handler run; only the hijacked socket is faked, and ``GuacdSocket`` is a tripwire that fails the
-    test if the handler ever tries to reach guacd."""
-    pytest.importorskip("flask_sock")
-    import flask_sock
-
+@pytest.fixture
+def open_ws(app, monkeypatch):
+    """Drive one upgrade to ``/registrar/ws/ssh/<id>`` and return the fake socket. The real flask-sock
+    wrapper and the real ``ssh_ws`` handler run. ``guacd`` replaces ``GuacdSocket``: by default a
+    tripwire that fails the test when the handler tries to open a shell."""
+    flask_sock = pytest.importorskip("flask_sock")
     rule = _ws_rule(app)
     assert rule is not None
-    view = app.view_functions[rule.endpoint]
 
-    # Host resolves NO actor (hook present, returns None) and an EMPTY visible set -> fail closed.
-    hooks["actor"] = None
-    hooks["visible_engagement_ids"] = frozenset()
+    def _open(server_id, *, guacd=_GuacdTripwire):
+        fake_ws = _FakeWS()
+        # The flask-sock wrapper constructs its ws via ``flask_sock.Server(request.environ, ...)``.
+        monkeypatch.setattr(flask_sock, "Server", lambda environ, **kw: fake_ws)
+        monkeypatch.setattr("registrar.tunnel.GuacdSocket", guacd)
+        with app.test_request_context(f"/registrar/ws/ssh/{server_id}"):
+            app.view_functions[rule.endpoint](server_id=server_id)
+        return fake_ws
 
+    return _open
+
+
+def _add_server(session_factory, *, engagement_id):
+    kind = ServerKind.static if engagement_id is None else ServerKind.transient
     with session_factory() as db:
-        if bound:
-            server = Server(kind=ServerKind.transient, name="bound",
-                            engagement_id=uuid.uuid4(), ip="203.0.113.10")
-        else:
-            server = Server(kind=ServerKind.static, name="floating",
-                            engagement_id=None, ip="203.0.113.11")
+        server = Server(kind=kind, name="box", engagement_id=engagement_id, ip="203.0.113.10")
         db.add(server)
         db.commit()
-        server_id = server.id
+        return server.id
 
-    fake_ws = _FakeWS()
-    # The flask-sock wrapper constructs its ws via ``flask_sock.Server(request.environ, ...)``.
-    monkeypatch.setattr(flask_sock, "Server", lambda environ, **kw: fake_ws)
-    # If the gate let the connection through it would open a guacd shell here — make that fail loudly.
-    monkeypatch.setattr("registrar.tunnel.GuacdSocket", _GuacdTripwire)
 
-    ws_path = f"/registrar/ws/ssh/{server_id}"
-    with app.test_request_context(ws_path):
-        view(server_id=server_id)  # real flask-sock wrapper -> real ssh_ws handler
+def _connect_audits(session_factory):
+    with session_factory() as db:
+        return db.scalars(select(AuditRecord).where(AuditRecord.verb == "connect")).all()
 
-    # The deny path: the socket was closed, the handler never entered the bridge loop (no receive),
-    # and no bytes (shell frames or a "guacd unreachable" notice) were ever sent.
+
+def _assert_refused(fake_ws, session_factory):
+    """Closed, never in the bridge loop, no byte sent, and no ``connect`` recorded."""
     assert fake_ws.closed is True
     assert fake_ws.received == 0
     assert fake_ws.sent == []
+    assert _connect_audits(session_factory) == []
+
+
+def _guacd_down(*a, **k):
+    """Stands in for ``GuacdSocket`` on the allow path: the handler passed the gate and dialled guacd."""
+    raise OSError("guacd is down")
+
+
+def _assert_reached_guacd(fake_ws, session_factory):
+    assert fake_ws.sent == ["guacd unreachable"]
+    assert len(_connect_audits(session_factory)) == 1
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_actorless_ws_upgrade_is_closed_and_never_reaches_a_shell(
+    open_ws, session_factory, hooks, bound,
+):
+    """An anonymous upgrade is closed for an engagement-bound and for an unbound/static server."""
+    hooks["actor"] = None
+    hooks["visible_engagement_ids"] = frozenset()
+    server_id = _add_server(session_factory, engagement_id=uuid.uuid4() if bound else None)
+
+    _assert_refused(open_ws(server_id), session_factory)
+
+
+def _raise():
+    raise RuntimeError("host hook failed")
+
+
+@pytest.mark.parametrize("current_actor", [
+    pytest.param(lambda: None, id="anonymous"),
+    pytest.param(_raise, id="raising-hook"),
+    pytest.param(lambda: SimpleNamespace(id=None, username="ghost"), id="actor-without-id"),
+    pytest.param(None, id="mounted-without-the-hook"),
+])
+@pytest.mark.parametrize("scope", ["everything", "this-engagement"])
+def test_ws_refuses_an_unauthenticated_caller_whatever_the_host_scope_says(
+    app, open_ws, session_factory, hooks, current_actor, scope,
+):
+    """#461: the socket checks for a user itself. Here the host's scope hook is WRONG and would let the
+    caller in (``None`` is the see-everything sentinel), so only the explicit check can refuse."""
+    engagement_id = uuid.uuid4()
+    app.extensions["registrar"].extras["current_actor"] = current_actor
+    hooks["visible_engagement_ids"] = None if scope == "everything" else frozenset({engagement_id})
+    server_id = _add_server(session_factory, engagement_id=engagement_id)
+
+    _assert_refused(open_ws(server_id), session_factory)
+
+
+def test_ws_operator_reaches_only_servers_of_their_own_engagement(open_ws, session_factory, hooks):
+    """#461: an operator of engagement A cannot open the socket for a server in engagement B. The same
+    operator does reach guacd for a server in A, so the refusal is about tenancy."""
+    engagement_a, engagement_b = uuid.uuid4(), uuid.uuid4()
+    hooks["actor"].role.value = "operator"
+    hooks["visible_engagement_ids"] = frozenset({engagement_a})
+    server_a = _add_server(session_factory, engagement_id=engagement_a)
+    server_b = _add_server(session_factory, engagement_id=engagement_b)
+
+    _assert_refused(open_ws(server_b), session_factory)
+    _assert_reached_guacd(open_ws(server_a, guacd=_guacd_down), session_factory)
+
+
+def test_ws_still_opens_standalone(app, open_ws, session_factory):
+    """Standalone has no host hooks and one local user, so the explicit check must not lock it out."""
+    app.extensions["registrar"].extras.clear()
+    server_id = _add_server(session_factory, engagement_id=uuid.uuid4())
+
+    _assert_reached_guacd(open_ws(server_id, guacd=_guacd_down), session_factory)
