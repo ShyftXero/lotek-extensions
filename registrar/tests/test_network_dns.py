@@ -616,6 +616,11 @@ def test_rotating_an_untracked_node_without_records_adds_no_server(session_facto
         assert db.scalars(select(Server)).all() == []
 
 
+def _left_behind(ref, record, address):
+    return (f"rotation of {ref} left the A record {record} on its old address {address}: the domain is "
+            "checked out to another engagement")
+
+
 @pytest.mark.parametrize("tracked", [True, False])
 def test_an_org_level_node_reports_the_engagement_record_it_leaves(session_factory, droplet, caplog, tracked):
     with session_factory() as db:
@@ -624,7 +629,7 @@ def test_an_org_level_node_reports_the_engagement_record_it_leaves(session_facto
         _record(db, _domain(db), value="198.51.100.1")
         res = _run(db, is_admin=True, **_ROTATE_42)
         assert (res.detail["repoint_staged"], res.detail["repoint_skipped"]) == ([], 1)
-        assert "www.example.com" in caplog.text
+        assert caplog.messages == [_left_behind("42", "www.example.com", "198.51.100.1")]
 
 
 def test_the_page_says_a_record_was_left_without_naming_it(client, hooks, session_factory, caplog):
@@ -639,7 +644,7 @@ def test_the_page_says_a_record_was_left_without_naming_it(client, hooks, sessio
     assert ("1 DNS record still holds the old address and got no repoint. Ask an admin to repoint it: "
             "the server log names it.") in page
     assert "foreign.example" not in page
-    assert "www.foreign.example" in caplog.text
+    assert caplog.messages == [_left_behind("null-a", "www.foreign.example", "203.0.113.10")]
 
 
 # ── the DNS driver reads the host's token ────────────────────────────────────────────────────────────

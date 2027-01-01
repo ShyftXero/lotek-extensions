@@ -123,8 +123,9 @@ def action():
             result = execute_direct(db, verb=verb, provider=provider, args=args,
                                     actor=getattr(actor, "username", None), is_admin=_is_admin(actor),
                                     host_audit=host_audit())
-        except ApprovalDenied as e:
-            return jsonify({"error": "forbidden", "detail": str(e)}), 403
+        except ApprovalDenied:
+            return jsonify({"error": "forbidden",
+                            "detail": "reading a provider account requires an admin"}), 403
         except ConfirmationRequired:
             return jsonify({"error": "conflict", "detail": "confirmation required"}), 409
         except ValueError as e:

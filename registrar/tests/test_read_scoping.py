@@ -219,6 +219,17 @@ def test_a_provider_account_read_is_refused_to_a_non_admin(client, hooks, provid
     assert provider_reads == []
 
 
+def test_a_token_is_refused_with_a_fixed_sentence(client, hooks, monkeypatch):
+    """The exception's own text never reaches a token holder."""
+    def deny(*a, **k):
+        raise service.ApprovalDenied("internal detail")
+
+    monkeypatch.setattr("registrar.api_pat.execute_direct", deny)
+    res = _direct_read(client, hooks, "/registrar/machine/action", "operator", "list_nodes", "digitalocean")
+    assert res.status_code == 403
+    assert res.get_json() == {"error": "forbidden", "detail": "reading a provider account requires an admin"}
+
+
 @ACTION_ROUTES
 @DIRECT_READS
 def test_an_admin_still_reads_the_provider_account(client, hooks, provider_reads, route, verb):
