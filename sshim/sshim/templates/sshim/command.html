@@ -1,5 +1,7 @@
 {% extends sshim_base %}
 {% block title %}sshim: saved command{% endblock %}
+{% block content %}{% include "sshim/_style.html" %}
+{# Macros stand inside the block: at the top level, a name that the host base sets would replace them. #}
 {% macro who(id) %}{{ 'you' if id == me else (id or 'the local user') }}{% endmacro %}
 {# One version of the record: the text as it was generated, next to the inputs it came from. #}
 {% macro version(v) %}
@@ -19,7 +21,6 @@
   </div>
 </div>
 {% endmacro %}
-{% block content %}{% include "sshim/_style.html" %}
 <div class="sshim">
   <div class="toolbar">
     <a class="btn btn-ghost" href="{{ url_for('sshim.commands') }}">← saved commands</a>

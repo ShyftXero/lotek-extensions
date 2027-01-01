@@ -22,6 +22,7 @@ Read that file first. Do not copy it here.
 
 - An extension reaches lotek only through the injected host contract. Do not import lotek or another extension.
 - `kit/` is a shared contract library, not an extension. It has no `lotek-extension.toml` and no `register()`.
+- A page extends lotek's `base.html` when mounted. Define a macro inside the block that uses it: a name that `base.html` sets at its top level (such as `who`) replaces a top-level macro. Test each page with such a host base.
 - Keep a core reference column as `SoftHostId`, never as `Integer` or `String`. Postgres refuses the cast.
 - Do not install an extension as editable in lotek. An editable install skips the wheel build, so discovery skips the extension.
 - Stage explicit paths. Do not use `git add -A`.

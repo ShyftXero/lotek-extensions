@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from flask import Flask
+from jinja2 import ChoiceLoader, DictLoader
 from sqlalchemy import create_engine, func, select
 
 import sshim
@@ -46,7 +47,7 @@ def env(tmp_path):
         with cfg.session_factory() as db:
             return db.scalar(select(func.count()).select_from(model))
 
-    return SimpleNamespace(client=app.test_client(), actor=actor, acquired=acquired, count=count,
+    return SimpleNamespace(app=app, client=app.test_client(), actor=actor, acquired=acquired, count=count,
                            session_factory=cfg.session_factory)
 
 
@@ -94,6 +95,23 @@ def test_a_record_gives_back_the_exact_text(env):
     assert "&lt;b&gt;&amp;amp; -- ops@dmz.example </pre>" in page, "escaped, and not trimmed"
     assert "dmz.example</dd>" in page and "by you" in page
     assert 'value="dmz.example"' in env.client.get(url + "/edit").text
+
+
+def test_every_page_renders_inside_a_host_base_that_sets_its_own_names(env):
+    """A name set at the top level of lotek's base.html hides a macro of the same name in a page."""
+    env.app.jinja_loader = ChoiceLoader([env.app.jinja_loader, DictLoader({"host.html": (
+        "{% set who = {'login': 'op'} %}{% set _nav = [] %}{% set _running = 0 %}"
+        "HOST {% block content %}{% endblock %}{% block body_extra %}{% endblock %}")})])
+    env.app.extensions["sshim"].base_template = "host.html"
+    url = _save(env)
+    assert env.client.post(url, json=_payload(note="edited")).status_code == 200
+    minted = env.client.post("/sshim/mint", data={"rendezvous_host": "x.example"})
+    assert minted.status_code == 201 and "HOST" in minted.text
+    for path in (url, url + "/edit", "/sshim/commands", "/sshim/build/reverse", "/sshim/build/direct",
+                 "/sshim/mint", "/sshim/profiles", "/sshim/"):
+        page = env.client.get(path)
+        assert page.status_code == 200 and "HOST" in page.text, path
+    assert "replaced by you" in env.client.get(url).text
 
 
 def test_records_are_found_by_client_engagement_and_host(env):

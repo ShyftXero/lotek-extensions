@@ -1,6 +1,8 @@
 {% extends sshim_base %}
 {% set title = 'Reverse / Callback' if transport == 'reverse' else 'Direct' %}
 {% block title %}sshim: {{ title }} builder{% endblock %}
+{% block content %}{% include "sshim/_style.html" %}
+{# Macros stand inside the block: at the top level, a name that the host base sets would replace them. #}
 {% macro field(name, label, default='', placeholder='', type='text', required=false) %}
 <label class="field"><span>{{ label }}{% if required %} <em>required</em>{% endif %}</span>
   <input type="{{ type }}" name="{{ name }}" data-input data-label="{{ label }}" value="{{ inputs.get(name, default) }}"
@@ -8,7 +10,6 @@
   <span class="field-error" id="error-{{ name }}" aria-live="polite"></span>
 </label>
 {% endmacro %}
-{% block content %}{% include "sshim/_style.html" %}
 <div class="sshim">
   <h1>{{ 'Edit saved command' if record else title ~ ' builder' }}</h1>
   <p class="sub mono">built in your browser · starts nothing here or on the target</p>
