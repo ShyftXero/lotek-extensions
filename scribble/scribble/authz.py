@@ -62,7 +62,7 @@ see the two routes' own inline fixes instead):
 
 from __future__ import annotations
 
-from flask import abort, request
+from flask import abort, jsonify, request
 from sqlalchemy import false, or_
 
 from scribble.deps import current_actor, get_config, host_can_write, open_session
@@ -360,6 +360,18 @@ def _gate() -> None:
     # hook.
     if request.method not in _SAFE_METHODS and not host_can_write():
         abort(403)
+
+
+def deny_without_write():
+    """``None`` if the caller may write; otherwise the JSON ``(response, 403)`` to return immediately.
+
+    For a mutating ``api_bp`` route with no engagement id in its URL: ``_gate`` skips those, so a route on
+    a shared library (templates, assessment types, checklist templates) or with a body-supplied
+    engagement must ask by itself, first thing. JSON, because the pages that call these routes parse
+    every answer as JSON and show its ``error``."""
+    if host_can_write():
+        return None
+    return jsonify(ok=False, error="you have read-only access"), 403
 
 
 def register_gate(api_bp, bp) -> None:
