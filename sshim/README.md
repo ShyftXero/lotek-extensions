@@ -17,14 +17,18 @@ exposure this tool warns about; the mint page opens with a blank field.
 
 **One credential model — a fresh identity per pivot:** a generated `ssh_user` (`p` + 8 hex, always a
 leading letter, <=16 chars) plus an 18+ character random password, threaded into both legs. A profile
-may pin a real account instead, and the pin wins. No key generation — `ssh -i` needs a key *file* on the
-borrowed box, which is the residue a throwaway pivot must not leave.
+may pin a real account instead, and the pin wins. sshim generates no key: `ssh -i` needs a key *file* on
+the borrowed box, which is residue.
 
-The password is **stored sealed** (`sshim/secretbox.py`: an HMAC-SHA256 box keyed by a 0600 file in the
+**A core-hosted relay uses a key instead.** The relay refuses passwords. Core returns a user and a one-use
+private key, and both legs run `ssh -i ~/.sshim-<port>.key`. The detail page gives the commands that save
+the key on Linux and Windows. Delete the file when you are done.
+
+The password or key is **stored sealed** (`sshim/secretbox.py`: an HMAC-SHA256 box keyed by a 0600 file in the
 instance dir, never in the DB, never in a log) so its owner can re-fetch it from another borrowed box —
 and **never cleartext in the row**, never on a command line, and **never in a list response**. A
 missing/corrupt key fails closed. ⚠️ A generated identity only exists if something *provisions* it on the
-rendezvous: an sshim relay container does (from `USER_NAME`/`USER_PASSWORD`); an external box needs a
+rendezvous: a core-hosted relay container does; an external box needs a
 pinned real user. sshim never creates accounts.
 
 Phase 2 (lotek#1747) will later let a profile request a lotek-hosted single-use relay through the host
@@ -49,7 +53,7 @@ single future wiring point and Phase 1 never calls it.
 
 ## Security properties (preserved from the proven generator)
 
-- The **password is never on argv** (pasted at the prompt) — so a stored session re-renders to
+- The **secret is never on argv** (a password is pasted at the prompt, a key is named by its path), so a stored session re-renders to
   byte-identical commands, and the secret is stored **sealed** rather than blanked: the owner's re-fetch
   shows it again, the lists never do.
 - `UserKnownHostsFile=/dev/null` (POSIX) / `NUL` (Windows), `StrictHostKeyChecking=accept-new`,
