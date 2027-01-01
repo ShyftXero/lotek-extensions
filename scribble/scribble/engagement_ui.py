@@ -131,6 +131,21 @@ def _acknowledged_or_400(raw) -> bool:
     return acknowledged
 
 
+def _coverage_refusal_page(job, job_id: str, *, finding_ids=()):
+    """The #656 refusal for a form POST from a core job page: why it was refused, and a way to confirm.
+
+    Still a 409 and still nothing written. Its button repeats the refused request with the override, so
+    ``finding_ids`` must carry the operator's selection or the repeat would promote nothing.
+    """
+    return render_template(
+        "scribble/coverage_refusal.html",
+        reason=coverage.refusal_reason(job),
+        modules=coverage.unassessed_modules(job),
+        job_id=job_id,
+        finding_ids=finding_ids,
+    ), coverage.REFUSAL_STATUS
+
+
 def _as_int(value) -> int | None:
     try:
         return int(value)
@@ -331,7 +346,7 @@ def _adopt_job_onto_board(
 
     The refusal is raised as ``coverage.CoverageRefused`` rather than ``abort``-ed here because the two
     callers must render it differently — ``adopt_job`` answers `board.js` with a JSON `error` code it
-    can branch on, while ``adopt_job_by_core`` is a plain form POST that shows the sentence. The rule
+    can branch on, while ``adopt_job_by_core`` is a plain form POST that shows a page. The rule
     stays in one place; only the wording of the answer is the caller's.
 
     The CALLER owns write-gating (``host_can_write``) and resolving/committing ``engagement``; this body
@@ -532,14 +547,14 @@ def register(api_bp, bp) -> None:
             # rolls the fresh board back — commit is last.
             # A coverage refusal (#656) rolls the fresh board back with it, exactly like the 409s above —
             # commit is last. This is a plain form POST from a core job page, not a fetch(), so the
-            # operator reads the sentence; there is no client here to branch on an `error` code.
+            # answer is a page that explains the refusal and offers the override (#447).
             try:
                 _adopt_job_onto_board(
                     db, board, job_id, current_actor(),
                     acknowledged=_acknowledged_or_400(request.form.get("acknowledge_inconclusive")),
                 )
             except coverage.CoverageRefused as exc:
-                abort(409, str(exc))
+                return _coverage_refusal_page(exc.job, exc.job_id)
             db.commit()
             return redirect(url_for("scribble.engagement_board", engagement_id=board.id))
 
@@ -599,7 +614,7 @@ def register(api_bp, bp) -> None:
                 # even for a job that produced findings, so "it has findings" is not proof of coverage.
                 inconclusive = not coverage.may_promote(job)
                 if inconclusive and not acknowledged:
-                    abort(409, coverage.refusal_message(job, job_id))
+                    return _coverage_refusal_page(job, job_id, finding_ids=finding_ids)
                 dtos = findings_ns.list_findings(job_id, actor)
                 try:
                     selected = select_job_findings(dtos, finding_ids)
