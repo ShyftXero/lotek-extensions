@@ -19,7 +19,9 @@ import uuid
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
 
+from sshim import records
 from sshim._version import __version__
+from sshim.builder import render_builder
 from sshim.deps import (
     current_actor_id,
     current_actor_is_admin,
@@ -39,6 +41,7 @@ from sshim.plan import (
     ENCODINGS,
     RENDERERS,
     TOPOLOGIES,
+    TOPOLOGY_LABELS,
     Profile,
     deviation_risks,
     effective_status,
@@ -90,6 +93,7 @@ def _inject_base():
         "sshim_version": __version__,
         "sshim_is_admin": current_actor_is_admin(),
         "sshim_topologies": list(TOPOLOGIES),
+        "sshim_topology_labels": TOPOLOGY_LABELS,
         "sshim_renderers": list(RENDERERS),
         "sshim_encodings": list(ENCODINGS),
     }
@@ -239,6 +243,7 @@ def _mint_defaults(form=None) -> dict:
     if form is None:
         host, port = _split_host_port(default_relay_host())
         return {
+            "profile_id": PRIMARY_PROFILE_ID,
             "topology": "relay_reverse_socks",
             "rendezvous_host": host,
             "rendezvous_port": port,
@@ -254,9 +259,10 @@ def _mint_defaults(form=None) -> dict:
             "operator_renderer": DEFAULT_OPERATOR_RENDERER,
         }
     return {
+        "profile_id": (form.get("profile_id") or "").strip(),
         "topology": (form.get("topology") or "").strip() or "relay_reverse_socks",
         "rendezvous_host": (form.get("rendezvous_host") or "").strip(),
-        "rendezvous_port": _int(form.get("rendezvous_port"), DEFAULT_SSH_PORT),
+        "rendezvous_port": (form.get("rendezvous_port") or "").strip(),
         "rendezvous_user": (form.get("rendezvous_user") or "").strip(),
         "name": (form.get("name") or "").strip(),
         "anchor_host": (form.get("anchor_host") or "").strip(),
@@ -338,7 +344,8 @@ def mint():
         try:
             prof = profile_from_fields(
                 name=form.get("name") or form.get("rendezvous_host") or "pivot",
-                topology=form.get("topology"),
+                # The mint form sends `topology` only when its sshuttle toggle is on.
+                topology=form.get("topology") or "relay_reverse_socks",
                 rendezvous_host=form.get("rendezvous_host"),
                 rendezvous_port=form.get("rendezvous_port") or DEFAULT_SSH_PORT,
                 rendezvous_user=form.get("rendezvous_user"),
@@ -544,6 +551,77 @@ def delete_profile_route(profile_id: uuid.UUID):
         except Denied as exc:
             abort(403, str(exc))
     return redirect(url_for("sshim.profiles"))
+
+
+# ── saved commands: notes an operator keeps, never something lotek runs ─────────
+
+def _load_command_or_404(db, command_id: uuid.UUID, *, lock: bool = False):
+    row = records.load(db, command_id, **_actor_kw(), lock=lock)
+    if row is None:
+        abort(404)
+    return row
+
+
+@bp.get("/commands")
+def commands():
+    filters = {k: (request.args.get(k) or "").strip() for k in ("client", "engagement", "host")}
+    with get_config().session_factory() as db:
+        rows = records.visible(db, **_actor_kw(), **filters)
+        return render_template("sshim/commands.html", commands=rows, filters=filters)
+
+
+@bp.post("/commands")
+def save_command():
+    """The builder's one optional call. It stores the posted text as it is and runs nothing."""
+    _require_write()
+    with get_config().session_factory() as db:
+        try:
+            row = records.create(
+                db, request.get_json(silent=True),
+                owner_id=current_actor_id(), standalone=is_standalone(),
+            )
+        except Invalid as exc:
+            return jsonify(error=str(exc)), 400
+        except Denied as exc:
+            return jsonify(error=str(exc)), 403
+        return jsonify(url=url_for("sshim.command_detail", command_id=row.id)), 201
+
+
+@bp.get("/commands/<uuid:command_id>")
+def command_detail(command_id: uuid.UUID):
+    with get_config().session_factory() as db:
+        row = _load_command_or_404(db, command_id)
+        return render_template("sshim/command.html", row=row, me=current_actor_id())
+
+
+@bp.get("/commands/<uuid:command_id>/edit")
+def edit_command(command_id: uuid.UUID):
+    """The builder, opened on a record's inputs. The browser generates the new text."""
+    with get_config().session_factory() as db:
+        row = _load_command_or_404(db, command_id)
+        return render_builder(
+            row.transport, record=row, save_url=url_for("sshim.update_command", command_id=row.id)
+        )
+
+
+@bp.post("/commands/<uuid:command_id>")
+def update_command(command_id: uuid.UUID):
+    _require_write()
+    with get_config().session_factory() as db:
+        row = _load_command_or_404(db, command_id, lock=True)
+        try:
+            records.update(db, row, request.get_json(silent=True), actor_id=current_actor_id())
+        except Invalid as exc:
+            return jsonify(error=str(exc)), 400
+        return jsonify(url=url_for("sshim.command_detail", command_id=row.id))
+
+
+@bp.post("/commands/<uuid:command_id>/delete")
+def delete_command(command_id: uuid.UUID):
+    _require_write()
+    with get_config().session_factory() as db:
+        records.delete(db, _load_command_or_404(db, command_id))
+    return redirect(url_for("sshim.commands"))
 
 
 def _int(value, default: int) -> int:

@@ -1,0 +1,9 @@
+{# The three modes, in order. Only Relay runs anything on this server. `mode` is relay|reverse|direct. #}
+<nav class="modes" aria-label="Pivot mode">
+  {% for id, name, what, href in [
+      ('relay', 'Relay', 'lotek runs a relay and a session', url_for('sshim.mint_form')),
+      ('reverse', 'Reverse / Callback', 'command builder: the jumpbox calls back to your server', url_for('sshim_builder.build', transport='reverse')),
+      ('direct', 'Direct', 'command builder: you reach the anchor yourself', url_for('sshim_builder.build', transport='direct'))] %}
+  <a href="{{ href }}"{% if id == mode %} aria-current="page"{% endif %}><b>{{ name }}</b><span>{{ what }}</span></a>
+  {% endfor %}
+</nav>

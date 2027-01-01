@@ -1,0 +1,50 @@
+{% extends sshim_base %}
+{% from "sshim/_macros.html" import sortth %}
+{% block title %}sshim: saved commands{% endblock %}
+{% block content %}{% include "sshim/_style.html" %}
+<div class="sshim">
+  <div class="toolbar">
+    <a class="btn btn-ghost" href="{{ url_for('sshim.index') }}">← pivots</a>
+    <h1 style="margin:0">Saved commands</h1>
+  </div>
+  <p class="sub mono">notes about tunnels you run yourself · lotek does not run or watch them</p>
+
+  <form method="get" action="{{ url_for('sshim.commands') }}" class="fields">
+    {% for name, label in [('client', 'Client'), ('engagement', 'Engagement'), ('host', 'Target host')] %}
+    <label class="field">{{ label }} <input type="text" name="{{ name }}" value="{{ filters[name] }}"></label>
+    {% endfor %}
+    <div class="toolbar field-actions">
+      <button class="btn" type="submit">Search</button>
+      {% if filters.values()|select|list %}<a class="btn btn-ghost" href="{{ url_for('sshim.commands') }}">Clear</a>{% endif %}
+    </div>
+  </form>
+
+  {% if commands %}
+  <div class="table-scroll">
+  <table id="commands-table" class="table data-table" data-dt data-dt-page-size="25">
+    <thead><tr>{{ sortth("Client") }}{{ sortth("Engagement") }}{{ sortth("Mode") }}{{ sortth("Target host") }}{{ sortth("Note") }}{{ sortth("Edits", numeric=true) }}{{ sortth("Updated") }}<th></th></tr></thead>
+    <tbody>
+      {% for c in commands %}
+      <tr>
+        <td>{{ c.client or '—' }}</td>
+        <td>{{ c.engagement or '—' }}</td>
+        <td>{{ c.transport }}</td>
+        <td>{{ c.target_host }}</td>
+        <td>{{ c.note|truncate(60) }}</td>
+        <td data-sort-value="{{ c.revisions|length }}">{% if c.revisions %}edited {{ c.revisions|length }} time{{ 's' if c.revisions|length != 1 }}{% else %}—{% endif %}</td>
+        <td data-sort-value="{{ c.updated_at.isoformat() }}">{{ c.updated_at.strftime('%Y-%m-%d %H:%M') }}</td>
+        <td><a href="{{ url_for('sshim.command_detail', command_id=c.id) }}">open →</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% elif filters.values()|select|list %}
+  <p class="note">No saved command matches this search.</p>
+  {% else %}
+  <p class="note">No saved commands yet. Build one with
+    <a href="{{ url_for('sshim_builder.build', transport='reverse') }}">Reverse / Callback</a> or
+    <a href="{{ url_for('sshim_builder.build', transport='direct') }}">Direct</a>, then save it.</p>
+  {% endif %}
+</div>
+{% endblock %}

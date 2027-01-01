@@ -90,7 +90,7 @@ def test_the_core_ref_columns_are_uuid_typed():
     integer` red path. SQLite stores the value silently; assert on the declared type instead."""
     from sqlalchemy import Uuid
 
-    for table in ("sshim_profiles", "sshim_sessions"):
+    for table in ("sshim_profiles", "sshim_sessions", "sshim_saved_commands", "sshim_command_revisions"):
         cols = {c.name: c for c in Base.metadata.tables[table].columns}
         core_refs = [n for n in cols if n.endswith(("_id", "_by"))]
         for name in core_refs:

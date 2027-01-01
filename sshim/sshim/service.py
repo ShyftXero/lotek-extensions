@@ -182,6 +182,8 @@ def profile_from_fields(
 ) -> plan.Profile:
     """Validate raw form/JSON fields into a ``plan.Profile`` dataclass. Raises :class:`Invalid`."""
     topology = (topology or "").strip()
+    if topology == plan.RETIRED_DIRECT:
+        raise Invalid("Direct provisions nothing, so it is not minted. Use the Direct builder.")
     if topology not in plan.TOPOLOGIES:
         raise Invalid(f"topology must be one of {', '.join(plan.TOPOLOGIES)}")
     prof = plan.Profile(
@@ -195,7 +197,7 @@ def profile_from_fields(
         anchor_user=_clean_user(anchor_user),
         cidr=_clean_cidr(cidr),
     )
-    # Topology-specific requirements (rendezvous for A/C, anchor for B/C) — plan owns that rule.
+    # Topology-specific requirements (rendezvous for A/C, anchor for C) — plan owns that rule.
     try:
         plan.render_plan(plan.mint(prof, ttl_minutes=1))
     except ValueError as exc:
@@ -268,10 +270,6 @@ def delete_profile(db, row: models.Profile, *, owner_id, is_admin) -> None:
 
 
 # ── sessions — mint, list, load, kill, regenerate ─────────────────────────────
-
-#: Topologies that dial a rendezvous — the only ones a container can stand in for. In ``direct_socks``
-#: the operator talks to the anchor itself, so there is nothing to host.
-RELAY_TOPOLOGIES = frozenset({"relay_reverse_socks", "relay_sshuttle"})
 
 #: The name this extension declared in its manifest with sharing = "exclusive". Core validates
 #: the name against that declaration, so it is a constant, not a call-site choice.
@@ -453,6 +451,10 @@ def mint_session(
     given and lets the ONE liveness predicate decide."""
     if not standalone and owner_id is None:
         raise Denied("no resolvable identity to own this session")
+    # The state boundary: only a relay gets a session row or a container. Checked here as well as in
+    # profile_from_fields, because this is the function that creates the state.
+    if prof.topology not in plan.TOPOLOGIES:
+        raise Invalid(f"{prof.topology} is not a relay, so there is no session to mint")
     ttl = min(max(1, int(ttl_minutes)), max_ttl)
     # mint + render validates the topology/field combo (raises ValueError -> Invalid).
     sess = plan.mint(prof, ttl_minutes=ttl)
@@ -463,7 +465,7 @@ def mint_session(
     # must already exist there — so the mode is recorded and surfaced rather than implied away.
     relay_state = RELAY_EXTERNAL
     handle: str | None = None
-    if acquire is not None and prof.topology in RELAY_TOPOLOGIES:
+    if acquire is not None:
         # Core owns the relay credential: it creates the container, so it must set USER_NAME/
         # USER_PASSWORD on it. We ADOPT what it returns — a second identity minted here would be
         # provisioned nowhere, which is exactly how this shipped broken the first time.

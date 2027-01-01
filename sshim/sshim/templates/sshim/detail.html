@@ -11,7 +11,7 @@
     <span class="mono">Session lifetime:</span>
     <span class="status-{{ status }} mono"><span class="dot {{ 'dot-active' if status == 'active' else 'dot-dead' }}"></span>{{ status }}</span>
   </div>
-  <p class="sub mono">{{ row.topology }} · rendezvous {{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }} · SOCKS {{ row.socks_port }} · TTL {{ row.ttl_minutes }}min{% if row.kill_at %} · kill at {{ row.kill_at.strftime('%Y-%m-%d %H:%M') }} UTC{% endif %}</p>
+  <p class="sub mono">{{ sshim_topology_labels.get(row.topology, row.topology) }} · rendezvous {{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }} · SOCKS {{ row.socks_port }} · TTL {{ row.ttl_minutes }}min{% if row.kill_at %} · kill at {{ row.kill_at.strftime('%Y-%m-%d %H:%M') }} UTC{% endif %}</p>
 
   <div class="ttlbar"><span id="ttlfill"></span></div>
 

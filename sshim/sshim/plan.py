@@ -18,12 +18,12 @@ A. relay_reverse_socks  — both sides behind NAT, rendezvous is a 3rd-party box
    Remote DNS is FREE: the anchor's ssh client resolves names inside the target
    network (bare -R = remote dynamic forward; OpenSSH >= 7.6).
 
-B. direct_socks          — anchor has a routable address (public IP / tailnet).
-   operator: ssh -N -D <lsocks> <au>@<anchor> -p <aport>
-   OpenSSH resolves LOCALLY here, so this is NOT socks5h remote DNS. Stated, not
-   hidden.
+B. direct_socks          — RETIRED: no longer minted. Direct provisions nothing, so it is a
+   client-side builder now (`static/builder.js`). The renderer stays only to re-render sessions that
+   were minted before, and to reclassify stored rows as saved commands (`sshim.records`).
 
-C. relay_sshuttle        — Linux operator wants full-subnet L3, not per-app SOCKS.
+C. relay_sshuttle        — "Relay" with the sshuttle toggle on.
+   Linux operator wants full-subnet L3, not per-app SOCKS.
    anchor:  ssh -N -R 127.0.0.1:<jump>:127.0.0.1:22 <ru>@<rh> -p <rport>
    operator: sshuttle --dns -e 'ssh -J <ru>@<rh>:<rport>' -r <au>@127.0.0.1:<jump> <cidr>
    Anchor needs Python 3; operator needs sudo. Documented.
@@ -84,7 +84,16 @@ from datetime import datetime, timedelta
 
 # ── data ─────────────────────────────────────────────────────────────────────
 
-TOPOLOGIES = ("relay_reverse_socks", "direct_socks", "relay_sshuttle")
+#: What sshim can mint. Every one dials a rendezvous, so a relay container can stand in for it.
+#: The stored names are a contract: core's telemetry seam receives them. Surfaces show the label.
+TOPOLOGIES = ("relay_reverse_socks", "relay_sshuttle")
+#: Only on rows stored before Direct became a client-side builder. Never minted again.
+RETIRED_DIRECT = "direct_socks"
+TOPOLOGY_LABELS = {
+    "relay_reverse_socks": "Relay",
+    "relay_sshuttle": "Relay + sshuttle",
+    RETIRED_DIRECT: "Direct",
+}
 RENDERERS = ("posix", "ssh_exe", "powershell_encoded", "sshuttle")
 ENCODINGS = ("none", "url", "url_double", "base64")
 _PORT_MIN, _PORT_MAX = 1024, 65535
@@ -211,7 +220,7 @@ _WIN_OPTS = (
 
 
 def _validate(profile: Profile) -> None:
-    if profile.topology not in TOPOLOGIES:
+    if profile.topology not in (*TOPOLOGIES, RETIRED_DIRECT):
         raise ValueError(f"topology must be one of {TOPOLOGIES}, got {profile.topology!r}")
     if profile.topology in ("relay_reverse_socks", "relay_sshuttle") and not profile.rendezvous_host:
         # sshim ships NO rendezvous default: a fixed, well-known inbound port is the one thing this
@@ -273,7 +282,8 @@ def _operator_cmd_a(sess: Session, renderer: str) -> str:
 
 def _operator_cmd_b(sess: Session, renderer: str) -> str:
     p = sess.profile
-    target = f"{anchor_identity(p, sess)}@{p.anchor_host}"
+    user = anchor_identity(p, sess)  # "" only for a reclassified profile that pinned nobody
+    target = f"{user}@{p.anchor_host}" if user else p.anchor_host
     port = f"-p {p.anchor_port}"
     fwd = f"-D {sess.socks_port}"
     # NOTE: -D resolves on the OPERATOR, not the anchor. Not socks5h. Stated.

@@ -110,29 +110,33 @@ def test_the_banner_survives_a_re_fetch_of_the_stored_session(client):
 # ── the mint form's reachability + primary profile ──────────────────────────
 #
 # Two reported defects, both page shape rather than logic:
-#   * picking `direct_socks` reported "requires anchor_host" while the anchor inputs lived inside a
-#     collapsed <details> — an error naming a field the form never showed;
+#   * a topology that needs the anchor reported "requires anchor_host" while the anchor inputs lived
+#     inside a collapsed <details> — an error naming a field the form never showed;
 #   * the primary rendezvous had to be hand-typed even though the lotek host IS an sshd.
 
 
 def test_anchor_fields_are_reachable_without_opening_advanced(client):
-    """The anchor inputs must exist OUTSIDE the Advanced disclosure, in a group the JS can show."""
+    """The anchor inputs must exist OUTSIDE the Advanced disclosure, in a group the toggle can show."""
     html = client.get("/sshim/mint").get_data(as_text=True)
-    anchor_at = html.find('name="anchor_host"')
-    details_at = html.find("<details>")
-    assert anchor_at != -1, "the anchor host field must be on the page"
-    assert -1 < anchor_at < details_at, (
-        "anchor_host must render BEFORE <details> — inside Advanced it is a field the Direct topology "
-        "needs but cannot show"
-    )
-    # the topology-to-fields wiring the JS drives
-    assert 'data-topo="direct_socks relay_sshuttle"' in html
+    group_at = html.find("<div data-shuttle>")
+    assert -1 < group_at < html.find('name="anchor_host"') < html.find("<details>")
 
 
-def test_topology_is_a_visible_choice_not_a_hidden_select(client):
+def test_sshuttle_is_a_toggle_of_relay_and_direct_is_not_minted_here(client):
     html = client.get("/sshim/mint").get_data(as_text=True)
-    assert 'name="topology" value="direct_socks"' in html, "topology must be a radio card"
-    assert "topo-grid" in html
+    assert re.search(r'type="checkbox" name="topology" value="relay_sshuttle"', html)
+    assert "direct_socks" not in html
+    modes = re.findall(r"<b>([^<]+)</b><span>", html)
+    assert modes == ["Relay", "Reverse / Callback", "Direct"], "the modes, in this order"
+    assert re.search(r'href="/sshim/mint" aria-current="page"', html)
+
+
+def test_the_toggle_decides_between_plain_relay_and_sshuttle(client):
+    off = {"rendezvous_host": "vps.example", "rendezvous_port": "22022"}
+    assert "sshuttle --dns" not in client.post("/sshim/mint", data=off).get_data(as_text=True)
+    on = {**off, "topology": "relay_sshuttle", "anchor_host": "pi.example", "cidr": "10.9.0.0/16"}
+    html = client.post("/sshim/mint", data=on).get_data(as_text=True)
+    assert "sshuttle --dns" in html and "10.9.0.0/16" in html
 
 
 def test_the_lotek_host_is_the_primary_profile(client):

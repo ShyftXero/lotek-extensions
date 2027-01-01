@@ -1,0 +1,73 @@
+{% extends sshim_base %}
+{% set title = 'Reverse / Callback' if transport == 'reverse' else 'Direct' %}
+{% block title %}sshim: {{ title }} builder{% endblock %}
+{% macro field(name, label, default='', placeholder='', type='text', required=false) %}
+<label class="field"><span>{{ label }}{% if required %} <em>required</em>{% endif %}</span>
+  <input type="{{ type }}" name="{{ name }}" data-input data-label="{{ label }}" value="{{ inputs.get(name, default) }}"
+         placeholder="{{ placeholder }}" aria-describedby="error-{{ name }}" autocomplete="off" spellcheck="false">
+  <span class="field-error" id="error-{{ name }}" aria-live="polite"></span>
+</label>
+{% endmacro %}
+{% block content %}{% include "sshim/_style.html" %}
+<div class="sshim">
+  <h1>{{ 'Edit saved command' if record else title ~ ' builder' }}</h1>
+  <p class="sub mono">built in your browser · starts nothing here or on the target</p>
+  {% if not record %}{% set mode = transport %}{% include "sshim/_modes.html" %}{% endif %}
+  <noscript><p class="err">The builder needs JavaScript: it makes the commands in your browser.</p></noscript>
+
+  {# No action and a dead native submit: without the script, Enter must not put the fields in a URL. #}
+  <form id="builder" onsubmit="return false" data-transport="{{ transport }}" data-save-url="{{ save_url }}">
+    {% if transport == 'reverse' %}
+    <h2>Server <span class="sub mono">the box the anchor calls</span></h2>
+    <div class="fields">
+      {{ field('server_host', 'Server host', placeholder='ops.example', required=true) }}
+      {{ field('server_port', 'Server SSH port', '22', type='number') }}
+      {{ field('server_user', 'User on the server', placeholder='callback') }}
+      {{ field('publish_port', 'Port to publish on the server', range(20000, 60000)|random, type='number') }}
+    </div>
+    {% endif %}
+    <h2>Anchor <span class="sub mono">{{ 'the jumpbox that calls' if transport == 'reverse' else 'the bastion or DMZ host you reach' }}</span></h2>
+    <div class="fields">
+      {{ field('anchor_host', 'Anchor host', placeholder='jump.example', required=true) }}
+      {{ field('anchor_port', 'Anchor SSH port', '22', type='number') }}
+      {{ field('anchor_user', 'User on the anchor', placeholder='ops') }}
+    </div>
+    <h2>Connection</h2>
+    <div class="fields">
+      {{ field('jumps', 'Jump hosts from the anchor to the server' if transport == 'reverse' else 'Jump hosts on the way', placeholder='user@host:22, user@host2') }}
+      {{ field('key', 'Key file on the anchor' if transport == 'reverse' else 'Key file', placeholder='blank = agent or password') }}
+      {% if transport == 'reverse' %}{{ field('server_key', 'Key file on the server', placeholder='blank = agent or password') }}{% endif %}
+      {{ field('socks_port', 'SOCKS port', '1080', type='number') }}
+      {% if transport == 'direct' %}{{ field('cidr', 'Subnet for sshuttle', placeholder='10.10.5.0/24, blank = SOCKS only') }}{% endif %}
+      {{ field('keepalive', 'Keepalive in seconds, 0 = off', '15', type='number') }}
+    </div>
+    {% if transport == 'reverse' %}
+    <label class="toggle"><input type="checkbox" name="autossh" data-input{{ ' checked' if inputs.autossh }}>
+      <span><b>autossh</b> reconnect the anchor when the link drops</span></label>
+    {% endif %}
+
+    <h2>Commands</h2>
+    <div id="builder-out"></div>
+    <p class="note">The ssh commands accept any host key from the last host and do not store it. A jump host's
+      key is checked and stored in <code>known_hosts</code> as usual. No command contains a password. Your shell
+      history keeps them.</p>
+
+    <h2>{{ 'Save this edit' if record else 'Keep a record' }} <span class="sub mono">{{ 'the old version goes to the history' if record else 'optional' }}</span></h2>
+    <div class="fields">
+      {% for name, label in [('client', 'Client'), ('engagement', 'Engagement')] %}
+      <label class="field">{{ label }}
+        <input type="text" name="{{ name }}" maxlength="120" value="{{ record[name] if record else '' }}"></label>
+      {% endfor %}
+      <label class="field wide">Note
+        <textarea name="note" rows="2" maxlength="2000" placeholder="what this is for">{{ record.note if record else '' }}</textarea></label>
+    </div>
+    <div class="toolbar">
+      <button class="btn btn-lime" type="submit" id="builder-save" disabled>{{ 'Save edit' if record else 'Save command' }}</button>
+      <a class="btn btn-ghost" href="{{ url_for('sshim.command_detail', command_id=record.id) if record else url_for('sshim.commands') }}">{{ 'Cancel' if record else 'Saved commands' }}</a>
+      <span id="builder-message" role="status"></span>
+    </div>
+  </form>
+</div>
+{% include "sshim/_copy.html" %}
+<script src="{{ url_for('sshim_builder.static', filename='builder.js') }}"></script>
+{% endblock %}

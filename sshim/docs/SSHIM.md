@@ -4,13 +4,24 @@ A disposable **SSH-only pivot**: a poor-man's VPN to a target network over `ssh`
 Two machines on hostile networks rendezvous through an SSH relay using only the resident `ssh` client —
 no binary on disk, runs on a borrowed box. When both sides hang up, it's gone. **Not persistent access.**
 
-## How to use it
+## Three modes
+
+| Mode | Changes state here or on the target | Stores | Made by |
+|------|------|------|------|
+| **Relay** | yes: a session, and a relay container when the host provides one | the session, sealed identity | the server |
+| **Relay** with **sshuttle** on | yes, the same | the same | the server |
+| **Reverse / Callback** | no | a record, only if you save it | your browser |
+| **Direct** | no | a record, only if you save it | your browser |
+
+Use Relay when both ends are behind NAT. Use a builder when you own the path and only want the command.
+
+## How to use Relay
 
 1. **Pick a rendezvous.** Phase 1: a 3rd-party box *you* control — a VPS or a tailnet node. **sshim
    ships no rendezvous default**: the mint page opens with a blank host field and no fixed port, and
    minting without one fails with "configure a rendezvous host". (An admin can pre-fill a default via
    the `default_relay_host` setting; it is blank out of the box.)
-2. **Mint a pivot** (`/sshim/mint`). Choose a topology, confirm the rendezvous, set a TTL (optionally a
+2. **Mint a pivot** (`/sshim/mint`). Confirm the rendezvous, turn sshuttle on if you need a subnet, set a TTL (optionally a
    kill date). Every session gets its **own randomly generated SSH identity** — a fresh username and a
    fresh 18+ character password — and both are shown on the response page. Paste the password at the
    `ssh` prompt: it is never put on the command line, where `ps` could read it.
@@ -26,13 +37,43 @@ no binary on disk, runs on a borrowed box. When both sides hang up, it's gone. *
    + port, and the result page names every id that did **not** die. A selection survives filtering and
    paging: hiding a row does not deselect it.
 
-## Topologies
+## The builders: Reverse / Callback and Direct
+
+Type the hosts and the commands appear as you type. Nothing is sent to the server, so an open page keeps
+working when the server does not.
+
+- **Direct** gives one command for your machine: OpenSSH, Windows OpenSSH, or `plink`. Fill in a subnet
+  to get an `sshuttle` command too. `plink` takes one jump host at most.
+- **Reverse / Callback** gives two commands. Run the first on the anchor: it calls your server and
+  publishes the anchor's own sshd on the server's loopback. Run the second on the server: it signs in to
+  the anchor through that port and opens SOCKS on `127.0.0.1:1080`.
+
+Point your tools at `socks5h://`, with the `h`, so that the anchor resolves names. A key file applies to
+the last host only. Jump hosts sign in with your agent or `~/.ssh/config`.
+
+The `ssh` commands do not store the last host's key. A jump host is different: `ssh` checks its key as usual,
+may ask you to confirm it, and stores it in `known_hosts` on the machine that runs the command.
+
+### Saved commands
+
+**Save command** keeps the exact text, the inputs, a client, an engagement and a note. Find it again under
+`/sshim/commands` by client, engagement or target host. Client and engagement are your own labels: they
+give nobody access. You and an admin can see a record, nobody else.
+
+**Edit** opens the builder on the saved inputs. The new text replaces the old one, and the old one goes to
+the record's history. **Delete** removes the record and its history.
+
+A record is a note. lotek does not run it, watch it or know if the tunnel is up.
+
+Direct used to be a topology you could mint. Stored Direct profiles moved to saved commands. Stored Direct
+sessions were copied there, and the sessions age out as before. The machine API refuses `direct_socks`.
+
+## Relay topologies
 
 | | mode | when | DNS |
 |-|------|------|-----|
 | **A** | relay + reverse SOCKS5 | both sides behind NAT | **remote** (anchor resolves) — free |
-| **B** | direct SOCKS | anchor is routable (public IP / tailnet) | local (operator) — *not* remote |
-| **C** | relay + sshuttle | Linux operator wants full-subnet L3 | remote; needs sudo + Python on anchor |
+| **C** | relay, sshuttle on | Linux operator wants full-subnet L3 | remote; needs sudo + Python on anchor |
 
 ## What it is NOT
 
@@ -57,7 +98,7 @@ and unused, so the next slice has one obvious place to land).
 A pivot is safest when its inbound port is random and its credential is a one-use secret. sshim states
 plainly when a configuration departs from that, on **both** the mint page and the session detail:
 
-- the inbound (rendezvous, or anchor for direct mode) port is a fixed, well-known service port — 22, 443
+- the inbound (rendezvous) port is a fixed, well-known service port — 22, 443
   and friends — on a public host; and/or
 - the credentials are static: a reusable password, a saved profile carrying one, or a non-ephemeral key.
 

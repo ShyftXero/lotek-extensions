@@ -141,14 +141,19 @@ def test_without_the_hook_the_plan_is_phase_one(session_factory, tmp_path):
         assert "vps.example" in rendered.anchor["posix"]
 
 
-def test_direct_topology_never_acquires(session_factory, tmp_path):
-    """Direct talks to the anchor itself — nothing for a relay container to host."""
+def test_a_direct_profile_is_refused_before_anything_is_acquired_or_stored(session_factory, tmp_path):
+    """Direct provisions nothing: even a hand-made profile gets no container and no session row."""
+    from sqlalchemy import func, select
+
+    from sshim import models, plan
+
     calls = []
+    direct = plan.Profile(name="t", topology="direct_socks", anchor_host="a.example")
     with session_factory() as db:
-        _mint(db, tmp_path,
-              prof=_prof(topology="direct_socks", rendezvous_host=None, anchor_host="a.example"),
-              acquire=lambda name, **kw: calls.append(name))
+        with pytest.raises(service.Invalid, match="not a relay"):
+            _mint(db, tmp_path, prof=direct, acquire=lambda name, **kw: calls.append(name))
         assert calls == []
+        assert db.scalar(select(func.count()).select_from(models.Session)) == 0
 
 
 # ── teardown ────────────────────────────────────────────────────────────────

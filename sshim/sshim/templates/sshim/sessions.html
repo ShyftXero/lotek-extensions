@@ -9,6 +9,7 @@
   <div class="toolbar">
     <a class="btn btn-lime" href="{{ url_for('sshim.mint_form') }}">+ Mint pivot</a>
     <a class="btn btn-ghost" href="{{ url_for('sshim.profiles') }}">Profiles</a>
+    <a class="btn btn-ghost" href="{{ url_for('sshim.commands') }}">Saved commands</a>
   </div>
 
   {% if not sessions %}
@@ -65,7 +66,7 @@
                      aria-label="Select pivot {{ r.profile_name or r.id }}" />
             </td>
             <td>{{ r.profile_name or '—' }}</td>
-            <td>{{ r.topology }}</td>
+            <td>{{ sshim_topology_labels.get(r.topology, r.topology) }}</td>
             <td class="mono" data-sort-value="{{ rv_key }}">{{ r.rendezvous_host or '—' }}</td>
             <td class="mono">{{ r.ssh_user or '—' }}</td>
             <td data-sort-value="{{ r.socks_port }}">{{ r.socks_port }}</td>

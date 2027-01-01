@@ -33,9 +33,13 @@ single future wiring point and Phase 1 never calls it.
 
 ## What it does
 
-- **Three topologies × four renderers** (`sshim/plan.py`, the folded + pinned generator):
+- **Three modes.** Only Relay changes state on the lotek server or the target.
+  - **Relay** mints a session, and a relay container when the host provides one. Its **sshuttle** toggle
+    routes a subnet instead of one SOCKS port.
+  - **Reverse / Callback** and **Direct** are command builders (`sshim/static/builder.js`). The browser
+    makes the text. The server starts nothing. Saving the text as a record is optional.
+- **Two relay topologies × four renderers** (`sshim/plan.py`, the folded + pinned generator):
   - A `relay_reverse_socks` — both sides behind NAT; remote DNS is free (the anchor resolves names).
-  - B `direct_socks` — anchor is routable; `-D` resolves on the operator (stated, not hidden).
   - C `relay_sshuttle` — Linux operator wants full-subnet L3 (needs sudo + Python on the anchor).
   - Renderers: `posix` ssh, `ssh_exe`, `powershell_encoded`, `sshuttle`; plus a transport **encoding**
     post-transform (None / URL / URL-double / Base64).
@@ -62,6 +66,9 @@ single future wiring point and Phase 1 never calls it.
 - `GET /sshim/` — running pivots · `GET/POST /sshim/mint` (TTL + optional kill date) ·
   `GET /sshim/sessions/<id>` (re-fetch, reveals the owner's identity) ·
   `POST /sshim/sessions/<id>/kill` · `GET/POST /sshim/profiles`.
+- `GET /sshim/build/reverse` · `GET /sshim/build/direct` (`sshim/builder.py`, never opens the database) ·
+  `GET/POST /sshim/commands` (search by `client`, `engagement`, `host`) · `GET/POST /sshim/commands/<id>` ·
+  `GET …/edit` · `POST …/delete` (`sshim/records.py`).
 - CLI: `flask sshim-reap` — force the expiry sweep (cron-friendly).
 - Machine API (PAT): `GET /sshim/machine/sessions`, `GET /sshim/machine/sessions/<id>` (full plan),
   `POST /sshim/machine/sessions`, `POST /sshim/machine/sessions/<id>/kill`. The **list** never
@@ -73,3 +80,7 @@ single future wiring point and Phase 1 never calls it.
 uvx ruff check sshim
 cd sshim && uv run --extra dev pytest -q
 ```
+
+Some tests skip without their tool: `node` (the generated text), `sshd` and `curl`
+(`tests/test_e2e_builder_pivot.py`, a real tunnel on loopback), and Playwright's Chromium
+(`tests/test_e2e_builder_page.py`).
