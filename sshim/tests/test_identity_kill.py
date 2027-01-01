@@ -285,6 +285,23 @@ def test_the_single_session_detail_reveals_it_to_its_owner(client):
     assert detail["plan"]["ssh_user"] == minted["ssh_user"]
 
 
+def test_the_machine_api_returns_a_relay_key_on_mint_and_detail_but_never_in_the_list(client, monkeypatch):
+    from sshim import api_pat
+
+    monkeypatch.setattr(api_pat, "exclusive_container_acquire", lambda: lambda **kw: {
+        "handle_id": "h", "host": "relay.internal", "port": 22022, "ssh_user": "p-core",
+        "ssh_private_key": "fake-relay-key", "ssh_password": "unused-password",
+    })
+    minted = _mint_through_api(client)
+    assert minted["ssh_private_key"] == "fake-relay-key\n" and minted["ssh_password"] is None
+    detail = client.get(f"/sshim/machine/sessions/{minted['session']['id']}").get_json()["plan"]
+    assert detail["ssh_private_key"] == "fake-relay-key\n" and detail["ssh_password"] is None
+    assert detail["secret_available"] is True and detail["key_file"] == "~/.sshim-22022.key"
+    listing = client.get("/sshim/machine/sessions").get_data(as_text=True)
+    assert "fake-relay-key" not in listing and "ssh_private_key" not in listing
+    assert "unused-password" not in str(minted) + str(detail) + listing
+
+
 def test_the_cli_forces_a_reap(tmp_path):
     app = Flask(__name__)
     engine = create_engine("sqlite:///:memory:")

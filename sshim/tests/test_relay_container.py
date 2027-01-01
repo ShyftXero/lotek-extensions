@@ -1,9 +1,9 @@
 """The container seam: a mint rides a core-hosted single-use relay when the host offers one.
 
-WHY THIS FILE EXISTS, AND WHY IT IS WRITTEN THIS WAY. sshim generates a random ssh_user/ssh_password per
-pivot. That identity only EXISTS if something provisions it, and an external sshd cannot — an operator's
-box has whatever accounts it has. The relay container is what makes the random credential real
-(lotek-pivot-sshd reads USER_NAME/USER_PASSWORD).
+WHY THIS FILE EXISTS, AND WHY IT IS WRITTEN THIS WAY. A pivot's login
+only EXISTS if something provisions it, and an external sshd cannot: an operator's box has whatever
+accounts it has. Core provisions the relay container with a user and a one-use key, and the image
+(lotek-pivot-sshd) refuses passwords.
 
 The first version of this wiring was WRONG IN A WAY STUB TESTS COULD NOT SEE, so the tests below are
 deliberately shaped around those failures:
@@ -20,10 +20,19 @@ Only ``None`` (no docker on this host) degrades to Phase 1.
 """
 from __future__ import annotations
 
+import base64
+import shlex
+from html import unescape
+
 import pytest
 
 from sshim import blueprint as BP
 from sshim import plan, service
+
+#: Not a key: several lines and about the length of what core returns. The marker on its first line is
+#: what the leak checks below look for.
+KEY_MARKER = "fake-relay-key"
+RELAY_KEY = KEY_MARKER + "\n" + ("x" * 70 + "\n") * 5 + "x" * 40 + "\n"
 
 
 def _prof(**kw) -> plan.Profile:
@@ -46,7 +55,8 @@ def _handle(**over):
         "host": "relay.internal",
         "port": 22022,
         "ssh_user": "p-core33",
-        "ssh_password": "core-generated-secret-value",
+        "ssh_private_key": RELAY_KEY,
+        "ssh_password": "core-generated-secret-value",  # core still sends it; sshim must not use it
     }
     d.update(over)
     return d
@@ -94,7 +104,7 @@ def test_the_plan_adopts_core_credential_not_our_own(session_factory, tmp_path):
     with session_factory() as db:
         row, secret = _mint(db, tmp_path, acquire=lambda name, **kw: _handle())
         assert row.ssh_user == "p-core33", "the stored user must be core's, not ours"
-        assert secret == "core-generated-secret-value", "the mint must return core's password"
+        assert secret == RELAY_KEY, "the mint must return core's private key, final newline included"
         anchor = service.plan_for(row, secret_key_path=tmp_path / "seal.key").anchor["posix"]
         assert "p-core33@" in anchor, "the rendered command must dial as the provisioned user"
 
@@ -103,6 +113,98 @@ def test_the_handle_is_recorded_for_release(session_factory, tmp_path):
     with session_factory() as db:
         row, _ = _mint(db, tmp_path, acquire=lambda name, **kw: _handle())
         assert service.relay_handle(row.params) == "h-1"
+
+
+# ── the key: how both legs log in ───────────────────────────────────────────
+
+
+def _plain(cmd: str) -> str:
+    """The command as ssh gets it: `powershell -EncodedCommand` is decoded first."""
+    if "-EncodedCommand " not in cmd:
+        return cmd
+    return base64.b64decode(cmd.split("-EncodedCommand ")[1].split()[0]).decode("utf-16-le")
+
+
+@pytest.mark.parametrize("topology", ["relay_reverse_socks", "relay_sshuttle"])
+def test_every_leg_uses_the_key_file_and_carries_no_secret(session_factory, tmp_path, topology):
+    with session_factory() as db:
+        row, _ = _mint(db, tmp_path, prof=_prof(topology=topology, anchor_host="a.example"),
+                       acquire=lambda name, **kw: _handle())
+        rendered = service.plan_for(row, secret_key_path=tmp_path / "seal.key")
+    cmds = [_plain(c) for c in [*rendered.anchor.values(), *rendered.operator.values()]]
+    assert len(cmds) == (6 if topology == "relay_reverse_socks" else 4)
+    for cmd in cmds:
+        assert "-i ~/.sshim-22022.key -o IdentitiesOnly=yes" in cmd
+        assert KEY_MARKER not in cmd and "core-generated-secret-value" not in cmd
+    assert any("~/.sshim-22022.key (mode 0600)" in n for n in rendered.notes)
+
+
+def test_the_sshuttle_jump_hands_the_key_to_the_jump_itself(session_factory, tmp_path):
+    """`ssh -J` applies `-i` to the last hop only, so the jump must be a ProxyCommand. sshuttle splits
+    its `-e` value the way shlex does."""
+    with session_factory() as db:
+        row, _ = _mint(db, tmp_path, prof=_prof(topology="relay_sshuttle", anchor_host="a.example"),
+                       acquire=lambda name, **kw: _handle())
+        cmd = service.plan_for(row, secret_key_path=tmp_path / "seal.key").operator["sshuttle"]
+    argv = shlex.split(cmd, comments=True)
+    ssh = shlex.split(argv[argv.index("-e") + 1])
+    assert ssh[:2] == ["ssh", "-o"] and len(ssh) == 3 and " -J " not in cmd
+    assert ssh[2].startswith("ProxyCommand=ssh ") and "-i ~/.sshim-22022.key" in ssh[2]
+    assert ssh[2].endswith("-W %h:%p -- p-core33@relay.internal")
+
+
+def test_the_key_is_sealed_at_rest_and_no_password_is_kept(session_factory, tmp_path):
+    with session_factory() as db:
+        row, _ = _mint(db, tmp_path, acquire=lambda name, **kw: _handle())
+        assert row.ssh_password is None
+        assert row.ssh_private_key and KEY_MARKER not in row.ssh_private_key
+        sess = service.plan_for(row, secret_key_path=tmp_path / "seal.key").session
+        assert sess.ssh_private_key == RELAY_KEY and sess.ssh_password == ""
+        assert KEY_MARKER not in repr(sess)
+        assert "ssh_private_key" not in service.session_to_dict(row)
+
+
+def test_an_unreadable_sealing_key_hides_the_secret_but_not_the_key_option(session_factory, tmp_path):
+    with session_factory() as db:
+        row, _ = _mint(db, tmp_path, acquire=lambda name, **kw: _handle())
+        good = service.plan_for(row, secret_key_path=tmp_path / "seal.key")
+        blind = service.plan_for(row, secret_key_path=tmp_path / "missing.key")
+    assert blind.anchor == good.anchor and blind.operator == good.operator
+    payload = service.plan_to_dict(blind)
+    assert payload["secret_available"] is False and payload["ssh_private_key"] is None
+    assert payload["key_file"] == "~/.sshim-22022.key"
+
+
+@pytest.mark.parametrize("value", [None, "", "  \n"])
+def test_a_relay_without_a_key_aborts_instead_of_using_the_password(session_factory, tmp_path, value):
+    with session_factory() as db:
+        with pytest.raises(service.Invalid, match="no private key"):
+            _mint(db, tmp_path, acquire=lambda name, **kw: _handle(ssh_private_key=value))
+
+
+def test_a_password_pivot_gets_no_key_option(session_factory, tmp_path):
+    with session_factory() as db:
+        row, secret = _mint(db, tmp_path, acquire=None)
+        rendered = service.plan_for(row, secret_key_path=tmp_path / "seal.key")
+    payload = service.plan_to_dict(rendered)
+    assert row.ssh_private_key is None
+    assert payload["ssh_password"] == secret
+    assert payload["ssh_private_key"] is None and payload["key_file"] is None
+    assert all(" -i " not in c for c in [*rendered.anchor.values(), *rendered.operator.values()])
+
+
+def test_an_existing_table_gains_the_key_column():
+    """An installed sshim has the table already: the additive migration must add the column."""
+    from sqlalchemy import create_engine, inspect, text
+
+    from sshim.db import create_all
+
+    engine = create_engine("sqlite:///:memory:")
+    create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE sshim_sessions DROP COLUMN ssh_private_key"))
+    create_all(engine)
+    assert "ssh_private_key" in {c["name"] for c in inspect(engine).get_columns("sshim_sessions")}
 
 
 # ── failure behaviour (the half that shipped broken) ────────────────────────
@@ -227,6 +329,20 @@ def test_the_detail_page_names_the_relay_mode(client_with_hooks):
     }).get_data(as_text=True)
     assert "core-hosted single-use container" in html
     assert "must already exist there" not in html
+
+
+def test_the_detail_page_offers_the_key_and_how_to_save_it(client_with_hooks, tmp_path):
+    client, _acquired, _released = client_with_hooks
+    page = f"/sshim/sessions/{_mint_through_client(client)}"
+    html = unescape(client.get(page).get_data(as_text=True))
+    assert RELAY_KEY in html
+    assert "(umask 077; cat > ~/.sshim-22022.key)" in html
+    assert '"$HOME\\.sshim-22022.key"' in html
+    assert "core-generated-secret-value" not in html and "Copy password" not in html
+
+    (tmp_path / "inst" / "secretbox.key").unlink()
+    html = client.get(page).get_data(as_text=True)
+    assert "private key could not be unsealed" in html and KEY_MARKER not in html
 
 
 def test_every_mint_call_site_passes_the_acquire_hook():
