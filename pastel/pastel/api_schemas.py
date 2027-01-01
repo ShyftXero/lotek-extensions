@@ -26,14 +26,15 @@ class CreatePasteRequest(BaseModel):
 
     The paste is attributed to the TOKEN'S user. Access controls are optional and compose: a paste may
     be password-protected AND expiring AND read-limited at once. A runner-set ``password`` is hashed
-    server-side; a machine reader later supplies it to the public GUID URL as HTTP Basic (any username,
-    the password in the password field).
+    server-side; a machine reader later supplies it to the public GUID URL in the ``X-Paste-Password``
+    header, or as HTTP Basic (any username, the password in the password field).
     """
 
     body: str = Field(..., max_length=MAX_BODY, description="The markdown paste content.")
     title: str | None = Field(None, max_length=MAX_TITLE, description="Optional one-line title.")
     password: str | None = Field(
-        None, description="Optional: protect the GUID URL with HTTP Basic auth (stored hashed)."
+        None, description="Optional: protect the GUID URL with a password (stored hashed). "
+        "Readers send it as X-Paste-Password or HTTP Basic."
     )
     expires_in: str | None = Field(
         None, description="Optional TTL: 1h | 6h | 1d | 7d | 30d, or an integer number of seconds."

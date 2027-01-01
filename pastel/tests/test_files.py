@@ -217,6 +217,16 @@ def test_upload_requires_password(client, session_factory, blobs):
     assert _put(client, guid, data=b"x", headers=_basic("pass")).status_code == 201
 
 
+def test_password_header_unlocks_upload_and_download(client, session_factory, blobs):
+    """Every GUID route reads the password in one place, so the header works on the file routes too."""
+    guid, pid = _mk(session_factory, allow_uploads=True, password="pass")
+    assert _put(client, guid, data=b"x", headers={"X-Paste-Password": "nope"}).status_code == 401
+    assert _put(client, guid, data=b"x", headers={"X-Paste-Password": "pass"}).status_code == 201
+    fid = _file_rows(session_factory, pid)[0].id
+    assert _dl(client, guid, fid, headers={"X-Paste-Password": "nope"}).status_code == 401
+    assert _dl(client, guid, fid, headers={"X-Paste-Password": "pass"}).status_code == 200
+
+
 # ---------------------------------------------------------------------------
 # access gate: expiry
 # ---------------------------------------------------------------------------

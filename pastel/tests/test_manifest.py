@@ -11,6 +11,11 @@ import pathlib
 import re
 import tomllib
 
+import pytest
+from sqlalchemy import Uuid
+
+from pastel.models import Base
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PKG = ROOT / "pastel"                       # the package dir (for the call-site scan)
 MANIFEST = ROOT / "lotek-extension.toml"    # ships at the project root, not inside the package
@@ -30,6 +35,43 @@ def test_manifest_parses_and_has_required_tables():
     assert m["host"]["public_prefix"] == "/p"
     assert m["db"]["table_prefix"] == "pastel_"
     assert m["db"]["base"] == "pastel.models:Base"
+
+
+@pytest.mark.parametrize("key", ["machine_prefix", "public_prefix"])
+def test_exempt_prefixes_stay_inside_the_mount(key):
+    """The host skips its session gate under these prefixes. One that escapes ``url_prefix``, or equals
+    it, would drop the gate on paths that need it."""
+    m = _manifest()
+    base, raw = m["mount"]["url_prefix"], m["host"][key]
+    assert ".." not in raw and not any(c.isspace() for c in raw)
+    assert raw.startswith("/") and raw.strip("/")
+    assert not base.endswith("/")
+
+
+def test_every_table_carries_the_declared_prefix():
+    prefix = _manifest()["db"]["table_prefix"]
+    tables = set(Base.metadata.tables)
+    assert tables, "no tables registered"
+    assert all(t.startswith(prefix) for t in tables), tables
+
+
+def test_files_shipped_in_the_wheel_exist():
+    """A missing manifest or doc makes the host skip the extension without an error."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    included = project["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    docs = _manifest()["host"]["docs"]
+    assert {"lotek-extension.toml", docs} <= set(included)
+    assert all((ROOT / src).is_file() for src in included), included
+
+
+def test_id_columns_are_uuid_typed():
+    """INV-INTEGRITY-03: a core id is a UUID. Postgres refuses the cast from Integer or String."""
+    ids = [
+        c for t in Base.metadata.tables.values() for c in t.columns
+        if c.name == "id" or c.name.endswith(("_id", "_by"))
+    ]
+    assert {"author_id", "paste_id"} <= {c.name for c in ids}
+    assert all(isinstance(c.type, Uuid) for c in ids), [(c.name, c.type) for c in ids]
 
 
 def test_audit_verbs_match_call_sites():

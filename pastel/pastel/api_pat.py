@@ -9,8 +9,9 @@ functions the browser surface uses — the visibility rule has exactly one imple
 token may not see is **404, never 403** (INV-TENANCY-01).
 
 CONTENT FETCH is deliberately NOT here. A runner reads a paste back the same way anyone does: the public
-GUID URL (``/pastel/p/<guid>``), supplying a password, if any, as HTTP Basic. That keeps the read gate
-(expiry / read-count / password) in one place instead of forking a second, authed content path.
+GUID URL (``/pastel/p/<guid>``), supplying a password, if any, in the ``X-Paste-Password`` header (which
+can sit beside a Bearer token) or as HTTP Basic. That keeps the read gate (expiry / read-count /
+password) in one place instead of forking a second, authed content path.
 """
 
 from __future__ import annotations
