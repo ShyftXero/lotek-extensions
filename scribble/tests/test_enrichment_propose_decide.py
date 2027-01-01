@@ -41,6 +41,9 @@ def test_severity_from_cvss_rejects_unusable_scores():
     assert severity_from_cvss(True) is None   # a bool is not a score
     assert severity_from_cvss(-1) is None
     assert severity_from_cvss(10.1) is None
+    assert severity_from_cvss(float("nan")) is None
+    assert severity_from_cvss(float("inf")) is None
+    assert severity_from_cvss(10 ** 400) is None  # too large for a float
     assert severity_from_cvss("nope") is None  # type: ignore[arg-type]
 
 

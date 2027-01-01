@@ -12,11 +12,13 @@ time (INV-TENANCY-06) so a pending-proposal query can never disclose findings ac
 
 from __future__ import annotations
 
+import math
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Enum, String, Text, Uuid, delete, select
+from sqlalchemy import DateTime, Enum, String, Text, Uuid, delete, or_, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from scribble.db import Base
@@ -40,7 +42,7 @@ class EnrichmentProposal(Base):
     __tablename__ = "scribble_enrichment_proposals"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid7)
-    finding_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)   # core Finding
+    finding_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)   # see _subject_id
     engagement_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)  # NOT NULL (tenancy)
     current_severity: Mapped[Severity] = mapped_column(Enum(Severity))
     suggested_severity: Mapped[Severity] = mapped_column(Enum(Severity))
@@ -62,16 +64,16 @@ class EnrichmentProposal(Base):
 
 def severity_from_cvss(score: float | int | None) -> Severity | None:
     """The CVSS v3 qualitative band for a base ``score``, or ``None`` when there is no usable score
-    (``None``, a bool, out of the 0–10 range). The bands are the FIRST.org standard
+    (``None``, a bool, NaN, out of the 0–10 range). The bands are the FIRST.org standard
     (0.0 none, 0.1–3.9 low, 4.0–6.9 medium, 7.0–8.9 high, 9.0–10.0 critical); 0.0 maps to ``info``
     (scribble has no ``none`` band). A bad score yields ``None`` -> NO proposal (never a wrong one)."""
     if score is None or isinstance(score, bool):
         return None
     try:
         value = float(score)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if value < 0 or value > 10:
+    if not 0 <= value <= 10:  # also true for NaN, which every other comparison lets through
         return None
     if value == 0:
         return Severity.info
@@ -139,28 +141,25 @@ def propose(db, *, finding_id: uuid.UUID, engagement_id: uuid.UUID, current: Sev
     return row
 
 
-def _core_uuid(finding) -> uuid.UUID | None:
-    """The core finding a row was promoted from, as the proposal table keys it. ``None`` for a row that did
-    not come from a scan, and for a legacy host's int id."""
+def _subject_id(finding) -> uuid.UUID:
+    """What the proposal table knows a row by: the core finding it was promoted from. A host somebody added
+    by hand has none, and a legacy host's id is an int, so those go by the row's own id."""
     try:
         return uuid.UUID(str(finding.source_finding_id))
     except ValueError:
-        return None
+        return finding.id
 
 
 def drop_pending(db, engagement_id: uuid.UUID, *, finding=None) -> None:
     """Delete the undecided proposals of ``finding``, or of the whole board without one. They go with what
-    they are about: no foreign key does it, since ``finding_id`` names a CORE finding. A decided proposal
-    stays, as the record of who decided what."""
+    they are about: no foreign key does it, since ``finding_id`` mostly names a CORE finding. A decided
+    proposal stays, as the record of who decided what."""
     doomed = delete(EnrichmentProposal).where(
         EnrichmentProposal.engagement_id == engagement_id,
         EnrichmentProposal.status == EnrichmentStatus.pending,
     )
     if finding is not None:
-        core_id = _core_uuid(finding)
-        if core_id is None:
-            return
-        doomed = doomed.where(EnrichmentProposal.finding_id == core_id)
+        doomed = doomed.where(EnrichmentProposal.finding_id == _subject_id(finding))
     db.execute(doomed)
 
 
@@ -169,7 +168,7 @@ def decide(db, proposal: EnrichmentProposal, *, accept: bool, decided_by: uuid.U
     """Human decision — accept or reject. Records who + when (defensibility).
 
     On ACCEPT the promotion is APPLIED to the Scribble report side: the matching ``BoardFinding`` (the
-    one promoted from this core finding — ``source_finding_id == proposal.finding_id``, scoped to the
+    one ``proposal.finding_id`` names, see :func:`_subject_id`, scoped to the
     proposal's own ``engagement_id`` so the apply can never cross a tenant) has its rendered ``severity``
     raised to the proposal's ``suggested_severity``, and the decision is AUDITED (INV-AUDIT-04). This is
     what the review flagged as owed: before this, ``decide`` set a status and nothing a report reader
@@ -197,7 +196,8 @@ def decide(db, proposal: EnrichmentProposal, *, accept: bool, decided_by: uuid.U
             db.execute(
                 select(BoardFinding).where(
                     BoardFinding.engagement_id == proposal.engagement_id,
-                    BoardFinding.source_finding_id == proposal.finding_id,
+                    or_(BoardFinding.source_finding_id == proposal.finding_id,
+                        BoardFinding.id == proposal.finding_id),
                 )
             )
             .scalars()
@@ -235,14 +235,14 @@ def decide(db, proposal: EnrichmentProposal, *, accept: bool, decided_by: uuid.U
 def pending_proposals(db, engagement) -> list[tuple[EnrichmentProposal, Any]]:
     """``(proposal, finding)`` for each undecided proposal on this board, worst first. One that no longer
     raises anything is left out: its finding is gone, or a person has rated it that high since."""
-    by_source = {str(f.source_finding_id): f for f in engagement.findings if f.source_finding_id}
+    by_subject = {_subject_id(f): f for f in engagement.findings}
     rows = db.scalars(
         select(EnrichmentProposal).where(
             EnrichmentProposal.engagement_id == engagement.id,
             EnrichmentProposal.status == EnrichmentStatus.pending,
         ).order_by(EnrichmentProposal.id)
     ).all()
-    pairs = [(p, by_source.get(str(p.finding_id))) for p in rows]
+    pairs = [(p, by_subject.get(p.finding_id)) for p in rows]
     live = [(p, f) for p, f in pairs
             if f is not None and is_promotion(_severity(f), p.suggested_severity)]
     return sorted(live, key=lambda pair: -_ORDER[pair[0].suggested_severity])
@@ -263,6 +263,21 @@ def _today() -> str:
     """The ``as_of`` date for a snapshot — an aware UTC date, never an argless ``date.today()`` /
     ``datetime.now()``."""
     return datetime.now(UTC).date().isoformat()
+
+
+def _storable(value: Any) -> Any:
+    """A hook's answer without what a later step cannot take. Its values are third-party, and ``json.loads``
+    lets all of this in: NUL, infinity and NaN, which Postgres refuses in a JSON column, and lone surrogates,
+    which no report or page can encode."""
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_storable(item) for item in value]
+    return value
 
 
 def egress_consented(engagement) -> bool:
@@ -287,6 +302,9 @@ class ThreatIntelDriver:
     ``build_threat_intel(...)`` (``None`` on an empty/degraded feed — INV-DEPLOY-02 / INV-DATA-07: a
     degraded control is never a clean "nothing exploitable"). ``apply(db, finding, snap)`` writes it.
 
+    It asks for the CVEs of every scan finding the row stands for, except those its snapshot already has.
+    What is known is kept, and the snapshot then bears the OLDER date: never a stale fact as current.
+
     Takes ``db`` (not the bare ``propose(finding)`` of the roadmap sketch) because the audit of every
     LOOKUP must land in the SAME session/txn as the enrichment.
     """
@@ -300,6 +318,7 @@ class ThreatIntelDriver:
         from scribble import host
         from scribble.api_pat import _audit
         from scribble.metadata import build_threat_intel
+        from scribble.promote import row_cves
 
         # CONSENT gate FIRST — engagement re-derived host-side from the finding's OWN row (never a
         # request value): INV-TENANCY-06/07. Off -> no hook call, no egress, no audit.
@@ -307,9 +326,13 @@ class ThreatIntelDriver:
             return None
         hook = host.verdicts_for_cves()
         if hook is None:
-            return None  # exploiteer unmounted -> degrade to no snapshot (nothing was looked up)
-        cve_ids = list(finding.cve_ids or [])
-        feed, health = hook(cve_ids)
+            return finding.threat_intel  # exploiteer unmounted: nothing was looked up, nothing changes
+        before = finding.threat_intel or {}
+        known = before.get("cves") or {}
+        cve_ids = [cve for cve in row_cves(finding) if cve not in known]
+        if known and not cve_ids:
+            return before
+        feed, health = _storable(hook(cve_ids))
         # AUDIT one row per LOOKUP (consent ON + hook called): the disclosure record INV-EGRESS-02
         # requires, and — carrying ``health`` — the degraded-state signal INV-DEPLOY-02 requires.
         _audit(
@@ -319,7 +342,12 @@ class ThreatIntelDriver:
         )
         # DEGRADATION: build_threat_intel returns None for an empty / all-miss feed -> threat_intel stays
         # None (NOT a false "no threat"); the health above already recorded the degraded state.
-        return build_threat_intel(cve_ids, feed, as_of=_today(), source=self.name)
+        snap = build_threat_intel(cve_ids, feed, as_of=_today(), source=self.name)
+        if not known:
+            return snap
+        if snap is None:
+            return before
+        return {**snap, "as_of": min(before["as_of"], snap["as_of"]), "cves": {**known, **snap["cves"]}}
 
     def apply(self, db, finding, snap) -> None:
         """Write the proposed snapshot onto the finding. A ``None`` snap keeps ``threat_intel`` None
@@ -334,19 +362,26 @@ class ThreatIntelDriver:
 DETAIL_BLOCKS = ("description", "remediation")
 
 
-def enrich_promoted(db, engagement, findings, *, new_parents=()) -> None:
+def enrich_promoted(db, engagement, findings, *, grown=(), new_parents=()) -> None:
     """Look up the CVEs of freshly promoted findings. The ONE home for "enrich on promote".
+    ``grown`` are rows that were there before and now stand for a scan finding with another CVE. They get
+    the evidence and a proposal, but no text: somebody may have emptied a block on purpose.
     ``new_parents`` are the parent cards this promotion made (see :func:`fill_new_parents`).
 
     Consent is checked first: without it there is no hook call, no egress and no audit row. Call it with
-    flushed rows that nobody has edited yet, and only once they are sure to stay."""
-    cited = [f for f in findings if f.cve_ids]
+    flushed rows, ``findings`` that nobody has edited yet, and only once they are sure to stay."""
+    from scribble.promote import row_cves
+
+    cited = [f for f in [*findings, *grown] if row_cves(f)]
     if not cited or not egress_consented(engagement):
         return
     threat_intel = ThreatIntelDriver()
     for finding in cited:
         threat_intel.apply(db, finding, threat_intel.propose(db, finding))
     _look_up_cve_detail(db, engagement, cited)
+    for finding in findings:
+        if finding.cve_detail:
+            _fill_empty(finding)
     for finding in cited:
         propose_severity(db, finding)
     fill_new_parents(new_parents, cited)
@@ -355,24 +390,30 @@ def enrich_promoted(db, engagement, findings, *, new_parents=()) -> None:
 
 def _look_up_cve_detail(db, engagement, findings) -> None:
     """ONE hook call for the whole promotion, so a CVE on forty hosts is asked once. Every finding gets
-    the dated snapshot, including one whose source was down (see ``BoardFinding.cve_detail``)."""
+    the dated snapshot, including one whose source was down (see ``BoardFinding.cve_detail``). What a
+    snapshot already has is kept and not asked again, so ``health`` speaks for all it lacks."""
     from scribble import host
     from scribble.api_pat import _audit
+    from scribble.promote import row_cves
 
     hook = host.cve_details_for()
     if hook is None:
         return
-    cves = list(dict.fromkeys(cve for f in findings for cve in f.cve_ids))
-    details, health = hook(cves)
+    known = {f.id: (f.cve_detail or {}).get("cves") or {} for f in findings}
+    findings = [f for f in findings if any(cve not in known[f.id] for cve in row_cves(f))]
+    cves = list(dict.fromkeys(cve for f in findings for cve in row_cves(f) if cve not in known[f.id]))
+    if not cves:
+        return
+    details, health = _storable(hook(cves))
     # The disclosure record: which values left, for which engagement, and how the sources answered.
     _audit(
         db, "cve_detail_lookup", subject_type="engagement", subject_id=engagement.id,
         after={"engagement_id": str(engagement.id), "cves": cves, "health": health},
     )
     for finding in findings:
-        known = {c: details[c] for c in finding.cve_ids if isinstance(details.get(c), dict)}
-        finding.cve_detail = {"as_of": _today(), "health": health, "cves": known}
-        _fill_empty(finding)
+        records = {**details, **known[finding.id]}
+        finding.cve_detail = {"as_of": _today(), "health": health, "cves": {
+            cve: records[cve] for cve in row_cves(finding) if isinstance(records.get(cve), dict)}}
 
 
 def fill_new_parents(parents, rows) -> None:
@@ -409,12 +450,20 @@ def _fill_empty(finding) -> None:
         finding.references = merge_references(links, sources=(REF_SOURCE_CVE_DETAIL,))
 
 
+def _literal(text: str) -> str:
+    """``text`` that no renderer takes for a template. The report resolves ``{{ }}`` in a block, and nobody
+    on the team wrote this text: a description may well quote ``{{7*7}}``. A zero-width space after the
+    brace keeps it looking the same, and it stays there through an edit, a copy and a save to the library,
+    where a mark on the node would be lost."""
+    return re.sub(r"\{(?=[{%#])", "{\u200b", text)
+
+
 def suggested_prose(cve_detail: dict | None) -> dict[str, str]:
     """``{block: text}`` a snapshot offers. With several CVEs, each text says which one it is about."""
     cves = (cve_detail or {}).get("cves") or {}
     out = {}
     for block in DETAIL_BLOCKS:
-        texts = {cve: rec[block] for cve, rec in cves.items() if rec.get(block)}
+        texts = {cve: _literal(rec[block]) for cve, rec in cves.items() if rec.get(block)}
         if texts:
             out[block] = "\n\n".join(
                 f"{cve}: {text}" if len(cves) > 1 else text for cve, text in texts.items())
@@ -430,24 +479,41 @@ def failed_sources(cve_detail: dict | None) -> dict[str, str]:
 def propose_severity(db, finding) -> EnrichmentProposal | None:
     """Propose the severity the evidence argues for: the worst CVSS band of the finding's CVEs, and at
     least High when one of them is known to be exploited (CISA KEV). Never applies it, and ``propose``
-    drops anything that would not raise the finding."""
+    drops anything that would not raise the finding.
+
+    A row can come here again, when a scan finds another CVE on it. Then an open proposal makes way for the
+    new one, which has all its evidence, and a reason somebody dismissed is not brought up again."""
+    told = db.execute(
+        select(EnrichmentProposal.reason, EnrichmentProposal.status).where(
+            EnrichmentProposal.engagement_id == finding.engagement_id,
+            EnrichmentProposal.finding_id == _subject_id(finding),
+        )
+    ).all()
+    still_open = " ".join(reason for reason, status in told if status == EnrichmentStatus.pending)
+    dismissed = " ".join(reason for reason, status in told if status == EnrichmentStatus.rejected)
+
+    def settled(why: str) -> bool:
+        return why in dismissed and why not in still_open
+
     case: list[tuple[Severity, str, str]] = []  # (severity, why, source)
     for cve, rec in ((finding.cve_detail or {}).get("cves") or {}).items():
         band = severity_from_cvss(rec.get("cvss_score"))
-        if band is not None:
-            case.append((band, f"{cve} has CVSS {rec['cvss_score']} ({band.value}).", rec.get("source")))
+        why = f"{cve} has CVSS {rec['cvss_score']} ({band.value})." if band is not None else ""
+        if band is not None and not settled(why):
+            case.append((band, why, rec.get("source")))
     for cve, rec in ((finding.threat_intel or {}).get("cves") or {}).items():
-        if rec.get("kev"):
-            case.append((Severity.high, f"{cve} is exploited in the wild (CISA KEV), so at least high.",
-                         "cisa-kev"))
+        why = f"{cve} is exploited in the wild (CISA KEV), so at least high."
+        if rec.get("kev") and not settled(why):
+            case.append((Severity.high, why, "cisa-kev"))
             break
-    core_id = _core_uuid(finding)
-    if core_id is None or not case:
+    if not case:
         return None
     worst = max(case, key=lambda c: _ORDER[c[0]])
     why = [worst] + [c for c in case if c[2] == "cisa-kev" and c is not worst]
+    if is_promotion(_severity(finding), worst[0]):
+        drop_pending(db, finding.engagement_id, finding=finding)
     return propose(
-        db, finding_id=core_id, engagement_id=finding.engagement_id, current=_severity(finding),
+        db, finding_id=_subject_id(finding), engagement_id=finding.engagement_id, current=_severity(finding),
         suggested=worst[0], reason=" ".join(c[1] for c in why),
         source=", ".join(dict.fromkeys(str(c[2]) for c in why)),
     )

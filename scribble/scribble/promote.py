@@ -444,12 +444,20 @@ def cve_lists(row: BoardFinding) -> list[list[str]]:
     return [row.cve_ids or [], *seen[1:]]
 
 
-def _refresh(row: BoardFinding, dto: Any) -> None:
+def row_cves(row: BoardFinding) -> list[str]:
+    """Every CVE ``row`` stands for, each once."""
+    return list(dict.fromkeys(cve for cves in cve_lists(row) for cve in cves))
+
+
+def _refresh(row: BoardFinding, dto: Any) -> bool:
     """Another scan finding turned out to be what ``row`` stands for: keep its snapshot as the latest
-    evidence, and remember it. No typed column changes, so an operator's edit is never clobbered."""
+    evidence, and remember it. No typed column changes, so an operator's edit is never clobbered. Says
+    whether it brought a CVE the row did not have."""
+    before = set(row_cves(row))
     seen, now = observations(row), _observation(dto)
     row.observed_as = seen if now in seen else [*seen, now]
     row.source_facts = snapshot_source_facts(dto)
+    return not before.issuperset(row_cves(row))
 
 
 def _keyed_cves(dto: Any, template: VulnerabilityTemplate | None) -> frozenset[str]:
@@ -824,9 +832,10 @@ def promote_job(
         # (the rolled-back attempt's findings are gone and its would-be screenshots were never written).
         # The Artifact rows join the caller's open transaction, committed with the findings they evidence.
         ss_targets = result.pop("_ss_targets", [])
-        # Lookups run here for the same reason: a lost race must not send a client's CVEs out twice. New
-        # rows only, so a re-promote keeps its dated snapshots and never touches an operator's edit.
-        enrich_promoted(db, engagement, result.pop("_new"), new_parents=result.pop("_new_parents"))
+        # Lookups run here for the same reason: a lost race must not send a client's CVEs out twice. Only
+        # new rows and CVEs new to a row, so a plain re-promote sends nothing, and only new rows are filled.
+        enrich_promoted(db, engagement, result.pop("_new"), grown=result.pop("_grown"),
+                        new_parents=result.pop("_new_parents"))
         if actor is not None:
             _attach_scan_screenshots(db, engagement=engagement, targets=ss_targets, actor=actor)
         _attach_poc_screenshots(
@@ -1008,6 +1017,7 @@ def _promote_findings(
     # included too, so a re-promote keeps the evidence (the attach is idempotent per source sha256).
     screenshot_targets: list[tuple[Any, Any, str | None]] = []
     created_rows: list[BoardFinding] = []
+    grown: list[BoardFinding] = []  # rows that got another CVE from a scan finding
     new_parents: list[BoardFinding] = []
     skipped = 0
 
@@ -1026,7 +1036,8 @@ def _promote_findings(
             # (not a real re-promote) correctly finds nothing to refresh.
             existing = existing_by_source.get(dto_id) if dto_id is not None else None
             if existing is not None:
-                _refresh(existing, dto)
+                if _refresh(existing, dto):
+                    grown.append(existing)
                 if dto_id is not None:
                     refs[dto_id] = existing.id
                 screenshot_targets.append(
@@ -1057,7 +1068,8 @@ def _promote_findings(
         overrides["references"] = _reference_override(dto, template)
         seen = observed.find(dto, title=title, target=(t_host, t_port, t_url), template=template)
         if seen is not None:
-            _refresh(seen, dto)
+            if _refresh(seen, dto):
+                grown.append(seen)
             if seen.parent_id in rows_by_id:
                 touched_parents[seen.parent_id] = rows_by_id[seen.parent_id]
             if dto_id is not None:
@@ -1080,7 +1092,8 @@ def _promote_findings(
             dedup_key = (parent.id, t_host, t_port, t_url)
             existing_child = child_by_target.get(dedup_key)
             if existing_child is not None:
-                _refresh(existing_child, dto)
+                if _refresh(existing_child, dto):
+                    grown.append(existing_child)
                 if dto_id is not None:
                     refs[dto_id] = existing_child.id
                     promoted_source_ids.add(dto_id)
@@ -1099,7 +1112,8 @@ def _promote_findings(
             flat_key = (title, t_host, t_port, t_url)
             existing_flat = flat_by_sig.get(flat_key)
             if existing_flat is not None:
-                _refresh(existing_flat, dto)
+                if _refresh(existing_flat, dto):
+                    grown.append(existing_flat)
                 if dto_id is not None:
                     refs[dto_id] = existing_flat.id
                     promoted_source_ids.add(dto_id)
@@ -1154,6 +1168,8 @@ def _promote_findings(
     return {
         "promoted": len(created_rows), "skipped": skipped, "parents": len(new_parents), "refs": refs,
         "_ss_targets": screenshot_targets, "_new": created_rows, "_new_parents": new_parents,
+        # A row of this very run is among the new ones already.
+        "_grown": [f for f in dict.fromkeys(grown) if f.id in rows_by_id],
     }
 
 

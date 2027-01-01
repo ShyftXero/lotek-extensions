@@ -701,7 +701,9 @@ Board allows it (**Edit → Enrich findings with KEV / EPSS threat intel and CVE
 internal engagement. Scribble makes no request itself: the host's `verdicts_for_cves` and `cve_details_for`
 hooks do, through whichever extension provides them. An admin manages the CVE-detail sources in exploiteer's
 settings. One promotion asks once for each CVE and writes one `cve_detail_lookup` audit row that names the
-CVEs it sent.
+CVEs it sent. Where several scan findings share a row, the CVEs of all of them count. When a repeat scan
+brings another CVE to a row, only what the row does not know yet is asked. The row then gets the details and
+perhaps a proposal, but its text stays as it is.
 
 **Where a finding's text comes from**, first match wins:
 
@@ -715,13 +717,17 @@ A lookup never replaces text that is there. The finding page shows the looked-up
 **Copy** button, and names the source and the day it was retrieved. When a source did not answer, the page
 says so: missing details do not mean that the CVE is harmless.
 
+Looked-up text is never read as a template. Where it holds `{{`, `{%` or `{#`, Scribble puts an invisible
+zero-width space after the first brace, so the report prints `{{7*7}}` and not `49`. Type such a payload
+anew if somebody is to copy it from the report. The `cve_detail` field keeps the source's exact text.
+
 Findings that matched a template sit under a parent card, and the report prints the card's text. So a card
 that a promotion, or mapping a job again, has just made gets the looked-up text too, where the template left
 a gap. A card that was on the board before is not touched.
 
 **Severity proposals.** A CVSS band above the finding's severity raises a proposal. So does a CVE in the CISA
 KEV catalogue when the finding is below high. The board lists the open proposals with the reason and outlines
-the findings. **Set to …** applies one, to the finding and to the parent card the report rates it by.
+the findings. A reason you dismissed does not come back when a scan adds another CVE. **Set to …** applies one, to the finding and to the parent card the report rates it by.
 **Dismiss** closes it. Nothing is ever proposed or applied downwards. Deleting a finding or a board deletes
 its open proposals. Those somebody answered stay on record.
 

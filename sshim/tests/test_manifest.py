@@ -70,6 +70,14 @@ def test_the_settings_keys_are_what_deps_reads():
     assert keys == {"default_relay_host", "max_ttl_minutes"}
 
 
+def test_the_relay_image_is_not_the_password_build():
+    """533144219762 accepts password logins. A tag must stay, because core runs the name as it stands."""
+    (relay,) = DATA["service_containers"]
+    name, _, tag = relay["image"].partition(":")
+    assert name == "lotek-pivot-sshd"
+    assert tag and tag != "533144219762"
+
+
 def test_the_rendezvous_default_is_blank_everywhere():
     """No rendezvous default ships. A fixed host on a well-known inbound port is the exposure this tool
     exists to warn about, and Phase 1's rendezvous is the operator's OWN box — so the shipped default is

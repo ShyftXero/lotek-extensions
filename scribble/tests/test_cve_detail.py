@@ -5,7 +5,9 @@ The source, its cache and its egress belong to the extension that provides it, a
 """
 from __future__ import annotations
 
+import html
 import importlib.util
+import json
 import re
 import uuid
 from pathlib import Path
@@ -22,6 +24,7 @@ from scribble.models import BoardFinding, ReportBoard, ScribbleVulnMap, Vulnerab
 from scribble.promote import promote_job, remap_job_findings
 from scribble.reporting.context import build_report_context
 from scribble.reporting.render_html import render_report_html
+from scribble.templating import resolve_finding
 from tests.conftest import FakeFindingDTO
 
 XZ, LOG4J = "CVE-2024-3094", "CVE-2021-44228"
@@ -905,6 +908,197 @@ def test_pictures_alone_do_not_overwrite_a_template(env):
 
 
 # -- the migration ----------------------------------------------------------------------------------
+
+
+# -- a row that stands for several scan findings: each of their CVEs counts -------------------------
+
+
+PAN = "CVE-2024-3400"
+MILD, WORST = _rec(cvss_score=5.0), _rec(cvss_score=10.0, description="Command injection.")
+
+
+def _shared(env, how, cve):
+    """A finding on one host, made so that the next one there shares its row."""
+    if how == "nested":
+        _map_source(env, _template(env, "generic", content_json={}))
+    return _dto(cve, target_host="h.example", title="same" if how == "flat" else cve)
+
+
+@pytest.mark.parametrize("how", ["nested", "flat"])
+@pytest.mark.parametrize("scans", ["one scan", "two scans"])
+@pytest.mark.parametrize("step", [1, -1])
+def test_the_worst_cve_of_a_shared_row_is_proposed_in_any_order(env, how, scans, step):
+    # Two flat findings with the same title and host share a row within one scan only.
+    hook = Hook({XZ: MILD, PAN: WORST})
+    first = _shared(env, how, [XZ, PAN][::step][0])
+    second = _dto([XZ, PAN][::step][1], target_host="h.example", title=first.title)
+    batches = [[first, second]] if scans == "one scan" else [[first], [second]]
+    if scans == "two scans" and how == "flat":
+        second.cve = f"{XZ},{PAN}"
+    rows = {fid for batch in batches for fid in env.promote(hook, *batch, kev={PAN})}
+    assert len(rows) == 1
+    fid = rows.pop()
+    assert sorted(cve for call in hook.calls for cve in call) == sorted([XZ, PAN])  # each one once
+    [(_, suggested, reason, _)] = _pending(env)
+    assert suggested is Severity.critical
+    assert f"{PAN} has CVSS 10.0" in reason and "CISA KEV" in reason
+    with env.sessions() as db:
+        f = db.get(BoardFinding, fid)
+        assert set(f.cve_detail["cves"]) == {XZ, PAN}
+        assert f.threat_intel["cves"][PAN]["kev"] is True
+    if how == "nested" and scans == "one scan":
+        parent = _parent(env, fid)
+        assert set(parent.cve_detail["cves"]) == {XZ, PAN}
+        assert "Command injection." in _text(parent, "description")
+
+
+def test_a_repeat_scan_that_lists_another_cve_asks_for_that_one_alone(env):
+    hook, dto = Hook({XZ: MILD, PAN: WORST}), _dto(description="Seen.")
+    [fid] = env.promote(hook, dto)
+    with env.sessions() as db:
+        db.get(BoardFinding, fid).content_json = {}  # emptied on purpose
+        db.commit()
+    dto.cve = f"{XZ},{PAN}"
+    for _ in range(2):  # and the second time there is nothing new
+        assert env.promote(hook, dto) == [fid]
+    assert hook.calls == [[XZ], [PAN]]
+    assert [p[1] for p in _pending(env)] == [Severity.critical]
+    with env.sessions() as db:
+        assert _text(db.get(BoardFinding, fid), "description") == ""
+
+
+@pytest.mark.parametrize("feed", [lambda cves: ({}, {"kev": "unavailable"}), None])
+def test_a_repeat_scan_keeps_what_was_known_when_the_feed_is_down(env, app, feed):
+    hook, dto = Hook({XZ: MILD}), _dto(severity="high")
+    [fid] = env.promote(hook, dto, kev={XZ})
+    dto.cve = f"{XZ},{PAN}"
+    hook.health = {"tridentstack": "unavailable"}
+    app.extensions["scribble"].extras["verdicts_for_cves"] = feed
+    env.promote(hook, dto)
+    with env.sessions() as db:
+        f = db.get(BoardFinding, fid)
+        assert f.threat_intel["cves"][XZ]["kev"] is True and set(f.cve_detail["cves"]) == {XZ}
+        assert enrichment.failed_sources(f.cve_detail) == {"tridentstack": "unavailable"}
+
+
+def test_without_consent_a_second_cve_on_a_row_is_not_sent_either(env):
+    env.set_board(threat_intel_egress_consent=False)
+    hook, dto = Hook({XZ: MILD}), _dto()
+    env.promote(hook, dto)
+    dto.cve = f"{XZ},{PAN}"
+    env.promote(hook, dto, kev={PAN})
+    assert hook.calls == [] and env.host.audit_calls == []
+
+
+def test_a_dismissed_reason_does_not_come_back_with_another_cve(env, client):
+    hook, dto = Hook({XZ: _rec(), PAN: _rec(cvss_score=7.5)}), _dto()
+    [fid] = env.promote(hook, dto)
+    _decide(client, fid, _pending(env)[0][0], "dismiss")
+    dto.cve = f"{XZ},{PAN}"
+    env.promote(hook, dto)
+    [(_, suggested, reason, _)] = _pending(env)
+    assert suggested is Severity.high and reason == f"{PAN} has CVSS 7.5 (high)."
+
+
+def test_a_milder_cve_does_not_weaken_an_open_proposal(env):
+    hook, dto = Hook({XZ: WORST, PAN: _rec(cvss_score=7.5)}), _dto()
+    env.promote(hook, dto)
+    dto.cve = f"{XZ},{PAN}"
+    env.promote(hook, dto)
+    assert [p[1] for p in _pending(env)] == [Severity.critical]
+
+
+def test_a_host_added_by_hand_gets_a_proposal_once_a_scan_sees_it(env, client):
+    _map_source(env, _template(env, "generic"))
+    [a] = _scan(env, "a.example", cve=None)
+    card = _parent(env, a).id
+    client.post(f"/scribble/findings/{card}/hosts", data={"target_host": "byhand.example"})
+    [fid] = _scan(env, "byhand.example", cve=PAN, hook=Hook({PAN: WORST}))
+    [(proposal, suggested, _, _)] = _pending(env)
+    assert suggested is Severity.critical
+    _decide(client, fid, proposal, "accept")
+    assert _severity(env, fid) is Severity.critical and _pending(env) == []
+    assert _parent(env, fid).severity is Severity.critical
+
+
+# -- looked-up text is text, never a template -------------------------------------------------------
+
+
+HOSTILE = ["Payload {{7/0}} end", "{{''+1}}", "Payload {{7*7}} end", "{{'ab'*40}}", "{{{7*7}}}",
+           "At {{COMPANY_NAME}}", "a {{TODAY}} {% set x = 1 %} {# note #} b"]
+
+
+def _visible(text):
+    return text.replace("\u200b", "")
+
+
+@pytest.mark.parametrize("payload", HOSTILE)
+def test_looked_up_text_is_printed_and_never_evaluated(env, app, client, payload):
+    hook = Hook({XZ: _rec(description=payload, remediation=payload)})
+    [fid] = env.promote(hook, _dto())
+    with app.app_context(), env.sessions() as db:
+        out = resolve_finding(db, db.get(BoardFinding, fid))
+    for block in enrichment.DETAIL_BLOCKS:
+        assert html.unescape(_visible(out[block])) == f"<p>{payload}</p>"
+    for path in ("report", "report.docx", "report/export?format=json"):
+        assert client.get(f"/scribble/engagements/{env.board}/{path}").status_code == 200, path
+    # A template saved from it, and a card that the template leaves to the lookup, print the same.
+    _save(client, fid, "new")
+    client.post(f"/scribble/engagements/{env.board}/delete")
+    env.new_board()
+    [fid] = env.promote(None, _dto())
+    with app.app_context(), env.sessions() as db:
+        out = resolve_finding(db, db.get(BoardFinding, _parent(env, fid).id))
+    assert html.unescape(_visible(out["description"])) == f"<p>{payload}</p>"
+
+
+def test_a_new_card_and_the_copy_box_hold_text_that_is_not_evaluated(env, client):
+    _template(env, cve_ids=[XZ], content_json={})
+    [fid] = env.promote(Hook({XZ: _rec(description="Payload {{7*7}} end")}), _dto())
+    assert "Payload {{7*7}} end" in _visible(env.report())
+    client.post(f"/scribble/engagements/{env.board}/delete")
+    env.new_board()
+    [fid] = env.promote(Hook({XZ: _rec(description="Payload {{7*7}} end")}), _dto(description="Own."))
+    with env.sessions() as db:
+        db.get(BoardFinding, fid).content_json = {"description": schema.doc_from_text("Own.")}
+        db.commit()
+    box = re.search(r'id="scribble-suggestion-description"[^>]*>([^<]*)<', _page(client, fid)).group(1)
+    assert "{{" not in box and _visible(box) == "Payload {{7*7}} end"
+
+
+# -- an answer that a database or a renderer cannot take --------------------------------------------
+
+
+HALF = "bad \ud83d end"  # half an emoji: json.loads accepts it, UTF-8 does not
+
+
+@pytest.mark.parametrize("how", ["flat", "card", "beside own text"])
+def test_half_a_character_from_a_source_breaks_no_page_or_report(env, client, how):
+    if how == "card":
+        _template(env, cve_ids=[XZ], content_json={})
+    hook = Hook({XZ: _rec(description=HALF, remediation=HALF, references=[f"https://a.example/{HALF}"],
+                          fixed_versions=[HALF], source=HALF)}, health={HALF: "ok"})
+    [fid] = env.promote(hook, _dto(description="Own." if how == "beside own text" else None))
+    for path in ("report", "report.docx", "report/export?format=json"):
+        assert client.get(f"/scribble/engagements/{env.board}/{path}").status_code == 200, path
+    assert client.get(f"/scribble/findings/{fid}").status_code == 200
+    assert client.get(f"/scribble/engagements/{env.board}").status_code == 200
+    assert "bad  end" in env.report()
+    assert _save(client, fid, "new").status_code == 302
+
+
+@pytest.mark.parametrize("score", [float("inf"), float("-inf"), float("nan")])
+def test_a_number_that_json_does_not_have_is_not_stored(env, app, score):
+    """Postgres refuses it, and the promotion of the whole scan would fail with it."""
+    app.extensions["scribble"].extras["verdicts_for_cves"] = lambda cves: (
+        {c: {"kev": False, "epss": score, "epss_percentile": 0.5} for c in cves}, {"epss": "ok"})
+    [fid] = env.promote(Hook({XZ: _rec(cvss_score=score)}), _dto())
+    with env.sessions() as db:
+        f = db.get(BoardFinding, fid)
+        json.dumps([f.cve_detail, f.threat_intel], allow_nan=False)  # raises on such a number
+        assert _text(f, "description") == "Backdoor in xz."
+        assert f.threat_intel["cves"][XZ] == {"kev": False, "epss_percentile": 0.5}
+    assert _pending(env) == []
 
 
 def test_the_migration_adds_its_columns_to_an_existing_database(app, session_factory):
