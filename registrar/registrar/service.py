@@ -22,7 +22,7 @@ import socket
 import time
 import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -83,6 +83,14 @@ class ActionResult:
     detail: dict
 
 
+def _node_tags(args: dict) -> list:
+    """The tags a ``create_node`` with these args carries: the caller's own, else the engagement tag."""
+    if args.get("tags"):
+        return args["tags"]
+    engagement_id = args.get("engagement_id")
+    return [f"eng-{engagement_id}"] if engagement_id else []
+
+
 def provision_args(args: dict) -> dict:
     """Fill the cloud-init and tag a ``create_node`` needs, without persisting any secret.
 
@@ -92,9 +100,9 @@ def provision_args(args: dict) -> dict:
     reaches the render; it is not copied into the audit projection.
     """
     out = dict(args)
-    engagement_id = args.get("engagement_id")
-    if engagement_id and not out.get("tags"):
-        out["tags"] = [f"eng-{engagement_id}"]
+    tags = _node_tags(args)
+    if tags:
+        out["tags"] = tags
     if out.get("user_data"):
         return out
     username = args.get("username")
@@ -257,21 +265,31 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
         ref = node.get("provider_ref")
         if not ref:
             return
+        firewall_tag = next((str(t)[:255] for t in _node_tags(args) if str(t).startswith("eng-")), None)
         existing = db.scalar(
             select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
         )
-        if existing is None:
-            db.add(Server(
-                kind=ServerKind.transient,
-                state=ServerState.active,
-                name=str(node.get("name") or args.get("name") or "node")[:255],
-                provider=provider,
-                provider_ref=str(ref),
-                ip=node.get("ip"),
-                role=(str(args.get("role"))[:120] if args.get("role") else None),
-                engagement_id=engagement_id,
-            ))
+        if existing is None or existing.state in (ServerState.destroyed, ServerState.missing):
+            # A new node. Under a reused ref (an Incus ref is the node name) it takes over the row of the
+            # node that is gone, so EVERY field is written: nothing of the old node may stay, least of all
+            # its engagement, which decides who sees and controls the row. Of the old node, the audit keeps
+            # its ref and when it was created and destroyed, not its role or IP.
+            row = existing or Server()
+            row.kind = ServerKind.transient
+            row.state = ServerState.active
+            row.name = str(node.get("name") or args.get("name") or "node")[:255]
+            row.provider = provider
+            row.provider_ref = str(ref)
+            row.ip = node.get("ip")
+            row.role = str(args.get("role"))[:120] if args.get("role") else None
+            row.firewall_tag = firewall_tag
+            row.notes = None
+            row.engagement_id = engagement_id
+            row.created_at = datetime.now(UTC)
+            row.destroyed_at = None
+            db.add(row)
         else:
+            # A live row keeps its engagement: a create never takes a node from the engagement that owns it.
             existing.state = ServerState.active
             if node.get("ip"):
                 existing.ip = node.get("ip")
@@ -726,6 +744,39 @@ def visible_staged(db: Session, *, visible_engagement_ids, is_admin: bool) -> li
         if _scope_included(s.engagement_id, visible_engagement_ids=visible_engagement_ids,
                            is_admin=is_admin)
     ]
+
+
+# How long a new node may run before a missing provider firewall is flagged. The firewall is a second
+# staged action that a second person approves, so a fresh node without one is normal for a while.
+FIREWALL_GRACE = timedelta(minutes=30)
+
+
+def firewall_overdue_ids(db: Session, servers: list[Server], *,
+                         now: datetime | None = None) -> set[uuid.UUID]:
+    """Ids of the ``servers`` that outlived ``FIREWALL_GRACE`` with no provider firewall on record.
+
+    The inverse of :func:`stage_from_reconcile`: the provider has the node, but ``set_firewall_rules`` was
+    never approved, failed, or named another tag. At most its host ufw protects the node, and it bills.
+
+    Derived on every read, so it needs no scheduler, and it clears when a firewall lands. It only FLAGS:
+    teardown is ``destroy_node``, which a human must approve (INV-EXT-02). The evidence is the executed
+    audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it.
+    """
+    cutoff = (now or datetime.now(UTC)) - FIREWALL_GRACE
+    fenced = {
+        (provider, (detail or "").rsplit(" rules=", 1)[0])
+        for provider, detail in db.execute(
+            select(AuditRecord.provider, AuditRecord.detail).distinct()
+            .where(AuditRecord.verb == "set_firewall_rules", AuditRecord.result == "executed")
+        )
+    }
+    return {
+        s.id for s in servers
+        if s.kind is ServerKind.transient and s.provider_ref
+        and s.state not in (ServerState.missing, ServerState.destroyed)
+        and s.created_at.replace(tzinfo=UTC) <= cutoff  # stored as naive UTC
+        and (s.firewall_tag is None or (s.provider, f"ref={s.firewall_tag}") not in fenced)
+    }
 
 
 def stage_from_reconcile(db: Session, provider: str = "null") -> int:

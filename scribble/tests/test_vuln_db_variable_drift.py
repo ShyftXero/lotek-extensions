@@ -31,9 +31,9 @@ def _lotek_template_names() -> set[str]:
     return names
 
 
-def test_lotek_seed_has_20_templates():
+def test_lotek_seed_has_21_templates():
     # Pins the count so a record silently added/removed from seed/vulns/ is caught at the file level.
-    assert len(_lotek_template_names()) == 20
+    assert len(_lotek_template_names()) == 21
 
 
 def test_every_lotek_template_token_is_known_to_the_pipeline(session_factory):
