@@ -59,14 +59,14 @@ def test_approve_create_node_binds_engagement(session_factory):
         service.approve(db, staged, confirmer_id=confirmer, confirmer_name="appr",
                         is_interactive=True, can_write=True, confirmer_denied=False)
         s = db.scalar(select(Server).where(Server.name == "box-eng"))
-    assert s.engagement_id == eng
+    assert s.engagement_ids == [eng]
 
 
 def test_persist_destroy_only_when_driver_confirms(session_factory):
     eng = uuid.uuid7()
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="box-2",
-                      provider="null", provider_ref="null-dead", ip="203.0.113.10", engagement_id=eng))
+                      provider="null", provider_ref="null-dead", ip="203.0.113.10", engagement_ids=[eng]))
         db.commit()
         # driver did NOT destroy -> inventory state unchanged (not a false "destroyed")
         service._persist_result(db, verb="destroy_node", provider="null",
@@ -87,7 +87,7 @@ def test_persist_is_scoped_to_engagement(session_factory):
     eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="other-eng",
-                      provider="null", provider_ref="null-x", engagement_id=eng_b))
+                      provider="null", provider_ref="null-x", engagement_ids=[eng_b]))
         db.commit()
         # an action bound to eng_a must never mutate eng_b's server
         service._persist_result(db, verb="destroy_node", provider="null",
@@ -102,7 +102,7 @@ def test_approve_refuses_cross_engagement_by_ref_action(session_factory):
     initiator, confirmer = uuid.uuid7(), uuid.uuid7()
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="victim",
-                      provider="null", provider_ref="null-victim", engagement_id=eng_b))
+                      provider="null", provider_ref="null-victim", engagement_ids=[eng_b]))
         db.commit()
         # staged against eng_a but targeting eng_b's droplet ref — must be denied before dispatch
         staged = _stage(db, "destroy_node", {"provider_ref": "null-victim"}, initiator,
@@ -131,7 +131,7 @@ def test_approve_refuses_cross_engagement_dns_record(session_factory):
     eng_a, eng_b = uuid.uuid7(), uuid.uuid7()
     initiator, confirmer = uuid.uuid7(), uuid.uuid7()
     with session_factory() as db:
-        db.add(Domain(name="victim.example", provider="null", checked_out_to=eng_b))
+        db.add(Domain(name="victim.example", provider="null", engagement_ids=[eng_b]))
         db.commit()
         staged = _stage(db, "delete_record", {"domain": "victim.example", "record_id": "1"},
                         initiator, engagement_id=eng_a)
@@ -141,14 +141,14 @@ def test_approve_refuses_cross_engagement_dns_record(session_factory):
                             is_interactive=True, can_write=True, confirmer_denied=False,
                             can_operate_on=lambda _e: True)
         d = db.scalar(select(Domain).where(Domain.name == "victim.example"))
-    assert d.checked_out_to == eng_b  # untouched
+    assert d.engagement_ids == [eng_b]  # untouched
 
 
 def test_approve_allows_same_engagement_dns_record(session_factory):
     eng = uuid.uuid7()
     initiator, confirmer = uuid.uuid7(), uuid.uuid7()
     with session_factory() as db:
-        db.add(Domain(name="Mine.Example.", provider="null", checked_out_to=eng))  # mixed case + dot
+        db.add(Domain(name="Mine.Example.", provider="null", engagement_ids=[eng]))  # mixed case + dot
         db.commit()
         staged = _stage(db, "upsert_record",
                         {"domain": "mine.example", "rtype": "A", "name": "@", "value": "203.0.113.5"},
@@ -227,7 +227,7 @@ def test_approve_refuses_delete_record_with_traversal_record_id(session_factory)
     eng = uuid.uuid7()
     initiator, confirmer = uuid.uuid7(), uuid.uuid7()
     with session_factory() as db:
-        db.add(Domain(name="mine.example", provider="null", checked_out_to=eng))
+        db.add(Domain(name="mine.example", provider="null", engagement_ids=[eng]))
         db.commit()
         staged = _stage(db, "delete_record", {"domain": "mine.example", "record_id": "../../evil"},
                         initiator, engagement_id=eng)
@@ -266,7 +266,7 @@ def test_visible_servers_surfaces_unbound_transient_to_admin_only(session_factor
     eng = uuid.uuid7()
     with session_factory() as db:
         db.add(Server(provider="digitalocean", provider_ref="do-unbound", name="orphan",
-                      state=ServerState.active, engagement_id=None))  # kind defaults to transient
+                      state=ServerState.active, engagement_ids=[]))  # kind defaults to transient
         db.commit()
         admin_view = service.visible_servers(db, visible_engagement_ids=frozenset({eng}), is_admin=True)
         op_view = service.visible_servers(db, visible_engagement_ids=frozenset({eng}), is_admin=False)
@@ -368,7 +368,7 @@ def test_provision_submit_self_serve_creates_directly(app, client, session_facto
     assert staged == []        # self-serve does NOT stage
     assert len(servers) == 1   # it provisioned inline
     # No engagement was chosen -> the server defaults to the lotek-adhoc engagement (always associated).
-    assert servers[0].engagement_id == _LOTEK_ADHOC_ENGAGEMENT_ID
+    assert servers[0].engagement_ids == [_LOTEK_ADHOC_ENGAGEMENT_ID]
 
 
 def test_provision_submit_requires_name(app, client, session_factory):
