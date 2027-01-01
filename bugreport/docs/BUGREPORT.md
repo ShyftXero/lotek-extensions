@@ -127,6 +127,11 @@ is ever allowed to execute there:
   `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
   `Referrer-Policy: no-referrer` (so a share token never leaks in a `Referer`) and `Cache-Control:
   no-store`.
+- An image in a report body loads only from that report's own files. Any other image address in the
+  body, including a path on lotek itself, shows as `[image]` text and is never fetched. Without this
+  rule, a reporter could make an admin's browser send a request to any page of lotek.
+- A report body that lotek cannot render shows as `This body cannot be shown.` The rest of the list
+  still loads, and the log names the report.
 - The uploaded filename is used only for the download name. The stored object key comes from the row's
   own UUID, so a filename containing path separators has nowhere to go.
 

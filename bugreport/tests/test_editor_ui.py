@@ -8,6 +8,12 @@ server-side render/escape — not the in-browser editing itself, which lands in 
 
 from __future__ import annotations
 
+import json
+import re
+
+import pytest
+from conftest import FakeUser, file_report
+
 
 def test_create_and_edit_forms_mount_the_kit_editor(client):
     client.post("/bugreport/", data={"title": "t", "body": "hello world"})
@@ -51,3 +57,55 @@ def test_editor_body_field_has_no_finding_id_so_autosave_stays_off(client):
     html = client.get("/bugreport/").get_data(as_text=True)
     assert "data-br-editor" in html
     assert "data-finding-id" not in html
+
+
+def test_an_admin_viewing_a_report_fetches_only_that_reports_own_artifacts(client, hooks):
+    # The admin's browser GETs every <img src> with the admin's session, so a reporter must not pick one.
+    aid = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+    rid = file_report(client, body=json.dumps({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "image", "attrs": {"src": "/admin/go"}},
+        {"type": "inlineImage", "attrs": {"artifactId": "../../../../admin/go#"}},
+        {"type": "inlineImage", "attrs": {"artifactId": aid}},
+    ]}]}))
+    hooks["actor"] = FakeUser(username="root", role="admin")
+    html = client.get("/bugreport/").get_data(as_text=True)
+    assert f'data-admin-report-id="{rid}"' in html
+    assert re.findall(r'<img[^>]* src="([^"]*)"', html) == [f"/bugreport/{rid}/api/artifacts/{aid}/raw"]
+
+
+def _paragraph(node):
+    return [{"type": "paragraph", "content": [node]}]
+
+
+@pytest.mark.parametrize("content", [
+    *[
+        _paragraph({"type": t, "attrs": bad})
+        for t in ("image", "inlineImage", "variable") for bad in ("x", ["x"])
+    ],
+    *[[{"type": t, "attrs": bad}] for t in ("heading", "figure") for bad in ("x", ["x"])],
+    [{"type": "heading", "attrs": {"level": float("inf")}}],
+    _paragraph({"type": "text", "text": "x", "marks": [{"type": "link", "attrs": "x"}]}),
+    _paragraph({"type": "text", "text": "x", "marks": [{"type": "link", "attrs": ["x"]}]}),
+    _paragraph({"type": "text", "text": "x", "marks": [{"type": ["bold"]}]}),
+    _paragraph({"type": "text", "text": "x", "marks": 7}),
+    [{"type": "codeBlock", "content": [{"type": "text", "text": 7}]}],
+    7,
+    [{"type": "paragraph", "content": 7}],
+    [{"type": "bulletList", "content": 7}],
+    [{"type": "bulletList", "content": [{"type": "listItem", "content": 7}]}],
+    [{"type": "blockquote", "content": 7}],
+    _paragraph({"type": "text", "text": "\ud800"}),
+    _paragraph({"type": "image", "attrs": {"alt": "\ud800"}}),
+], ids=str)
+def test_a_malformed_body_does_not_take_the_list_down(client, hooks, caplog, content):
+    bad = file_report(client, title="malformed", body=json.dumps({"type": "doc", "content": content}))
+    file_report(client, title="healthy", body="still readable")
+    for viewer in (hooks["actor"], FakeUser(username="root", role="admin")):
+        hooks["actor"] = viewer
+        caplog.clear()
+        resp = client.get("/bugreport/")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert "<p>This body cannot be shown.</p>" in html
+        assert "<p>still readable</p>" in html
+        assert bad in caplog.text  # the operator can find the row
