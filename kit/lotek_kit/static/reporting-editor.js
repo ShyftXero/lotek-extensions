@@ -490,7 +490,7 @@
 
   // ---------------------------------------------------------------------------- caret helpers
 
-  function insertNodeAtCaret(root, node) {
+  function insertNodeAtCaret(root, node, keepSelection) {
     root.focus();
     var sel = window.getSelection();
     var range;
@@ -501,7 +501,8 @@
       range.selectNodeContents(root);
       range.collapse(false);
     }
-    range.deleteContents();
+    if (keepSelection) range.collapse(false);
+    else range.deleteContents();
     range.insertNode(node);
     range.setStartAfter(node);
     range.collapse(true);
@@ -741,7 +742,9 @@
   // clears it (and the transient preview node) by design.
   var pendingImageUploads = {};
 
-  function makePreviewImg(objectUrl, alt) {
+  var UPLOAD_IMAGE_TYPES = { "image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1 };
+
+  function makePreviewImg(alt) {
     var img = document.createElement("img");
     img.className = "fr-inline-image fr-inline-image-pending";
     // data-fr-preview marks this node as a NON-serializable transient (domToDoc drops it). Note we do
@@ -749,24 +752,61 @@
     // artifactId to serialize -- defense in depth for the "never persist a blank inlineImage" invariant.
     img.dataset.frPreview = "1";
     img.alt = alt || "";
-    img.setAttribute("src", safeImageSrc(objectUrl));
     img.contentEditable = "false";
     img.title = "Uploading…";
     return img;
   }
 
+  // UUIDv7 keeps upload retries on one attachment ID without a second store or schema column.
+  function newUploadId() {
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var timestamp = Date.now();
+    for (var i = 5; i >= 0; i--) {
+      bytes[i] = timestamp % 256;
+      timestamp = Math.floor(timestamp / 256);
+    }
+    bytes[6] = (bytes[6] & 15) | 112;
+    bytes[8] = (bytes[8] & 63) | 128;
+    var hex = Array.from(bytes, function (byte) { return byte.toString(16).padStart(2, "0"); }).join("");
+    return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" +
+      hex.slice(16, 20) + "-" + hex.slice(20);
+  }
+
   function uploadAndInsertImage(state, file) {
-    if (!window.LotekReportingOutbox) {
-      setStatus(state, "image upload unavailable (resilience outbox missing)", true);
+    if (!state.apiBase || state.imageUploadDisabledReason) {
+      setStatus(state, state.imageUploadDisabledReason || "Save this document before inserting images.", true);
       return;
     }
-    var tempId = "img-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-    var objectUrl = URL.createObjectURL(file);
-    var previewImg = makePreviewImg(objectUrl, file.name || "");
+    if (!UPLOAD_IMAGE_TYPES[file.type]) {
+      setStatus(state, "Use a PNG, JPEG, GIF, or WebP image. Use the file attachment control for other files.", true);
+      return;
+    }
+    if (state.maxImageBytes && file.size > state.maxImageBytes) {
+      setStatus(state, "Image exceeds the " + state.maxImageBytes + " byte upload limit.", true);
+      return;
+    }
+    if (!window.LotekReportingOutbox) {
+      setStatus(state, "Image upload is unavailable. Reload and try again.", true);
+      return;
+    }
+    var tempId = newUploadId();
+    var previewImg = makePreviewImg(file.name || "");
     previewImg.dataset.tempId = tempId;
-    insertNodeAtCaret(state.editableEl, previewImg);
-    pendingImageUploads[tempId] = { state: state, previewImg: previewImg, objectUrl: objectUrl };
-    setStatus(state, "uploading image…");
+    // Keep selected draft text. A failed upload must not delete the selection.
+    insertNodeAtCaret(state.editableEl, previewImg, true);
+    var meta = { state: state, previewImg: previewImg };
+    pendingImageUploads[tempId] = meta;
+    setStatus(state, "Uploading image...");
+
+    // The host permits raster data images, not blob URLs. Do not widen its CSP.
+    var reader = new FileReader();
+    reader.onload = function () {
+      if (pendingImageUploads[tempId] === meta && previewImg.parentNode) {
+        previewImg.setAttribute("src", safeImageSrc(reader.result));
+      }
+    };
+    reader.readAsDataURL(file);
 
     window.LotekReportingOutbox.enqueueUpload({
       tempId: tempId,
@@ -774,21 +814,13 @@
       blob: file,
       filename: file.name || "pasted-image.png",
       fields: {
-        placement: "inline", // NOTE: server currently ignores this and stores 'attached' (driver N1)
+        placement: "inline", // The server also lists inline images as attachments.
+        csrf_token: state.csrfToken || "",
+        upload_id: tempId,
         engagement_id: state.engagementId != null ? String(state.engagementId) : "",
         finding_id: state.findingId != null ? String(state.findingId) : "",
       },
     });
-  }
-
-  function revokePreview(meta) {
-    if (meta && meta.objectUrl) {
-      try {
-        URL.revokeObjectURL(meta.objectUrl);
-      } catch (e) {
-        /* already revoked or invalid -- nothing to clean up */
-      }
-    }
   }
 
   // Promote the transient preview into a real, serializable inlineImage node carrying the artifact id,
@@ -799,7 +831,6 @@
     if (!preview || !preview.parentNode) {
       // The node was removed before the upload resolved (editor destroyed / user deleted it). Nothing
       // to promote inline; the artifact still persisted server-side (as an attached artifact).
-      revokePreview(meta);
       return;
     }
     var real = inlineImageEl(
@@ -807,7 +838,6 @@
       data.url || (meta.state.artifactUrl ? meta.state.artifactUrl(data.id) : "")
     );
     preview.parentNode.replaceChild(real, preview);
-    revokePreview(meta);
     setStatus(meta.state, "image inserted");
     scheduleSave(meta.state); // persist the now-complete inlineImage (with a real artifactId)
   }
@@ -818,14 +848,17 @@
   function failInlineImage(meta, error) {
     var detail =
       (error && error.body && error.body.error) ||
+      (error && error.status === 403 && "You do not have permission to upload images.") ||
+      (error && error.status === 404 && "Report unavailable. Save or reload the report before retrying.") ||
+      (error && error.status === 503 && "File storage is unavailable. Try again later.") ||
+      (error && error.status === 413 && "Image exceeds the upload limit.") ||
       (error && error.status && "HTTP " + error.status) ||
       (error && error.message) ||
       "upload failed";
     if (meta.previewImg && meta.previewImg.parentNode) {
       meta.previewImg.parentNode.removeChild(meta.previewImg);
     }
-    revokePreview(meta);
-    setStatus(meta.state, "image upload failed (" + detail + ") — nothing was saved; paste again to retry", true);
+    setStatus(meta.state, "Image upload failed (" + detail + "). Draft text is unchanged. Insert the image again to retry.", true);
   }
 
   // Registered once per page (guarded below), not once per mounted editor instance: editor.js's
@@ -886,7 +919,12 @@
     });
     var fileInput = document.createElement("input");
     fileInput.type = "file";
-    fileInput.accept = "image/*";
+    fileInput.accept = "image/png,image/jpeg,image/gif,image/webp";
+    if (!state.apiBase || state.imageUploadDisabledReason) {
+      imgBtn.disabled = true;
+      imgBtn.title = state.imageUploadDisabledReason || "Save this document before inserting images.";
+      fileInput.disabled = true;
+    }
     fileInput.hidden = true;
     fileInput.addEventListener("change", function () {
       var file = fileInput.files && fileInput.files[0];
@@ -998,6 +1036,9 @@
       engagementId: opts.engagementId,
       block: opts.block,
       apiBase: opts.apiBase,
+      imageUploadDisabledReason: opts.imageUploadDisabledReason,
+      maxImageBytes: opts.maxImageBytes,
+      csrfToken: opts.csrfToken,
       user: opts.user,
       artifactUrl: opts.artifactUrl,
       dirty: false,
@@ -1017,7 +1058,8 @@
 
     var statusEl = document.createElement("div");
     statusEl.className = "fr-editor-status muted";
-    statusEl.textContent = "ready";
+    statusEl.setAttribute("role", "status");
+    statusEl.textContent = state.imageUploadDisabledReason || "ready";
     container.appendChild(statusEl);
     state.statusEl = statusEl;
 
@@ -1050,6 +1092,11 @@
     if (state.findingId != null) startPresence(state);  // presence stays finding-scoped (per-surface)
 
     return {
+      hasPendingUploads: function () {
+        return Object.keys(pendingImageUploads).some(function (id) {
+          return pendingImageUploads[id].state === state;
+        });
+      },
       getDoc: function () {
         return domToDoc(state.editableEl);
       },
@@ -1082,6 +1129,8 @@
     if (!container) throw new Error("LotekReportingEditor.mount: container element required");
     options = options || {};
     var ds = container.dataset || {};
+    var form = container.closest("form");
+    var csrf = form && form.querySelector('[name="csrf_token"]');
 
     var engagementId =
       options.engagementId != null ? options.engagementId : ds.engagementId;
@@ -1107,6 +1156,9 @@
       // No default: the kit primitive assumes no extension. The host supplies `apiBase` (data-api-base)
       // — scribble passes "/scribble/api" from its template — or explicit `uploadUrl` etc. later.
       apiBase: options.apiBase || ds.apiBase || "",
+      imageUploadDisabledReason: options.imageUploadDisabledReason || ds.imageUploadDisabledReason || "",
+      maxImageBytes: Number(options.maxImageBytes || ds.maxImageBytes) || 0,
+      csrfToken: options.csrfToken || (csrf && csrf.value) || "",
       user: options.user || ds.user || getAnonUser(),
       initialDoc: options.doc || readEmbeddedDoc(container),
       variableKeys: options.variableKeys || readVariableKeys(container),
@@ -1124,6 +1176,7 @@
 
   window.LotekReportingEditor = {
     mount: mount,
+    newUploadId: newUploadId,
     // Exposed for tests/tooling/debugging and for a future TipTap adapter that wants to reuse the
     // JSON<->DOM walkers instead of reimplementing them.
     _internal: { docToFragment: docToFragment, domToDoc: domToDoc, NODE: NODE, contentTarget: contentTarget },
