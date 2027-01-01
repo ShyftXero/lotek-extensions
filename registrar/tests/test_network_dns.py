@@ -685,6 +685,53 @@ def test_a_namecom_apex_record_is_swapped_and_not_doubled(namecom, apex):
     assert [r["answer"] for r in namecom.records] == ["192.0.2.7"]
 
 
+# One record under another spelling: the apex as "" or "@" or left out, and any letter case.
+_SPELLINGS = [
+    (rtype, asked, listed)
+    for rtype in ("TXT", "MX", "A")
+    for asked, listed in [({"name": ""}, ""), ({"name": ""}, "@"), ({"name": None}, "@"), ({}, ""),
+                          ({"name": "@"}, ""), ({"name": "@"}, "@"), ({"name": "WWW"}, "www")]
+] + [("txt", {"name": ""}, "@"), ("mx", {"name": "www"}, "www")]
+
+
+def _spelled(rtype, asked):
+    """The arguments of one replacing write, and the value it should leave."""
+    value = "192.0.2.7" if rtype == "A" else "new.example.net"
+    return {"domain": "example.com", "rtype": rtype, "value": value, **asked}, value
+
+
+@pytest.mark.parametrize("rtype,asked,listed", _SPELLINGS)
+def test_namecom_replaces_a_record_under_any_spelling_of_its_name(session_factory, namecom, rtype, asked,
+                                                                  listed):
+    namecom.records = [{**_live_record(listed), "type": rtype.upper()}]
+    args, value = _spelled(rtype, asked)
+    with session_factory() as db:
+        _domain(db, provider="namecom")
+        _run(db, "upsert_record", args, provider="namecom")
+    assert namecom.writes == [("PUT", "/v4/domains/example.com/records/7")]
+    assert [(r["type"], r["answer"]) for r in namecom.records] == [(rtype.upper(), value)]
+
+
+def test_namecom_called_directly_takes_an_empty_name_as_the_apex(namecom):
+    namecom.records = [_live_record("")]
+    get_dns("namecom").upsert_record("example.com", rtype="A", name="", value="192.0.2.7")
+    assert [r["answer"] for r in namecom.records] == ["192.0.2.7"]
+
+
+def test_another_type_or_name_is_still_a_record_of_its_own(namecom):
+    namecom.records = [{**_live_record(""), "type": "MX"}]
+    dns = get_dns("namecom")
+    dns.upsert_record("example.com", rtype="TXT", name="", value="x")
+    assert [(r["type"], r["host"]) for r in namecom.records] == [("MX", ""), ("TXT", "@")]
+
+
+def test_the_dry_run_keeps_one_record_for_every_spelling_of_its_name():
+    dns = drivers.NullDns()
+    for rtype, name in [("TXT", ""), ("TXT", "@"), ("txt", "@")]:
+        dns.upsert_record("example.com", rtype=rtype, name=name, value="x")
+    assert [(r["rtype"], r["name"]) for r in dns.list_records("example.com")] == [("TXT", "@")]
+
+
 # ── what the approver is told when it does not work ──────────────────────────────────────────────────
 
 
@@ -784,6 +831,30 @@ def test_the_real_digitalocean_dns_driver_sets_and_swaps_an_a_record(monkeypatch
     assert [(m, u, b["data"], b["ttl"]) for m, u, b in writes] == [
         ("POST", "/v2/domains/example.com/records", "192.0.2.7", 60),
         ("PUT", "/v2/domains/example.com/records/7", "192.0.2.8", 60)]
+
+
+@pytest.mark.parametrize("rtype,asked,listed", [s for s in _SPELLINGS if s[2]])  # it lists the apex as "@"
+def test_the_real_digitalocean_dns_driver_replaces_under_any_spelling(session_factory, monkeypatch, rtype,
+                                                                      asked, listed):
+    dns = get_dns("digitalocean", secrets={"digitalocean_key": "tok"})
+    record = {"id": 7, "type": rtype.upper(), "name": listed, "data": "old", "ttl": 300, "priority": None,
+              "port": None, "weight": None}
+
+    def routes(method, url, writes):
+        if url == "/v2/domains":
+            return 200, {"domains": [{"name": "example.com", "ttl": 1800, "zone_file": ""}], "links": {}}
+        if method == "GET":
+            return 200, {"domain_records": [record], "links": {}}
+        return 200, {"domain_record": {**record, **writes[-1][2]}}
+
+    writes = _fake_api(monkeypatch, dns._driver, routes)
+    monkeypatch.setattr(service, "get_dns", lambda provider, secrets=None: dns)
+    args, value = _spelled(rtype, asked)
+    with session_factory() as db:
+        _domain(db, provider="digitalocean")
+        _run(db, "upsert_record", args, provider="digitalocean")
+    assert [(m, u, b["data"]) for m, u, b in writes] == [
+        ("PUT", "/v2/domains/example.com/records/7", value)]
 
 
 def test_the_real_digitalocean_compute_driver_rotates(monkeypatch):

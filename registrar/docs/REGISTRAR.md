@@ -46,7 +46,8 @@ approval queue:
   Reject are scoped by the read rule below and are audited (`executed` / `rejected`). Rows are
   admin-only when unbound to an engagement, engagement-scoped otherwise.
 - **Servers** — name, kind (`static`/`transient`), state (`planned`/`active`/`missing`/`destroyed`),
-  provider, IP, role. Scoped by the read rule below.
+  provider, IP, role. Scoped by the read rule below. A server with no provider firewall after 30 minutes
+  shows **no firewall** and its provider ref (see *Servers without a firewall*).
 - **Domains** — name, provider, registered (yes/no).
 - **Recent actions** — the last 10 audit rows (time, verb, tier, result).
 
@@ -69,7 +70,7 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 
 | Table | Holds | Key columns / relationships |
 |---|---|---|
-| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
+| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `firewall_tag` (the `eng-<id>` tag the node was created with), `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
 | `registrar_domains` | Domain inventory | `name` (unique), `provider`, `registered`, `checked_out_to` (engagement soft ref; null = available) |
 | `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl`, `provider_ref` (the provider's record id). Only the A records Registrar sets are tracked |
 | `registrar_staged_actions` | Confirm-tier actions awaiting human approval | `verb`, `provider`, `args_json` (real args, needed to execute — never in the audit), `engagement_id`, `initiator_id`, `status` (pending/executed/rejected), `confirmed_by`, `confirmed_at` |
@@ -128,7 +129,8 @@ staged, never executed.
 - Name the target with **either** `server_id` (a server Registrar tracks) **or** `value` (the IPv4 address
   of any host). Both, or neither, is refused.
 - `server_id` resolves to the server's address when the action **executes**, not when it is staged.
-- `name` is relative to the domain. Use `@` for the apex.
+- `name` is relative to the domain. Use `@` for the apex. An empty name means the apex too, for every record
+  type.
 - name.com refuses a `ttl` under 300.
 - An engagement-bound action needs a domain checked out to that engagement, and a server of that
   engagement. An unbound action needs an admin approver. It adds a domain that has no row yet to the
@@ -160,6 +162,24 @@ Know this before you rotate on DigitalOcean:
   because the record still holds the address from before.
 - Destroying a droplet does not release its reserved IP. Release it at the provider, or it stays billed.
 
+### Servers without a firewall
+
+`create_node` and `set_firewall_rules` are two staged actions. If nobody approves the second one, the node
+keeps running and billing with at most its host ufw. Registrar flags such a node 30 minutes after creation:
+on the dashboard, and as `firewall_overdue: true` in both server lists.
+
+- The flag is worked out on each read. No job has to run.
+- The flag clears when a `set_firewall_rules` for the node's tag (`eng-<engagement_id>`) executes. A
+  firewall that was applied before the node was created counts too, because it attaches by tag.
+- A node that is created under the ref of a destroyed or missing one is a new node. It takes over the
+  inventory row with its own engagement, role, IP and 30 minutes. Of the old
+  node, the audit log keeps the ref and when it was created and destroyed, not its role or IP.
+- A node created without the tag stays flagged, because no engagement firewall can reach it.
+- Registrar never destroys a flagged node by itself. To tear it down, stage `destroy_node` with
+  `{"provider_ref": "<ref>"}`. A human approves it.
+- Only the `null` driver applies a firewall today. A node on a real provider stays flagged until its
+  driver can apply one.
+
 ### The two-person approval gate
 
 A staged (`confirm`-tier) action executes through **one path only** — the cookie-authed
@@ -190,7 +210,7 @@ authenticates in `before_request` and is gated by a required scope; identity com
 
 | Method | Path | Scope | Purpose |
 |---|---|---|---|
-| GET | `/registrar/machine/servers` | `read` | List servers visible to the token's principal (transient engagement-scoped; admin sees all). |
+| GET | `/registrar/machine/servers` | `read` | List servers visible to the token's principal (transient engagement-scoped; admin sees all). Each row carries `provider_ref` and `firewall_overdue`. |
 | GET | `/registrar/machine/domains` | `read` | List all domains (name, provider, registered, checkout). |
 | POST | `/registrar/machine/action` | `write` | Run a **direct**-tier verb inline (200); **stage** a confirm-tier verb (202). Never executes a confirm-tier verb. |
 | GET | `/registrar/machine/staged` | `read` | List pending staged (confirm-tier) actions awaiting a human approval. |

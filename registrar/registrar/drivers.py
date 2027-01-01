@@ -146,6 +146,12 @@ class ComputeDriver(ABC):
         return []
 
 
+def _record_key(rtype, name) -> tuple[str, str]:
+    """The one spelling of a record's type and name. An empty name and "@" are both the apex, and DNS ignores
+    letter case. Compare by this, or an upsert misses the live record and adds a second one beside it."""
+    return str(rtype or "A").upper(), str(name or "@").lower()
+
+
 class DnsDriver(ABC):
     """Manage DNS. ``upsert_record`` is confirm-tier — a record write takes effect at third-party
     resolvers and is cached for its TTL, so its effect is outward (B4)."""
@@ -279,6 +285,7 @@ class NullDns(DnsDriver):
         return [r for r in self._records if r["domain"] == domain]
 
     def upsert_record(self, domain: str, *, rtype: str, name: str, value: str, ttl: int = 300) -> dict:
+        rtype, name = _record_key(rtype, name)
         rec = {"id": uuid.uuid4().hex[:8], "domain": domain, "rtype": rtype,
                "name": name, "value": value, "ttl": ttl}
         self._records = [r for r in self._records
@@ -769,9 +776,10 @@ class LibcloudDns(DnsDriver):
         ]
 
     def upsert_record(self, domain: str, *, rtype: str, name: str, value: str, ttl: int = 300) -> dict:
+        rtype, name = _record_key(rtype, name)
         zone = self._zone(domain)
         existing = [r for r in self._driver.list_records(zone)
-                    if r.name == name and str(r.type) == rtype]
+                    if _record_key(r.type, r.name) == (rtype, name)]
         if existing:
             rec = self._driver.update_record(existing[0], name=name, type=rtype, data=value,
                                              extra={"ttl": ttl})
@@ -821,7 +829,7 @@ class NameComDns(DnsDriver):
 
     def list_records(self, domain: str) -> list[dict]:
         data = self._req("GET", f"domains/{domain}/records")
-        # name.com takes an empty host and "@" both as the apex. Use one name, so an upsert finds the record.
+        # name.com takes an empty host and "@" both as the apex. Show one name.
         return [
             {"id": str(r["id"]), "rtype": r["type"], "name": r.get("host") or "@", "value": r["answer"],
              "ttl": r.get("ttl", 300)}
@@ -829,7 +837,9 @@ class NameComDns(DnsDriver):
         ]
 
     def upsert_record(self, domain: str, *, rtype: str, name: str, value: str, ttl: int = 300) -> dict:
-        existing = [r for r in self.list_records(domain) if r["rtype"] == rtype and r["name"] == name]
+        rtype, name = _record_key(rtype, name)
+        existing = [r for r in self.list_records(domain)
+                    if _record_key(r["rtype"], r["name"]) == (rtype, name)]
         if existing:
             rec_id = existing[0]["id"]
             body = {"host": name, "type": rtype, "answer": value, "ttl": ttl}
