@@ -8,7 +8,7 @@ import tomllib
 
 from scribble.seed.loader import _VULNS_DIR, import_vulns_from_toml_dir
 
-_EXPECTED_COUNT = 20
+_EXPECTED_COUNT = 21
 
 
 def test_vulns_dir_has_expected_toml_count():
