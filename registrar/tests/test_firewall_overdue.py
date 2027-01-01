@@ -70,6 +70,20 @@ def test_approved_firewall_clears_the_flag(session_factory):
         assert _overdue(db) == set()
 
 
+def test_a_node_with_its_own_firewall_is_never_flagged(session_factory, do_api, monkeypatch):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "tok")
+    args = {"name": "box", "engagement_id": str(ENG),
+            "firewall_rules": [{"protocol": "tcp", "port": 22, "source": "10.0.0.1"}]}
+    with session_factory() as db:
+        for provider in ("null", "digitalocean"):
+            service.execute_self_serve(db, verb="create_node", provider=provider, args=args,
+                                       engagement_id=ENG, is_interactive=True, can_write=True)
+        _age_all(db)
+        rows = db.scalars(select(Server)).all()
+        assert len(rows) == 2 and all(r.firewall_tag.startswith("box-") for r in rows)
+        assert _overdue(db) == set()
+
+
 def test_firewall_applied_before_the_node_counts(session_factory):
     # A provider firewall attaches by tag, so a later node with that tag is covered from its first boot.
     with session_factory() as db:

@@ -10,8 +10,6 @@ import inspect
 import json
 import uuid
 
-import pytest
-
 from registrar import service, tunnel
 from registrar.cloudinit import DEFAULT_INBOUND_PORTS, default_firewall_rules, render_cloud_init
 from registrar.deps import firewall_default_args, guacd_firewall_source
@@ -259,7 +257,7 @@ def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
     captured = {}
 
     class _Fake:
-        def __init__(self, key, secret, **kw):
+        def __init__(self, key, secret=None, **kw):
             captured["key"] = key
 
         def list_nodes(self):
@@ -269,7 +267,7 @@ def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}),
     )
     get_compute("digitalocean", secrets={"digitalocean_key": "from-host"})
     assert captured["key"] == "from-host"
@@ -280,14 +278,14 @@ def test_libcloud_falls_back_to_env_when_the_host_secret_is_absent(monkeypatch):
     captured = {}
 
     class _Fake:
-        def __init__(self, key, secret, **kw):
+        def __init__(self, key, secret=None, **kw):
             captured["key"] = key
 
     monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}),
     )
     get_compute("digitalocean", secrets={})
     assert captured["key"] == "from-env"
@@ -343,7 +341,7 @@ class _FakeLibcloudDriver:
     """Minimal apache-libcloud ``NodeDriver`` stand-in. Records the ``create_node`` call so a test can
     assert how ``LibcloudCompute`` resolved size/region/image and mapped the per-provider kwargs."""
 
-    def __init__(self, key, secret, **kw):
+    def __init__(self, key, secret=None, **kw):
         self.init_kw = kw
         self.create_kwargs = None
 
@@ -378,9 +376,9 @@ def _install_fake_libcloud(monkeypatch, provider_attrs):
 
 def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monkeypatch):
     """DigitalOcean: explicit size/region/image resolve to the matching libcloud objects; ssh keys,
-    user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_tags; NodeInfo carries the node's
+    user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_create_attr; NodeInfo carries the node's
     fields."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "DIGITAL_OCEAN"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     info = driver.create_node(
@@ -393,11 +391,13 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
     assert call["size"].id == "s-4vcpu-8gb"         # explicit size resolved
     assert call["location"].id == "sfo3"            # explicit region resolved
     assert call["image"].id == "ubuntu-22-04-x64"   # explicit image resolved
-    # DigitalOcean -> ex_user_data (never ex_userdata), plus ex_ssh_key_ids and ex_tags.
+    # DigitalOcean -> ex_user_data (never ex_userdata), plus ex_ssh_key_ids and
+    # ex_create_attr (it has no ex_tags).
     assert call["ex_user_data"] == "#cloud-config\nusers: []\n"
     assert "ex_userdata" not in call
     assert call["ex_ssh_key_ids"] == ["key-1", "key-2"]
-    assert call["ex_tags"] == ["eng-abc", "redirector"]
+    assert call["ex_create_attr"] == {"tags": ["eng-abc", "redirector"]}
+    assert "ex_tags" not in call
     # NodeInfo mirrors the fake node.
     assert info.provider_ref == "do-droplet-42"
     assert info.name == "edge"
@@ -408,7 +408,7 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
 def test_libcloud_create_node_falls_back_to_ubuntu_22_and_default_size_region(monkeypatch):
     """image=None -> the ubuntu-22 image is chosen by NAME (not list position); size/region default to
     s-1vcpu-1gb / nyc1."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "DIGITAL_OCEAN"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     driver.create_node(name="edge")  # no size/region/image -> defaults + ubuntu-22 fallback
@@ -436,75 +436,52 @@ def test_libcloud_create_node_aws_maps_user_data_to_ex_userdata(monkeypatch):
     assert call["ex_tags"] == ["eng-xyz"]
 
 
-# ── DigitalOcean firewall adapter (fake driver, no libcloud) ────────────────────────────────────────
+# ── DigitalOcean firewall adapter (real libcloud driver, fake HTTP) ──────────────────────────────────
 
 
-class _FakeFirewall:
-    def __init__(self, name, outbound_rules=None):
-        self.name = name
-        self.outbound_rules = list(outbound_rules or [])
+def _do_driver():
+    return get_compute("digitalocean", secrets={"digitalocean_key": "tok"})._driver
 
 
-class _FakeDo:
-    def __init__(self):
-        self.created = []
-        self.updated = []
-        self._have = []
-
-    def ex_list_firewalls(self):
-        return list(self._have)
-
-    def ex_create_firewall(self, name, inbound_rules, outbound_rules, tags):
-        self.created.append({"name": name, "rules": inbound_rules,
-                             "outbound": outbound_rules, "tags": tags})
-        self._have.append(_FakeFirewall(name, outbound_rules))
-
-    def ex_update_firewall(self, fw, inbound_rules, outbound_rules):
-        self.updated.append({"name": fw.name, "rules": inbound_rules, "outbound": outbound_rules})
-        fw.outbound_rules = list(outbound_rules)
-
-
-def test_do_firewall_creates_then_updates_one_firewall_per_tag():
-    driver = _FakeDo()
+def test_do_firewall_creates_then_updates_one_firewall_per_tag(do_api):
     rules = default_firewall_rules(source="10.0.0.5/32")
-    first = apply_do_firewall(driver, tag="eng-1", rules=rules)
+    first = apply_do_firewall(_do_driver(), tag="eng-1", rules=rules)
     assert first["updated"] is False
-    assert driver.created[0]["name"] == "registrar-eng-1"
-    assert driver.created[0]["tags"] == ["eng-1"]
-    ports = [r["ports"] for r in driver.created[0]["rules"]]
-    assert ports == ["22", "80", "443"]
-    assert driver.created[0]["rules"][0]["sources"] == {"addresses": ["10.0.0.5/32"]}
+    created = do_api.firewalls[0]
+    assert created["name"] == "registrar-eng-1"
+    assert created["tags"] == ["eng-1"]
+    assert [r["ports"] for r in created["inbound_rules"]] == ["22", "80", "443"]
+    assert created["inbound_rules"][0]["sources"] == {"addresses": ["10.0.0.5/32"]}
     # An inbound-only rule set is egress FAIL-CLOSED: no outbound is inferred (a DO firewall with no
     # outbound rules denies all egress). Open egress must be an explicit, composed decision — never silent.
-    assert driver.created[0]["outbound"] == []
+    assert created["outbound_rules"] == []
+    # DigitalOcean refuses a firewall on a tag that does not exist, so the tag comes first.
+    posts = [p for m, p, _ in do_api.calls if m == "POST"]
+    assert posts == ["/v2/tags", "/v2/firewalls"]
 
-    second = apply_do_firewall(driver, tag="eng-1", rules=default_firewall_rules(source="10.0.0.5/32"))
+    second = apply_do_firewall(_do_driver(), tag="eng-1", rules=default_firewall_rules(source="10.0.0.9/32"))
     assert second["updated"] is True
-    assert len(driver.created) == 1
-    assert driver.updated[0]["name"] == "registrar-eng-1"
+    assert len(do_api.firewalls) == 1
+    assert do_api.firewalls[0]["inbound_rules"][0]["sources"] == {"addresses": ["10.0.0.9/32"]}
 
 
-def test_do_firewall_uses_composed_outbound_rules():
+def test_do_firewall_uses_composed_outbound_rules(do_api):
     from registrar.cloudinit import compose_firewall_rules
-    driver = _FakeDo()
-    apply_do_firewall(driver, tag="eng-1",
+    apply_do_firewall(_do_driver(), tag="eng-1",
                       rules=compose_firewall_rules(relay_ip="10.1.1.1", outbound_open=True))
-    assert [r["protocol"] for r in driver.created[0]["outbound"]] == ["tcp", "udp", "icmp"]
+    sent = [(r["protocol"], r["ports"]) for r in do_api.firewalls[0]["outbound_rules"]]
+    assert sent == [("tcp", "0"), ("udp", "0"), ("icmp", "0")]  # DigitalOcean writes "every port" as 0
 
 
-def test_do_firewall_update_preserves_existing_outbound():
+def test_do_firewall_update_preserves_existing_outbound_and_droplets(do_api):
     from registrar.cloudinit import compose_firewall_rules
-    driver = _FakeDo()
-    apply_do_firewall(driver, tag="eng-1",
+    apply_do_firewall(_do_driver(), tag="eng-1",
                       rules=compose_firewall_rules(relay_ip="10.1.1.1", outbound_open=True))
+    do_api.firewalls[0]["droplet_ids"] = [5]
     # A later inbound-only edit must NOT clobber egress to empty: existing outbound rules are preserved.
-    apply_do_firewall(driver, tag="eng-1", rules=default_firewall_rules(source="10.0.0.9/32"))
-    assert [r["protocol"] for r in driver.updated[0]["outbound"]] == ["tcp", "udp", "icmp"]
-
-
-def test_do_firewall_without_the_methods_raises():
-    with pytest.raises(NotImplementedError):
-        apply_do_firewall(object(), tag="eng-1", rules=[])
+    apply_do_firewall(_do_driver(), tag="eng-1", rules=default_firewall_rules(source="10.0.0.9/32"))
+    assert [r["protocol"] for r in do_api.firewalls[0]["outbound_rules"]] == ["tcp", "udp", "icmp"]
+    assert do_api.firewalls[0]["droplet_ids"] == [5]
 
 
 # ── guacamole framing ───────────────────────────────────────────────────────────────────────────────

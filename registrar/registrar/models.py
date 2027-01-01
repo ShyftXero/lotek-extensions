@@ -35,7 +35,8 @@ class Server(Base, UuidPk, TimestampMixin):
     provider_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)  # e.g. DO droplet id
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     role: Mapped[str | None] = mapped_column(String(120), nullable=True)  # e.g. "redirector", "c2"
-    # The engagement tag (``eng-<id>``) the node was CREATED with. A provider firewall attaches by tag, so
+    # The tag of the node's own firewall (``box-...``), or else the engagement tag (``eng-<id>``) it was
+    # CREATED with. A provider firewall attaches by tag, so
     # a node without one is never covered, whatever its engagement_id says.
     firewall_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

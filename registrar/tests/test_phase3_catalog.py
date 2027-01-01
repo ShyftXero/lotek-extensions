@@ -7,8 +7,10 @@ caches per provider and fails soft to the null catalog so the form never renders
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from registrar import service
-from registrar.drivers import CatalogOption, LibcloudCompute, NullCompute
+from registrar.drivers import CatalogOption, LibcloudCompute, NullCompute, _region_label
 
 # --- null backend static catalogs ----------------------------------------------
 
@@ -21,64 +23,32 @@ def test_null_backend_catalogs_are_populated_and_shaped():
 
 # --- libcloud probing + labels -------------------------------------------------
 
-class _Size:
-    def __init__(self, id, ram=None, disk=None, extra=None):
-        self.id = id
-        self.ram = ram
-        self.disk = disk
-        self.extra = extra or {}
+def _do():
+    return LibcloudCompute("digitalocean", secrets={"digitalocean_key": "tok"})
 
 
-class _Img:
-    def __init__(self, id, name, type_=None):
-        self.id = id
-        self.name = name
-        self.extra = {"type": type_} if type_ else {}
+def test_digitalocean_sizes_show_cpu_memory_disk_and_price(do_api):
+    size = _do().list_sizes()[0]
+    assert size.id == "s-1vcpu-1gb"
+    assert size.label == "s-1vcpu-1gb — 1 vCPU / 1 GB RAM / 25 GB disk / $6/month"
 
 
-class _Loc:
-    def __init__(self, id, name=None):
-        self.id = id
-        self.name = name
+def test_digitalocean_images_are_distributions_named_and_grouped(do_api):
+    """The id is the slug, because that is what the default-image setting holds. DigitalOcean leaves the
+    distribution out of the name. The account's snapshot is not offered."""
+    assert [(i.id, i.label, i.group) for i in _do().list_images()] == [
+        ("debian-12-x64", "Debian 12 x64", "Debian"),
+        ("ubuntu-22-04-x64", "Ubuntu 22.04 (LTS) x64", "Ubuntu"),
+        ("ubuntu-24-04-x64", "Ubuntu 24.04 (LTS) x64", "Ubuntu"),
+    ]
 
 
-class _Driver:
-    def __init__(self, *a, **k):
-        pass
-
-    def list_sizes(self):
-        return [_Size("s-1vcpu-1gb", ram=1024, disk=25, extra={"vcpus": 1})]
-
-    def list_locations(self):
-        return [_Loc("nyc1", "New York 1"), _Loc("sfo3")]
-
-    def list_images(self):
-        return [_Img("ubuntu-22-04-x64", "Ubuntu 22.04", "distribution"),
-                _Img("snap-123", "my snapshot", "snapshot")]
+def test_digitalocean_regions_are_labelled_with_their_name(do_api):
+    assert [(r.id, r.label) for r in _do().list_regions()] == [("nyc1", "New York 1 (nyc1)")]
 
 
-def _lc(monkeypatch):
-    monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
-    monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Driver)
-    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}))
-    return LibcloudCompute("digitalocean")
-
-
-def test_libcloud_list_sizes_builds_a_human_label(monkeypatch):
-    sizes = _lc(monkeypatch).list_sizes()
-    assert sizes[0].id == "s-1vcpu-1gb"
-    assert "1 vCPU" in sizes[0].label and "1 GB RAM" in sizes[0].label and "25 GB disk" in sizes[0].label
-
-
-def test_libcloud_list_images_keeps_only_distributions_on_do(monkeypatch):
-    imgs = _lc(monkeypatch).list_images()
-    assert [i.id for i in imgs] == ["ubuntu-22-04-x64"]  # the snapshot is filtered out
-
-
-def test_libcloud_list_regions_labels_with_name_when_present(monkeypatch):
-    regions = {r.id: r.label for r in _lc(monkeypatch).list_regions()}
-    assert regions["nyc1"] == "New York 1 (nyc1)"
-    assert regions["sfo3"] == "sfo3"  # no name -> bare id
+def test_region_without_a_name_shows_its_id():
+    assert _region_label(SimpleNamespace(id="sfo3", name=None)) == "sfo3"
 
 
 # --- provider_catalog cache + fail-soft ----------------------------------------

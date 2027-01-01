@@ -94,6 +94,15 @@ self-serves. A denied operator (intern, contractor) can still STAGE a request fo
 operator or admin to approve. A PAT/agent can never provision directly regardless of this list."""
 
 [[settings]]
+key = "default_provider"
+label = "Default provider"
+type = "choice"
+choices = ["digitalocean", "null"]
+default = "digitalocean"
+group = "Provisioning"
+help = "Provider pre-selected on the provision form. null is a dry run that creates nothing."
+
+[[settings]]
 key = "default_size"
 label = "Default server size"
 type = "str"
@@ -123,11 +132,9 @@ label = "lotek relay host (inbound SSH source)"
 type = "str"
 default = "lotek-pentest.com"
 group = "Firewall"
-help = """Hostname whose resolved IP is the default inbound source for the engagement provider firewall, so
-lotek keeps reach. PREVIEW ONLY TODAY: it is shown in the provision form and re-asserted by set_firewall_rules
-for drivers that expose a firewall API, but the shipped libcloud DigitalOcean driver has NO firewall API, so
-no provider firewall is applied for DO yet (needs the DO REST API). The live inbound control
-is the box's cloud-init ufw at boot, locked to the configured guacd source."""
+help = """Host that may always reach SSH on a new server (and RDP on Windows). Its IP is resolved when the
+server is created and stored in the rule. The rule cannot be removed. If the name does not resolve, no server
+is created."""
 
 [[settings]]
 key = "fw_allow_current_ip"
@@ -135,8 +142,16 @@ label = "Offer operator's current IP for inbound SSH"
 type = "bool"
 default = false
 group = "Firewall"
-help = """When on, the provision form pre-checks 'add my current IP' (from request headers) as an additional
-inbound source in the firewall preview."""
+help = "When on, 'Allow SSH from my current IP' is already ticked on the provision form."
+
+[[settings]]
+key = "fw_inbound_rules"
+label = "Default inbound rules"
+type = "str"
+default = ""
+group = "Firewall"
+help = """Further inbound rules the provision form starts with. Write protocol, port and source, and separate
+rules with a semicolon: tcp 443 0.0.0.0/0; udp 51820 198.51.100.0/24. SSH from the relay host is always added."""
 
 [[settings]]
 key = "fw_outbound_open"
@@ -144,10 +159,27 @@ label = "Outbound firewall wide open by default"
 type = "bool"
 default = true
 group = "Firewall"
-help = """Egress posture of the COMPOSED engagement firewall (the preview): on = unrestricted egress, off =
-egress default-deny. PREVIEW ONLY TODAY — this does NOT affect a provisioned box's egress: cloud-init sets
-`ufw default allow outgoing` (outbound open) at boot regardless, and no DO provider firewall is applied
-(libcloud has no DO firewall API). Wiring the composed firewall for DO is planned."""
+help = "When off, a new server may only send what the outbound rules allow."
+
+[[settings]]
+key = "fw_outbound_rules"
+label = "Default outbound rules"
+type = "str"
+default = ""
+group = "Firewall"
+help = """Outbound rules the provision form starts with, used only when outbound traffic is restricted. Write
+protocol, port and destination, and separate rules with a semicolon: udp 53 0.0.0.0/0; tcp 443 0.0.0.0/0."""
+
+# PER-USER: each operator edits only their own, on the host's Account page, with no admin. Public keys
+# are not secrets, which this table does not support.
+[[user_settings]]
+key = "ssh_public_keys"
+label = "My SSH public keys"
+type = "str"
+default = ""
+group = "Provisioning"
+help = """Public keys offered, already ticked, when you provision a server. Separate several with a comma.
+Never enter a private key."""
 
 # Tables this extension OWNS. tests/test_extension_schema.py requires this block.
 [db]

@@ -14,8 +14,10 @@ this fixture does too.
 from __future__ import annotations
 
 import functools
+import json
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from flask import Flask, jsonify
@@ -81,6 +83,83 @@ def install_setting(app, **values):
     app.extensions["registrar"].extras["extension_setting"] = (
         lambda key, default=None: values.get(key, default)
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_live_dns(monkeypatch):
+    """Every name resolves, to one fixed address. The relay guard refuses a firewall change when the relay
+    does not resolve, so a test must not depend on the network for it. A test can patch this again."""
+    monkeypatch.setattr("socket.gethostbyname", lambda host: "203.0.113.1")
+
+
+class FakeDigitalOcean:
+    """DigitalOcean's HTTP API, just enough of it, behind the REAL libcloud driver. A hand-written driver
+    class once accepted arguments that libcloud refuses, so every DigitalOcean create was broken while the
+    tests passed. Faking only the connection keeps libcloud's own signatures in the test."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.firewalls: list[dict] = []
+        self.droplets: list[dict] = []
+        self.own_images: list[dict] = []  # snapshots and apps: first in the full list, never a distribution
+        self.withdrawn: set[str] = set()  # slugs of stock images that are not offered any more
+        self.fail_on: str | None = None  # a path whose request the API refuses
+
+    def request(self, path, params=None, data=None, method="GET", **_kw):
+        body = json.loads(data) if data else None
+        self.calls.append((method, path, body))
+        if self.fail_on == path and method != "GET":
+            raise RuntimeError("refused by the API")
+        status = 200
+        out: dict = {"links": {}}
+        if path == "/v2/images":
+            images = [
+                {"id": 11, "name": "12 x64", "distribution": "Debian", "slug": "debian-12-x64"},
+                {"id": 12, "name": "22.04 (LTS) x64", "distribution": "Ubuntu", "slug": "ubuntu-22-04-x64"},
+                {"id": 13, "name": "24.04 (LTS) x64", "distribution": "Ubuntu", "slug": "ubuntu-24-04-x64"},
+            ]
+            images = [i for i in images if i["slug"] not in self.withdrawn]
+            if (params or {}).get("type") != "distribution":
+                images = [*self.own_images, *images,
+                          {"id": 14, "name": "my snapshot", "distribution": "Ubuntu", "slug": None}]
+            out["images"] = [{"public": True, "regions": [], "min_disk_size": 1, "created_at": "", **i}
+                             for i in images]
+        elif path == "/v2/sizes":
+            out["sizes"] = [{"slug": "s-1vcpu-1gb", "memory": 1024, "disk": 25, "transfer": 1, "vcpus": 1,
+                             "price_hourly": 0.00893, "price_monthly": 6.0, "regions": ["nyc1"]}]
+        elif path == "/v2/regions":
+            out["regions"] = [{"slug": "nyc1", "name": "New York 1", "available": True, "features": []}]
+        elif path == "/v2/firewalls" and method == "POST":
+            self.firewalls.append({"id": f"fw-{len(self.firewalls) + 1}", **body})
+        elif path == "/v2/firewalls":
+            out["firewalls"] = list(self.firewalls)
+        elif path.startswith("/v2/firewalls/"):
+            fw_id = path.rsplit("/", 1)[1]
+            self.firewalls = [f for f in self.firewalls if f["id"] != fw_id]
+            if method == "PUT":
+                self.firewalls.append({"id": fw_id, **body})
+        elif path == "/v2/droplets" and method == "POST":
+            droplet = {"id": 77, "status": "new", "created_at": "2026-01-01T00:00:00Z",
+                       "networks": {"v4": []}, "name": body["name"], "tags": body.get("tags", [])}
+            self.droplets.append(droplet)
+            out["droplet"] = droplet
+        elif path == "/v2/droplets":
+            out["droplets"] = list(self.droplets)
+        elif path.startswith("/v2/droplets/") and method == "DELETE":
+            self.droplets, status = [], 204
+        return SimpleNamespace(object=out, status=status)
+
+    def sent(self, method: str, path: str) -> list[dict | None]:
+        return [body for m, p, body in self.calls if (m, p) == (method, path)]
+
+
+@pytest.fixture
+def do_api(monkeypatch):
+    """Every DigitalOcean driver built in the test talks to this fake API instead of the network."""
+    from libcloud.common.digitalocean import DigitalOcean_v2_Connection
+    api = FakeDigitalOcean()
+    monkeypatch.setattr(DigitalOcean_v2_Connection, "request", lambda self, *a, **kw: api.request(*a, **kw))
+    return api
 
 
 def _maybe_call(value):

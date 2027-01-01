@@ -168,6 +168,8 @@ def approve_staged(staged_id: uuid.UUID):
             abort(403, str(e))
         except ConfirmationRequired as e:
             abort(409, str(e))
+        except ValueError as e:  # the driver or the relay guard refused it, such as an unknown size
+            abort(400, str(e))
         return jsonify(status=result.status, detail=result.detail), 200
 
 

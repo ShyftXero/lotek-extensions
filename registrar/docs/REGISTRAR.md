@@ -51,12 +51,59 @@ approval queue:
 - **Domains** — name, provider, registered (yes/no).
 - **Recent actions** — the last 10 audit rows (time, verb, tier, result).
 
-There is still no create/destroy *button* — an outward change is STAGED through the API's tiered
-`action` flow (below) and only ever executed by a second human clicking **Approve** here. A `can_write`
+**`/registrar/provision`** creates a server (see the next section). There is no destroy button. Every other
+outward change is STAGED through the API's tiered `action` flow (below) and executed by a second human
+clicking **Approve** here. A `can_write`
 host signal gates the Approve/Reject controls; `service.approve`/`service.reject` are the enforcement
 (interactive session, confirmer ≠ initiator for approve, live write authz, engagement-operator
 re-check). Approval remains **absent from the machine surface** on purpose (INV-EXT-02): a PAT stages,
 a human approves.
+
+### Provision a server
+
+A signed-in operator creates a server directly, with no second person. An operator on the
+`provision_deny_operators` list stages a request instead. A PAT can never create one: it stages.
+
+- **Pickers.** Size, region and image come from the provider. A DigitalOcean size shows its monthly price.
+  Images are grouped by distribution. If the provider cannot be read, a built-in list is shown.
+  A default from the settings that the list lacks stays selected and is marked **not offered**.
+- **No substitutes.** Size, region and image must match what the provider offers exactly. Otherwise no server
+  is created. With no image named, the image is `ubuntu-22-04-x64`.
+- **Keys.** Save your SSH public keys on your lotek Account page. The form lists them, already ticked. Pick
+  zero or more, and paste others one per line. A server with no key has no SSH login.
+- **Errors.** A rejected submit, a switched provider and **Update preview** all keep what you entered.
+
+**Firewall.** The form shows the exact rules the server gets. The same set goes to the provider firewall and
+to the server's own ufw. On DigitalOcean each server has its own firewall, which exists before the server
+does. If DigitalOcean refuses the firewall, no server is created.
+
+On a provider other than `digitalocean` and `null`, only the server's own ufw can hold the rules. There,
+`create_node` with `firewall_rules` is refused if it has no `username`, has its own `user_data`, or names a
+Windows image. The ufw does not hold `icmp` rules, and it needs an image that runs cloud-init.
+
+| Direction | Default |
+|---|---|
+| Inbound | SSH (22) from the relay host only. On a Windows image also RDP (3389) from it. |
+| Inbound, opt-in | SSH from your current IP. |
+| Outbound | Open. |
+
+- The relay host is `fw_relay_host`. Its IP is resolved when the server is created and stored in the rule.
+  The rule is always put back if it is missing. If the name does not resolve, no server is created, and a
+  staged `set_firewall_rules` or `create_node` with `firewall_rules` is refused. The exception is a request
+  that was staged while the name resolved: it holds the address of that day.
+- **Update preview** names each rule that is wrong and shows the others. After a change, the preview is marked
+  **out of date** until you update it.
+- If `guacd_source` (or else `guacd_host`) is not a loopback address, it may reach SSH too.
+- Write your own rules as `<protocol> <port> <address>`, one per line: `tcp 443 0.0.0.0/0`,
+  `udp 8000-9000 198.51.100.0/24`, `icmp 0.0.0.0/0`. An address is an IP or a CIDR.
+- Restricted outbound traffic also applies at first boot. Without DNS and web access the baseline packages
+  cannot install.
+- DigitalOcean adds up all firewalls on a server. Rules set for an engagement with `set_firewall_rules` come
+  on top of the server's own.
+
+**Settings** (admin): default provider, size, region, image and username, and the whole default firewall
+(`fw_relay_host`, `fw_allow_current_ip`, `fw_inbound_rules`, `fw_outbound_open`, `fw_outbound_rules`). In a
+setting, separate rules with a semicolon.
 
 ---
 
@@ -70,7 +117,7 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 
 | Table | Holds | Key columns / relationships |
 |---|---|---|
-| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `firewall_tag` (the `eng-<id>` tag the node was created with), `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
+| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `firewall_tag` (the tag of the node's own firewall, else the `eng-<id>` tag it was created with), `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
 | `registrar_domains` | Domain inventory | `name` (unique), `provider`, `registered`, `checked_out_to` (engagement soft ref; null = available) |
 | `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl` |
 | `registrar_staged_actions` | Confirm-tier actions awaiting human approval | `verb`, `provider`, `args_json` (real args, needed to execute — never in the audit), `engagement_id`, `initiator_id`, `status` (pending/executed/rejected), `confirmed_by`, `confirmed_at` |
@@ -115,7 +162,9 @@ staged, never executed.
 
 ### Servers without a firewall
 
-`create_node` and `set_firewall_rules` are two staged actions. If nobody approves the second one, the node
+A server from the provision form has its own firewall from the start, so it is never flagged. Through the
+API, `create_node` and `set_firewall_rules` are two staged actions, unless `create_node` carries
+`firewall_rules`. If nobody approves the second one, the node
 keeps running and billing with at most its host ufw. Registrar flags such a node 30 minutes after creation:
 on the dashboard, and as `firewall_overdue: true` in both server lists.
 
@@ -128,10 +177,13 @@ on the dashboard, and as `firewall_overdue: true` in both server lists.
 - A node created without the tag stays flagged, because no engagement firewall can reach it.
 - Registrar never destroys a flagged node by itself. To tear it down, stage `destroy_node` with
   `{"provider_ref": "<ref>"}`. A human approves it.
-- Only the `null` driver applies a firewall today. A node on a real provider stays flagged until its
+- The `null` and `digitalocean` drivers apply a firewall. A node on another provider stays flagged until its
   driver can apply one.
 
 ### The two-person approval gate
+
+The provision form lets an interactive operator who is not on the deny-list create a server without this
+gate. Everything staged still needs it.
 
 A staged (`confirm`-tier) action executes through **one path only** — the cookie-authed
 `POST /registrar/api/staged/<id>/approve`. Server-side, that path requires **all** of:
@@ -232,7 +284,8 @@ so its row is marked destroyed.
 
 - **Confirm-tier is human-only; a PAT can only stage.** No machine approval route exists. Approval
   requires an interactive session, a *different* confirmer, live write authz, and (for engagement-bound
-  actions) a re-checked operator capability.
+  actions) a re-checked operator capability. The one exception to the different confirmer is an interactive
+  operator who uses the provision form.
 - **Fail closed on unknown verbs.** Anything not in the driver verb tables is confirm-tier → staged,
   never executed.
 - **The machine API fails closed (503) with no host.** Standalone Registrar has no PAT scheme, so a
