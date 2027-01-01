@@ -206,7 +206,7 @@ def test_the_sms_audit_detail_carries_no_recipient_or_body(pat_client, hooks):
 def _add_server(session_factory, *, kind, engagement_id=None, name="srv"):
     with session_factory() as db:
         row = Server(kind=kind, state=ServerState.planned, name=name, provider="null",
-                     engagement_id=engagement_id)
+                     engagement_ids=[engagement_id] if engagement_id else [])
         db.add(row)
         db.commit()
         return row.id
