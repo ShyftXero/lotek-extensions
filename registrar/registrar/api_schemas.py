@@ -33,15 +33,24 @@ class ActionRequest(BaseModel):
         ...,
         description=(
             "Registrar driver verb. "
-            "Direct-tier (run inline): 'list_nodes', 'list_records'. "
+            "Direct-tier (run inline): 'list_nodes', 'list_records'. On any provider but 'null' "
+            "they need an admin. "
             "Confirm-tier (staged, human-approved): 'create_node', 'destroy_node', "
-            "'start_node', 'stop_node', 'restart_node', 'upload_ssh_key', 'set_firewall_rules', "
+            "'start_node', 'stop_node', 'restart_node', 'rotate_ip', 'upload_ssh_key', "
+            "'set_firewall_rules', "
             "'upsert_record', 'delete_record', 'register_domain', 'send_sms'. "
             "An unrecognized verb is treated as confirm-tier and staged, never executed."
         ),
     )
     provider: str | None = Field("null", description="Provider slug; 'null' for the no-op provider.")
-    args: dict[str, Any] | None = Field(None, description="Verb arguments.")
+    args: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "Verb arguments. 'rotate_ip' takes 'provider_ref'. 'upsert_record' takes 'domain', 'rtype', "
+            "'name' (relative to the domain, '@' for the apex), 'ttl', and 'value'. An A record takes "
+            "either 'value' (an IPv4 address) or 'server_id' (a tracked server), not both."
+        ),
+    )
     engagement_id: str | None = Field(
         None,
         description=(

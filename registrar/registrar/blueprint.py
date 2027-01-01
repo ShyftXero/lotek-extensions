@@ -34,6 +34,7 @@ from registrar.deps import (
 )
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
+    ActionFailed,
     ApprovalDenied,
     ConfirmationRequired,
     _scope_included,
@@ -177,12 +178,13 @@ def _fmt_rules(rules) -> str:
     return "; ".join(out) or "(none)"
 
 
-def _staged_summary(args_json: str) -> dict:
+def _staged_summary(args_json: str, servers: dict[str, str] | None = None) -> dict:
     """A COMPLETE, human-readable parse of the staged args for the approve-confirm modal — the approver's
     informed-consent surface for billable, attributable infra. Every arg is surfaced: nothing is silently
     dropped, so a slipped-in field (e.g. a PAT-staged ``user_data`` that runs arbitrary root cloud-init at
     boot) cannot hide from the approver. Key material is shown as a presence marker; custom ``user_data`` is
-    flagged prominently with its length; unparseable args are shown as-is rather than swallowed."""
+    flagged prominently with its length; unparseable args are shown as-is rather than swallowed.
+    ``servers`` maps a visible server id to a label, so a DNS target reads as a host and not as a UUID."""
     try:
         a = json.loads(args_json or "{}")
     except (ValueError, TypeError):
@@ -191,6 +193,8 @@ def _staged_summary(args_json: str) -> dict:
     for k, v in a.items():
         if k in _SUMMARY_REDACT:
             out[k] = _SUMMARY_REDACT[k]
+        elif k == "server_id":
+            out[k] = (servers or {}).get(str(v)) or f"{v} (not a server you can see)"
         elif k == "user_data":
             # The warning rides on the ORIGINAL key, value-side — never a derived key like "⚠ user_data"
             # that a second attacker-supplied key of the same name could collide with and overwrite,
@@ -231,6 +235,7 @@ def dashboard():
              "provider": s.provider, "ip": s.ip or "-", "role": s.role or "-"}
             for s in visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
         ]
+        server_labels = {s["id"]: f"{s['name']} ({s['ip']})" for s in servers}
         domains = [
             {"name": d.name, "provider": d.provider, "registered": d.registered}
             for d in visible_domains(db, visible_engagement_ids=visible, is_admin=is_admin)
@@ -242,7 +247,7 @@ def dashboard():
         staged = [
             {"id": str(s.id), "verb": s.verb, "provider": s.provider,
              "args": s.args_json or "{}",
-             "summary": _staged_summary(s.args_json),
+             "summary": _staged_summary(s.args_json, server_labels),
              "initiator": str(s.initiator_id) if s.initiator_id else "—",
              "at": s.created_at.strftime("%Y-%m-%d %H:%M"),
              "approvable": s.initiator_id is None or s.initiator_id != me}
@@ -363,7 +368,8 @@ def provision_submit():
             try:
                 execute_self_serve(
                     db, verb="create_node", provider=provider, args=args,
-                    actor=current_actor_username(), engagement_id=engagement_id,
+                    actor=current_actor_username(), actor_id=current_actor_id(),
+                    engagement_id=engagement_id,
                     is_interactive=interactive, can_write=host_can_write(),
                     can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
                     denied=denied, host_audit=host_audit(), secrets=provider_secrets())
@@ -399,6 +405,21 @@ def _load_visible_staged_or_404(db, staged_id):
     return staged
 
 
+def _repoint_notice(detail: dict, *, is_admin: bool) -> str:
+    """Say where the DNS repoints of a rotation wait. An org-level one is not in a non-admin's list."""
+    hidden = 0 if is_admin else len(detail.get("repoint_needs_admin", []))
+    listed = len(detail.get("repoint_staged", [])) - hidden
+    out = ""
+    if listed:
+        out += (f" {listed} DNS {'repoint' if listed == 1 else 'repoints'} to the new address "
+                f"{'awaits' if listed == 1 else 'await'} approval below.")
+    if hidden:
+        out += (f" {hidden} DNS {'repoint needs' if hidden == 1 else 'repoints need'} an admin's approval "
+                f"and {'is' if hidden == 1 else 'are'} not listed below. "
+                "Ask an admin: until then DNS keeps the old address.")
+    return out
+
+
 @bp.post("/staged/<uuid:staged_id>/approve")
 def approve_staged_ui(staged_id):
     """Browser (no-JS form) approval. The service re-checks every gate server-side (INV-EXT-02): an
@@ -409,14 +430,15 @@ def approve_staged_ui(staged_id):
     with cfg.session_factory() as db:
         staged = _load_visible_staged_or_404(db, staged_id)
         try:
-            approve(db, staged, confirmer_id=current_actor_id(),
-                    confirmer_name=current_actor_username(), is_interactive=host_is_interactive(),
-                    can_write=host_can_write(), can_operate_on=host_can_operate_on,
-                    is_admin=current_actor_is_admin(), confirmer_denied=operator_denied(),
-                    host_audit=host_audit(), secrets=provider_secrets())
+            result = approve(db, staged, confirmer_id=current_actor_id(),
+                             confirmer_name=current_actor_username(), is_interactive=host_is_interactive(),
+                             can_write=host_can_write(), can_operate_on=host_can_operate_on,
+                             is_admin=current_actor_is_admin(), confirmer_denied=operator_denied(),
+                             host_audit=host_audit(), secrets=provider_secrets())
             notice = "Staged action approved and executed."
+            notice += _repoint_notice(result.detail, is_admin=current_actor_is_admin())
             return redirect(url_for("registrar.dashboard", notice=notice))
-        except (ApprovalDenied, ConfirmationRequired) as e:
+        except (ApprovalDenied, ConfirmationRequired, ActionFailed) as e:
             return redirect(url_for("registrar.dashboard", error=str(e)))
 
 

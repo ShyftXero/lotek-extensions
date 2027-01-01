@@ -63,10 +63,11 @@ What #415 adds to this seam, in order of how little it disturbs the ABC:
    libcloud driver exposes `ex_create_firewall` / `ex_get_firewall` / `ex_update_firewall`. See the
    tag-based model in section 4. EC2 (security groups) stays `NotImplementedError` until phase 4.
 3. **IP rotation is two existing-shaped verbs, not a new axis.** `rotate_ip` on `ComputeDriver`
-   (confirm-tier): release the droplet's current public IP / reserved IP and assign a fresh one via
-   the DigitalOcean reserved-IP API (`ex_create_floating_ip` / `ex_attach_floating_ip` in libcloud),
-   then the caller stages an `upsert_record` to repoint DNS. Two staged actions, both audited, both
-   through the gate already there.
+   (confirm-tier): assign a fresh reserved IP and release the one it replaces via the DigitalOcean
+   reserved-IP API (`ex_create_floating_ip` / `ex_attach_floating_ip_to_node` in libcloud). The service
+   then stages an `upsert_record` for each tracked A record that held the old address. Two staged
+   actions, both audited, both through the gate already there. Built in phase 3; the operator notes are
+   in `REGISTRAR.md`.
 
 No new driver *axis* is introduced. Guacamole is **not** a driver (it is an access blueprint, section
 5): it mutates nothing outward on a provider, so it does not belong in the tier table.

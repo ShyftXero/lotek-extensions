@@ -59,7 +59,9 @@ class Domain(Base, UuidPk, TimestampMixin):
 
 
 class DnsRecord(Base, UuidPk, TimestampMixin):
-    """A DNS record under a domain. Upserted through a DnsDriver (direct-tier)."""
+    """A DNS record under a domain, as last written through a DnsDriver (confirm-tier).
+
+    Registrar tracks the A records it sets, so an IP rotation can find the ones to repoint."""
 
     __tablename__ = "registrar_dns_records"
 
@@ -70,6 +72,7 @@ class DnsRecord(Base, UuidPk, TimestampMixin):
     name: Mapped[str] = mapped_column(String(255))   # subdomain / @
     value: Mapped[str] = mapped_column(String(512))
     ttl: Mapped[int] = mapped_column(default=300)
+    provider_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)  # the provider's record id
 
     domain: Mapped[Domain] = relationship(back_populates="records")
 

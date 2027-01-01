@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import socket
 import time
@@ -24,7 +25,7 @@ import uuid  # noqa: F401  (used in type hints / callers)
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from registrar.cloudinit import (
@@ -33,9 +34,9 @@ from registrar.cloudinit import (
     ensure_relay_reach,
     render_cloud_init,
 )
-from registrar.drivers import get_compute, get_dns, get_sms, tier_of
+from registrar.drivers import can_rotate_ip, dns_backend, get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
-from registrar.models import AuditRecord, Domain, Server, StagedAction
+from registrar.models import AuditRecord, DnsRecord, Domain, Server, StagedAction
 
 
 class ConfirmationRequired(Exception):
@@ -46,13 +47,31 @@ class ApprovalDenied(PermissionError):
     """A staged action was approved by an ineligible principal (non-interactive / same-user / unauth)."""
 
 
+class ActionFailed(RuntimeError):
+    """An approved action failed while it ran. The message is fixed and safe to show. The driver's own error
+    can carry request details, so it is only the ``__cause__`` and in the server log."""
+
+
 # Allow-listed, secret-free projection of each verb's args for the audit detail (INV-SECRET-05).
-def _audit_detail(verb: str, args: dict) -> str:
+def _audit_detail(verb: str, args: dict, outcome: dict | None = None) -> str:
+    """``outcome`` is the driver's result, present only on an ``executed`` row. Facts the provider decided
+    (a rotated address) come from there, never from ``args``, which the caller controls."""
     if verb == "send_sms":
         return "to=<redacted> body=<redacted>"  # never store the recipient or the message
     if verb in ("create_node", "destroy_node", "start_node", "stop_node", "restart_node"):
         # name/ref only. user_data and the injected SSH key never reach the audit (INV-SECRET-05).
         return f"ref={str(args.get('provider_ref', args.get('name', '')))[:64]}"
+    if verb == "rotate_ip":
+        detail = f"ref={str(args.get('provider_ref', ''))[:64]}"
+        rotation = (outcome or {}).get("rotation")
+        if rotation:
+            detail += f" old={rotation['old_ip']} new={rotation['ip']} released={rotation['released']}"
+        return detail
+    if verb == "upsert_record" and _is_a_record(args):
+        # An A value is an address. Any other type may carry a token (a TXT challenge), so it stays out.
+        target = args.get("value") or f"server:{args.get('server_id', '')}"
+        return (f"domain={str(args.get('domain', ''))[:120]} name={str(args.get('name', '@'))[:120]}"
+                f" A={str(target)[:64]}")
     if verb in ("upsert_record", "register_domain", "delete_record"):
         return f"domain={str(args.get('domain', args.get('name', '')))[:120]}"
     if verb == "upload_ssh_key":
@@ -65,12 +84,13 @@ def _audit_detail(verb: str, args: dict) -> str:
 
 
 def record_audit(db: Session, *, verb: str, provider: str, tier: Tier, actor: str | None,
-                 result: str, args: dict, host_audit=None, subject_id=None) -> None:
+                 result: str, args: dict, host_audit=None, subject_id=None,
+                 outcome: dict | None = None) -> None:
     """Write the local (UI) audit row AND — when mounted — the core audit_events row via the host seam.
     Both land in the SAME transaction as the change (the caller commits). Neither carries raw args."""
     db.add(AuditRecord(
         at=datetime.now(UTC), actor=actor, verb=verb, provider=provider, tier=tier.value,
-        detail=_audit_detail(verb, args), result=result,
+        detail=_audit_detail(verb, args, outcome), result=result,
     ))
     if host_audit is not None:
         host_audit(db, f"ext:registrar:{result}", subject_type="registrar_action",
@@ -109,7 +129,7 @@ def provision_args(args: dict) -> dict:
 
 # Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
 # the ones that can cross tenancy if the ref is not checked against the action's engagement.
-_NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node")
+_NODE_REF_VERBS = ("destroy_node", "start_node", "stop_node", "restart_node", "rotate_ip")
 # Verbs that act on an existing DOMAIN identified by name; scoped by the domain's engagement checkout.
 _DNS_DOMAIN_VERBS = ("upsert_record", "delete_record")
 
@@ -125,6 +145,78 @@ def _norm_domain(value) -> str:
     BOTH the arg and the stored name so the tenancy check has no validator/consumer differential (a
     ``Victim.Example.`` stored name and a ``victim.example`` arg must compare equal, not slip the gate)."""
     return (value or "").strip().rstrip(".").lower()
+
+
+# A record name relative to its zone: the apex, a wildcard, or labels.
+_RECORD_NAME_RE = re.compile(r"@|\*|(\*\.)?[A-Za-z0-9_]([A-Za-z0-9_.-]{0,250}[A-Za-z0-9_])?")
+
+
+def _is_a_record(args: dict) -> bool:
+    return str(args.get("rtype") or "A").upper() == "A"
+
+
+def _find_domain(db: Session, name) -> Domain | None:
+    """The inventory row for a DNS name, compared normalized on both sides (see :func:`_norm_domain`)."""
+    wanted = _norm_domain(name)
+    return next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == wanted), None)
+
+
+def _resolve_args(db: Session, *, verb: str, args: dict, engagement_id, secrets: dict | None = None) -> dict:
+    """Validate an A-record write and turn its ``server_id`` into that server's current address.
+
+    An A record points at a tracked VM (``server_id``) or at any host (``value``, an IPv4 literal). The
+    address is read when the action EXECUTES, so a VM that rotated after staging still resolves right.
+    A bound action may only name a server of its own engagement. Other verbs and types pass unchanged.
+    """
+    if verb != "upsert_record":
+        return args
+    server_id = args.get("server_id")
+    if not _is_a_record(args):
+        if server_id:
+            raise ApprovalDenied("server_id is only supported for an A record")
+        return args
+    name = str(args.get("name") or "@").lower()
+    domain = _norm_domain(args.get("domain"))
+    if not _RECORD_NAME_RE.fullmatch(name) or name == domain or name.endswith(f".{domain}"):
+        raise ApprovalDenied("the record name must be relative to the domain (for example 'www' or '@')")
+    try:
+        ttl = int(args.get("ttl", 300))
+    except (TypeError, ValueError):
+        ttl = 0
+    if not 1 <= ttl <= 2**31 - 1:
+        raise ApprovalDenied("ttl must be a positive number of seconds")
+    value = args.get("value")
+    if bool(value) == bool(server_id):
+        raise ApprovalDenied("an A record needs exactly one of value or server_id")
+    if server_id:
+        value = _server_address(db, server_id, engagement_id=engagement_id, secrets=secrets)
+    try:
+        value = str(ipaddress.IPv4Address(str(value)))
+    except ValueError:
+        raise ApprovalDenied("an A record must point at an IPv4 address") from None
+    return {**args, "rtype": "A", "name": name, "ttl": ttl, "value": value}
+
+
+def _server_address(db: Session, server_id, *, engagement_id, secrets: dict | None) -> str:
+    try:
+        server = db.get(Server, uuid.UUID(str(server_id)))
+    except ValueError:
+        raise ApprovalDenied("server_id is not a valid UUID") from None
+    if server is None or (engagement_id is not None and server.engagement_id != engagement_id):
+        raise ApprovalDenied("target server is not tracked for this engagement")
+    if server.state in (ServerState.destroyed, ServerState.missing):
+        raise ApprovalDenied(f"target server is {server.state.value}")
+    if not server.ip and server.provider_ref:
+        # A cloud create returns before the address exists, so the row can still be blank. Ask once.
+        try:
+            nodes = get_compute(server.provider, secrets=secrets).list_nodes()
+        except Exception:  # noqa: BLE001 - a provider error can carry request details; log it, do not show it
+            logging.getLogger("registrar").exception("address lookup for server %s failed", server.id)
+            raise ApprovalDenied("could not read the target server's address from its provider") from None
+        server.ip = next((n.ip for n in nodes if str(n.provider_ref) == server.provider_ref), None)
+    if not server.ip:
+        raise ApprovalDenied("target server has no public address yet")
+    return server.ip
 
 
 # An opaque provider id (a droplet/instance ref, a DNS record id): alnum-led, then alnum/._- . Rejects
@@ -176,10 +268,11 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
     * ``register_domain`` creates org-level inventory -> admin only (no engagement owns a domain yet).
     * Unbound (``engagement_id is None``) actions are gated on ``is_admin`` by :func:`approve`; nothing to
       re-scope here (an admin manages org infra). ``create_node`` has no existing target and is exempt.
-    * A bound ``destroy/start/stop/restart`` may only touch a Server tracked for that engagement.
+    * A bound ``destroy/start/stop/restart/rotate_ip`` may only touch a Server tracked for that engagement.
     * A bound ``upsert_record/delete_record`` may only touch a Domain checked out to that engagement.
     * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``).
     * ``create_node`` names must be a valid hostname label (bound and unbound).
+    * ``rotate_ip`` needs a provider that can do it (bound and unbound).
     """
     if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
         raise ApprovalDenied("create_node name must be a valid hostname label")
@@ -189,6 +282,8 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
     path_err = _path_arg_error(verb, args)
     if path_err:
         raise ApprovalDenied(path_err)
+    if verb == "rotate_ip" and not can_rotate_ip(provider):
+        raise ApprovalDenied(f"public IP rotation is not supported for provider {provider!r}")
     if verb in ("register_domain", "upload_ssh_key"):
         # Both mutate ORG-LEVEL provider state shared across engagements (a registered domain; an SSH key
         # in the shared cloud account), so neither is engagement-scopable: admin approver only.
@@ -223,8 +318,7 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         # Shape already validated at the top (bound + unbound). Domain.name is unique (one row per name),
         # so a normalized-name match is unambiguous; compare normalized on BOTH sides (no case/dot
         # differential).
-        name = _norm_domain(args.get("domain"))
-        match = next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == name), None)
+        match = _find_domain(db, args.get("domain"))
         if match is None or match.checked_out_to != engagement_id:
             raise ApprovalDenied(
                 "target domain is not checked out to this engagement (cross-engagement action refused)"
@@ -239,9 +333,69 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
             )
 
 
+def _persist_record(db: Session, *, provider: str, args: dict, result: dict, engagement_id) -> None:
+    """Track an A record that was just set. ``result["tracked"]`` says whether the inventory took it.
+
+    An admin (unbound) write to a domain with no row yet adds the domain as org-level inventory. A domain
+    tracked on ANOTHER real provider is left alone, and a dry run never overwrites what is really live. A
+    real write takes over a domain that only the dry run held, so a later repoint goes to the real provider.
+    The dry-run records are dropped then, because they never existed there.
+    """
+    provider = dns_backend(provider)
+    domain = _find_domain(db, args["domain"])
+    if domain is None and engagement_id is None:
+        domain = Domain(name=_norm_domain(args["domain"]), provider=provider)
+        db.add(domain)
+        db.flush()
+    elif domain is not None and provider != "null" and dns_backend(domain.provider) == "null":
+        domain.records.clear()
+        domain.provider = provider
+        db.flush()
+    result["tracked"] = domain is not None and dns_backend(domain.provider) == provider
+    if not result["tracked"]:
+        return
+    row = db.scalar(select(DnsRecord).where(DnsRecord.domain_id == domain.id, DnsRecord.rtype == "A",
+                                            DnsRecord.name == args["name"]))
+    if row is None:
+        row = DnsRecord(domain_id=domain.id, rtype="A", name=args["name"])
+        db.add(row)
+    row.value, row.ttl = args["value"], args["ttl"]
+    row.provider_ref = str(result["record"].get("id") or "")[:255] or None
+
+
+def _persist_rotation(db: Session, *, provider: str, args: dict, result: dict, engagement_id,
+                      initiator_id, actor, host_audit) -> None:
+    """Store the new address and stage one DNS repoint per tracked A record that held the old one.
+
+    A repoint is an outward change of its own, so it is STAGED, never run here. Each is bound to its
+    domain's checkout, which makes ``approve`` re-check the right engagement. Domains checked out to a
+    different engagement are left alone. ``result["repoint_staged"]`` lists the staged ids, and
+    ``result["repoint_needs_admin"]`` those of them that are org-level, so only an admin sees and approves.
+    """
+    rotation = result["rotation"]
+    result["repoint_staged"], result["repoint_needs_admin"] = [], []
+    for server in _target_servers(db, provider, args.get("provider_ref"), engagement_id):
+        old = {server.ip, rotation["old_ip"]} - {None, rotation["ip"]}
+        server.ip = rotation["ip"]
+        records = db.scalars(select(DnsRecord).where(DnsRecord.rtype == "A", DnsRecord.value.in_(old))).all()
+        for rec in records:
+            if rec.domain.checked_out_to not in (None, server.engagement_id):
+                continue
+            row = _add_staged(
+                db, verb="upsert_record", provider=rec.domain.provider,
+                args={"domain": rec.domain.name, "rtype": "A", "name": rec.name, "ttl": rec.ttl,
+                      "server_id": str(server.id)},
+                initiator_id=initiator_id, engagement_id=rec.domain.checked_out_to, actor=actor,
+                host_audit=host_audit)
+            result["repoint_staged"].append(str(row.id))
+            if row.engagement_id is None:
+                result["repoint_needs_admin"].append(str(row.id))
+
+
 def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
-                    engagement_id=None) -> None:
-    """Reflect an executed compute action into the ``registrar_servers`` inventory.
+                    engagement_id=None, initiator_id=None, actor: str | None = None,
+                    host_audit=None) -> None:
+    """Reflect an executed action into the server and DNS inventory.
 
     The dashboard and the SSH tunnel both read ``Server`` rows. Without this, an approved ``create_node``
     would boot a droplet on the provider that NEVER appears in lotek — an invisible, billable orphan with
@@ -293,6 +447,16 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
                 s.state = ServerState.active
                 if node.get("ip"):
                     s.ip = node.get("ip")
+    elif verb == "rotate_ip":
+        _persist_rotation(db, provider=provider, args=args, result=result, engagement_id=engagement_id,
+                          initiator_id=initiator_id, actor=actor, host_audit=host_audit)
+    elif verb == "upsert_record" and _is_a_record(args):
+        _persist_record(db, provider=provider, args=args, result=result, engagement_id=engagement_id)
+    elif verb == "delete_record" and result.get("deleted"):
+        domain = _find_domain(db, args.get("domain"))
+        if domain is not None and dns_backend(domain.provider) == dns_backend(provider):
+            db.execute(delete(DnsRecord).where(DnsRecord.domain_id == domain.id,
+                                               DnsRecord.provider_ref == str(args.get("record_id"))))
 
 
 # Provider catalogs (sizes/images/regions) for the provision form. Probing a real provider is a network
@@ -403,7 +567,7 @@ def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None
 
 def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None) -> dict:
     if verb in ("list_nodes", "create_node", "destroy_node",
-                "start_node", "stop_node", "restart_node",
+                "start_node", "stop_node", "restart_node", "rotate_ip",
                 "upload_ssh_key", "set_firewall_rules"):
         d = get_compute(provider, secrets=secrets)
         if verb == "list_nodes":
@@ -427,6 +591,8 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
             return {"node": d.stop_node(args.get("provider_ref", "")).__dict__}
         if verb == "restart_node":
             return {"node": d.restart_node(args.get("provider_ref", "")).__dict__}
+        if verb == "rotate_ip":
+            return {"rotation": d.rotate_ip(args.get("provider_ref", ""))}
         if verb == "upload_ssh_key":
             return {"key": d.upload_ssh_key(name=args.get("name", ""), public_key=args.get("public_key", ""))}
         if verb == "set_firewall_rules":
@@ -448,7 +614,7 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
                                            is_windows=bool(args.get("is_windows")))
             return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
-        d = get_dns(provider)
+        d = get_dns(provider, secrets=secrets)
         if verb == "list_records":
             return {"records": d.list_records(args.get("domain", ""))}
         if verb == "upsert_record":
@@ -465,14 +631,20 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
 
 
 def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
-                   actor: str | None = None, host_audit=None, secrets: dict | None = None) -> ActionResult:
-    """Run a DIRECT-tier (read/internal) verb inline. A confirm-tier verb must be staged, not run here."""
+                   actor: str | None = None, is_admin: bool = False, host_audit=None,
+                   secrets: dict | None = None) -> ActionResult:
+    """Run a DIRECT-tier (read/internal) verb inline. A confirm-tier verb must be staged, not run here.
+
+    A real provider answers for its whole account, which spans every engagement, so such a read needs
+    ``is_admin`` (INV-TENANCY-06). Only the ``null`` dry run is open to every caller. Others read the
+    scoped inventory: :func:`visible_servers` and :func:`visible_domains`."""
     args = args or {}
     if tier_of(verb) is not Tier.direct:
         raise ConfirmationRequired(f"verb '{verb}' is confirm-tier; it must be staged, not executed inline")
+    if provider != "null" and not is_admin:
+        raise ApprovalDenied("reading a provider account requires an admin")
     # Same path-segment hygiene the confirm gate applies, so a direct-tier read (get_node, list_records)
-    # cannot reach a driver's path builder with a traversing/injecting value. (Tenancy scoping of
-    # direct-tier reads is tracked separately — see the DNS read-scope follow-up.)
+    # cannot reach a driver's path builder with a traversing/injecting value.
     path_err = _path_arg_error(verb, args)
     if path_err:
         raise ValueError(path_err)
@@ -484,7 +656,8 @@ def execute_direct(db: Session, *, verb: str, provider: str = "null", args: dict
 
 
 def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: dict | None = None,
-                       actor: str | None = None, engagement_id=None, is_interactive: bool,
+                       actor: str | None = None, actor_id: uuid.UUID | None = None,
+                       engagement_id=None, is_interactive: bool,
                        can_write: bool, can_operate_on=None, is_admin: bool = False,
                        denied: bool = False, host_audit=None, secrets: dict | None = None) -> ActionResult:
     """Execute a confirm-tier verb WITHOUT two-person control — self-serve provisioning by a single
@@ -533,6 +706,7 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
     _authorize_target(db, verb=verb, provider=provider, args=args,
                       engagement_id=engagement_id, is_admin=is_admin)
+    args = _resolve_args(db, verb=verb, args=args, engagement_id=engagement_id, secrets=secrets)
     # Durable attempt marker COMMITTED before the real-money provider call, so a crash or a commit failure
     # after the call still leaves an audit trail — never a silent, invisible, billable orphan.
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
@@ -547,9 +721,9 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
         raise
     # Reflect into inventory in the SAME transaction as the success audit.
     _persist_result(db, verb=verb, provider=provider, args=args, result=result,
-                    engagement_id=engagement_id)
+                    engagement_id=engagement_id, initiator_id=actor_id, actor=actor, host_audit=host_audit)
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
-                 result="executed", args=args, host_audit=host_audit)
+                 result="executed", args=args, host_audit=host_audit, outcome=result)
     db.commit()
     return ActionResult(status="executed", detail=result)
 
@@ -561,13 +735,21 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
     args = args or {}
     if tier_of(verb) is Tier.direct:
         raise ValueError(f"verb '{verb}' is direct-tier; stage() is for confirm-tier verbs")
+    row = _add_staged(db, verb=verb, provider=provider, args=args, initiator_id=initiator_id,
+                      engagement_id=engagement_id, actor=actor, host_audit=host_audit)
+    db.commit()
+    return row
+
+
+def _add_staged(db: Session, *, verb: str, provider: str, args: dict, initiator_id, engagement_id,
+                actor: str | None, host_audit) -> StagedAction:
+    """Add the pending row and its audit to the caller's transaction. The caller commits."""
     row = StagedAction(verb=verb, provider=provider, args_json=json.dumps(args), initiator_id=initiator_id,
                        engagement_id=engagement_id, status="pending", created_at=datetime.now(UTC))
     db.add(row)
     db.flush()
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor, result="staged",
                  args=args, host_audit=host_audit, subject_id=row.id)
-    db.commit()
     return row
 
 
@@ -583,7 +765,9 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
       tracked for that engagement (``_authorize_target``);
     * for an UNBOUND (org-level) action, ``is_admin`` — unbound infra is admin-only to read, so it must be
       admin-only to execute too, otherwise a non-admin could stage+approve an unbound by-ref verb against
-      any droplet and dodge the engagement scope entirely (fail-open tenancy gate)."""
+      any droplet and dodge the engagement scope entirely (fail-open tenancy gate).
+
+    Raises :class:`ActionFailed` when the action ran and failed. The row is then ``failed``."""
     if staged.status != "pending":
         raise ConfirmationRequired(f"staged action is already {staged.status}")
     if not is_interactive:
@@ -605,6 +789,8 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     # Tenancy: an action may only touch infra tracked for its engagement (INV-TENANCY).
     _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
                       engagement_id=staged.engagement_id, is_admin=is_admin)
+    args = _resolve_args(db, verb=staged.verb, args=args, engagement_id=staged.engagement_id,
+                         secrets=secrets)
     # Atomically CLAIM the row BEFORE the (non-idempotent, real-money) provider side-effect: flip
     # pending->executing with a conditional UPDATE and COMMIT the claim before dispatch. A concurrent
     # approver or a re-approve after a mid-flight failure then finds the row no longer 'pending' and
@@ -624,7 +810,7 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     db.refresh(staged)
     try:
         result = _dispatch(staged.verb, staged.provider, args, secrets=secrets)
-    except Exception:
+    except Exception as e:
         # The provider call failed (or never ran): leave the row 'executing' (not re-approvable) and
         # audit the failure, so an operator reconciles rather than the UI offering a second provision.
         staged.status = "failed"
@@ -632,14 +818,18 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
                      actor=confirmer_name, result="failed", args=args, host_audit=host_audit,
                      subject_id=staged.id)
         db.commit()
-        raise
+        logging.getLogger("registrar").exception("staged action %s failed", staged.id)
+        raise ActionFailed(
+            f"The action failed (ref {staged.id}). Part of it may have taken effect: check the provider and "
+            "the server log for this ref before you stage it again.") from e
     staged.status = "executed"
     # Reflect the executed action into the server inventory (same transaction) so a provisioned droplet
     # actually shows up in lotek instead of running as an invisible orphan. See _persist_result.
     _persist_result(db, verb=staged.verb, provider=staged.provider, args=args, result=result,
-                    engagement_id=staged.engagement_id)
+                    engagement_id=staged.engagement_id, initiator_id=staged.initiator_id,
+                    actor=confirmer_name, host_audit=host_audit)
     record_audit(db, verb=staged.verb, provider=staged.provider, tier=Tier.confirm, actor=confirmer_name,
-                 result="executed", args=args, host_audit=host_audit, subject_id=staged.id)
+                 result="executed", args=args, host_audit=host_audit, subject_id=staged.id, outcome=result)
     db.commit()
     return ActionResult(status="executed", detail=result)
 

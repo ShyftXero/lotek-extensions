@@ -71,7 +71,7 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 |---|---|---|
 | `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
 | `registrar_domains` | Domain inventory | `name` (unique), `provider`, `registered`, `checked_out_to` (engagement soft ref; null = available) |
-| `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl` |
+| `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl`, `provider_ref` (the provider's record id). Only the A records Registrar sets are tracked |
 | `registrar_staged_actions` | Confirm-tier actions awaiting human approval | `verb`, `provider`, `args_json` (real args, needed to execute — never in the audit), `engagement_id`, `initiator_id`, `status` (pending/executed/rejected), `confirmed_by`, `confirmed_at` |
 | `registrar_audit` | Append-only local trail | `at`, `actor`, `verb`, `provider`, `tier`, `detail` (secret-free projection), `result` (executed/staged/error) — **insert-only**, never updated or deleted |
 
@@ -83,6 +83,9 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 - **Transient** servers are scoped to the engagements the caller may read (via the host
   `visible_engagement_ids` seam; for a PAT that resolves from the token principal).
 - **Static (org) infra is admin-only.**
+- **A direct read of a real provider** (`list_nodes`, `list_records`) is **admin-only**, because the account
+  spans every engagement. Others get `403` and use the `servers` and `domains` lists. The `null` dry run is
+  open to all.
 - Standalone (no host actor) is treated as a single local admin — nothing is scoped out.
 
 ---
@@ -102,15 +105,60 @@ staged, never executed.
 
 | Verb | Axis | Tier | Behavior via `POST .../action` |
 |---|---|---|---|
-| `list_nodes` | compute | direct | runs inline (200) |
+| `list_nodes` | compute | direct | runs inline (200); admin-only on a real provider |
 | `get_node` | compute | direct | *declared direct in the driver contract but not currently wired into the action dispatcher — returns `bad_request`* |
 | `create_node` | compute | confirm | staged only (202) |
 | `destroy_node` | compute | confirm | staged only (202) |
-| `list_records` | dns | direct | runs inline (200) |
+| `rotate_ip` | compute | confirm | staged only (202); gives the node a new public IPv4, then stages the DNS repoints (see below) |
+| `list_records` | dns | direct | runs inline (200); admin-only on a real provider |
 | `upsert_record` | dns | confirm | staged only — a record write takes effect at third-party resolvers and is TTL-cached, so its effect is outward |
 | `register_domain` | dns | confirm | staged only (202) |
 | `send_sms` | sms | confirm | staged only (202); recipient + body are **redacted** from the audit |
 | *(any unknown verb)* | — | confirm | staged only — fail closed |
+
+### A records and public IP rotation
+
+**Set or swap an A record** with `upsert_record`. Send the same call again with another target to swap it.
+
+```json
+{ "verb": "upsert_record", "provider": "digitalocean", "engagement_id": "<uuid>",
+  "args": { "domain": "example.com", "name": "www", "rtype": "A", "ttl": 300, "server_id": "<uuid>" } }
+```
+
+- Name the target with **either** `server_id` (a server Registrar tracks) **or** `value` (the IPv4 address
+  of any host). Both, or neither, is refused.
+- `server_id` resolves to the server's address when the action **executes**, not when it is staged.
+- `name` is relative to the domain. Use `@` for the apex.
+- name.com refuses a `ttl` under 300.
+- An engagement-bound action needs a domain checked out to that engagement, and a server of that
+  engagement. An unbound action needs an admin approver. It adds a domain that has no row yet to the
+  inventory as org-level.
+- The result carries `tracked`. It is `false` when the domain is tracked on another real provider. Registrar
+  then leaves its own record row alone, and a later rotation does not repoint that record.
+- A dry run (`null`, or an unknown provider name) also tracks the domain, as `null`. The first A record
+  written on a real provider takes the domain over and drops its dry-run records. A later dry run does not
+  take it back.
+
+**Rotate a public IP** with `rotate_ip` and the node's `provider_ref`. Only DigitalOcean (and the `null` dry
+run) supports it. Approving it for another provider is refused with the reason, and the action stays pending:
+reject it. When it has run, Registrar stages one `upsert_record` for each tracked A record that held the
+old address. Approve these to repoint DNS. An engagement's own domains and org-level domains are
+covered. An org-level one needs an admin: the notice after the approval says so, and the JSON result lists
+it in `repoint_needs_admin` as well as in `repoint_staged`. A domain checked out to another engagement is
+not touched.
+
+Know this before you rotate on DigitalOcean:
+
+- Rotation uses **reserved IPs**. The first one adds a reserved IP. The droplet's own address cannot be
+  released and **stays reachable** until you destroy the droplet (`released: false`). Later rotations release
+  the old reserved IP.
+- **Outbound** traffic still leaves from the droplet's own address, unless you route it through the anchor
+  gateway on the box.
+- DNS points at the released address until you approve the repoint and the TTL runs out. Somebody else can
+  be given that address. Set a low TTL first, and approve the repoint at once.
+- If a repoint fails or is rejected, stage that `upsert_record` again. A later rotation does not do it for you,
+  because the record still holds the address from before.
+- Destroying a droplet does not release its reserved IP. Release it at the provider, or it stays billed.
 
 ### The two-person approval gate
 
@@ -122,6 +170,11 @@ A staged (`confirm`-tier) action executes through **one path only** — the cook
 3. **live write authorization**, and
 4. for an engagement-bound action, the confirmer's **own operator capability on that engagement**,
    re-checked at execution time (never inherited from the initiator).
+
+An action that the provider refuses ends as `failed`, and nothing it asked for is stored. The dashboard shows
+a fixed sentence with the action's id. The JSON route answers `502` with the same sentence. The provider's own
+error is only in the server log, under that id. Part of the action may have taken effect, so check the provider
+before you stage it again.
 
 There is deliberately **no approve route on the machine API** — see below.
 
@@ -151,6 +204,7 @@ authenticates in `before_request` and is gated by a required scope; identity com
 
 - Direct-tier verb → `200 {"status":"executed","detail":{...}}`.
 - Confirm-tier (or unknown) verb → `202 {"status":"staged","staged_id":"<uuid>","note":"..."}`.
+- Direct-tier verb on any provider but `null`, without an admin → `403`.
 - Missing `verb` → `400`; a direct call that resolves confirm-tier → `409`.
 
 **There is no `POST /registrar/machine/staged/<id>/approve` route, by design.** A PAT is never

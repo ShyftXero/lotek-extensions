@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
+import random
 import socket
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -91,7 +94,8 @@ class ComputeDriver(ABC):
 
     Read verbs (direct tier): ``list_nodes``, ``get_node``.
     Outward verbs (confirm tier, staged + human-approved): ``create_node``, ``destroy_node``,
-    ``start_node``, ``stop_node``, ``restart_node``, ``upload_ssh_key``, ``set_firewall_rules``.
+    ``start_node``, ``stop_node``, ``restart_node``, ``rotate_ip``, ``upload_ssh_key``,
+    ``set_firewall_rules``.
     """
 
     name = "null"
@@ -99,6 +103,7 @@ class ComputeDriver(ABC):
         "list_nodes": Tier.direct, "get_node": Tier.direct,
         "create_node": Tier.confirm, "destroy_node": Tier.confirm,
         "start_node": Tier.confirm, "stop_node": Tier.confirm, "restart_node": Tier.confirm,
+        "rotate_ip": Tier.confirm,
         "upload_ssh_key": Tier.confirm, "set_firewall_rules": Tier.confirm,
     }
 
@@ -120,6 +125,14 @@ class ComputeDriver(ABC):
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict: ...
     @abstractmethod
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict: ...
+
+    def rotate_ip(self, provider_ref: str) -> dict:
+        """Give the node a fresh public IPv4 and release the one it replaces.
+
+        Returns ``{"provider_ref", "ip", "old_ip", "released"}``. ``released`` is False when the old
+        address is still held. Not abstract: a backend without an IP API stays valid and refuses here.
+        """
+        raise NotImplementedError(f"public IP rotation is not supported for provider {self.name!r}")
 
     # Catalog probes for the provision form's dropdowns (slice 3). Default empty so a backend that cannot
     # enumerate (e.g. Incus) simply contributes nothing; the null + libcloud backends override.
@@ -209,6 +222,15 @@ class NullCompute(ComputeDriver):
         if n:
             n.state = "active"
         return n or NodeInfo(provider_ref, "unknown", state="not-found")
+
+    def rotate_ip(self, provider_ref: str) -> dict:
+        n = self._nodes.get(provider_ref)
+        old_ip = n.ip if n else None
+        # A different documentation range than create_node uses, so the address always changes.
+        ip = f"198.51.100.{random.randint(1, 254)}"
+        if n:
+            n.ip = ip
+        return {"provider_ref": provider_ref, "ip": ip, "old_ip": old_ip, "released": True}
 
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict:
         key_id = f"null-key-{uuid.uuid4().hex[:8]}"
@@ -376,11 +398,14 @@ class IncusCompute(ComputeDriver):
 # ── libcloud-backed compute (DigitalOcean, Vultr, AWS, Azure) ────────────────────────────────────────
 
 _LC_PROVIDER_MAP = {
-    "digitalocean": "DIGITALOCEAN",
+    "digitalocean": "DIGITAL_OCEAN",
     "vultr": "VULTR",
     "aws": "EC2",
     "azure": "AZURE_ARM",
 }
+
+# The libcloud providers whose public IP Registrar can rotate.
+_LC_ROTATE_IP = ("digitalocean",)
 
 # Env var names per provider: REGISTRAR_<PROVIDER>_KEY / _SECRET / _REGION
 # DigitalOcean: KEY=personal_access_token, SECRET unused
@@ -400,6 +425,11 @@ def _provider_secret(provider: str, field_name: str, secrets: dict | None) -> st
     if secrets and secrets.get(key):
         return str(secrets[key])
     return os.environ.get(f"REGISTRAR_{provider.upper()}_{field_name.upper()}", "")
+
+
+# DigitalOcean applies a reserved-IP assign/unassign asynchronously. Poll this often, this many times.
+_RESERVED_IP_POLL_SECONDS = 2
+_RESERVED_IP_POLLS = 20
 
 
 class LibcloudCompute(ComputeDriver):
@@ -426,7 +456,8 @@ class LibcloudCompute(ComputeDriver):
         elif provider == "azure":
             kw["subscription_id"] = secret
             secret = os.environ.get("REGISTRAR_AZURE_APP_SECRET", "")
-        self._driver = cls(key, secret, **kw)
+        # libcloud's DigitalOcean driver refuses any secret that is not None, even an empty one.
+        self._driver = cls(key, secret or None, **kw)
         self.name = provider
         self._provider = provider
 
@@ -440,6 +471,22 @@ class LibcloudCompute(ComputeDriver):
         ip = n.public_ips[0] if n.public_ips else None
         state = str(n.state).lower() if hasattr(n.state, "__str__") else "unknown"
         return NodeInfo(provider_ref=n.id, name=n.name, ip=ip, state=state)
+
+    def _reserved_ip_of(self, node):
+        """The DigitalOcean reserved IP assigned to ``node``, or None. libcloud calls it a floating IP."""
+        if self._provider != "digitalocean":
+            return None
+        return next((ip for ip in self._driver.ex_list_floating_ips()
+                     if ip.node_id is not None and str(ip.node_id) == str(node.id)), None)
+
+    def _current_info(self, node) -> NodeInfo:
+        """``_to_info``, but a reserved IP wins over the droplet's own address. Without this a restart
+        after a rotation would write the pre-rotation address back into the inventory."""
+        info = self._to_info(node)
+        reserved = self._reserved_ip_of(node)
+        if reserved is not None:
+            info.ip = reserved.ip_address
+        return info
 
     def list_nodes(self) -> list[NodeInfo]:
         return [self._to_info(n) for n in self._driver.list_nodes()]
@@ -479,8 +526,9 @@ class LibcloudCompute(ComputeDriver):
 
     def start_node(self, provider_ref: str) -> NodeInfo:
         node = self._by_ref(provider_ref)
+        info = self._current_info(node)
         self._driver.start_node(node)
-        return self._to_info(node)
+        return info
 
     def stop_node(self, provider_ref: str) -> NodeInfo:
         node = self._by_ref(provider_ref)
@@ -489,8 +537,81 @@ class LibcloudCompute(ComputeDriver):
 
     def restart_node(self, provider_ref: str) -> NodeInfo:
         node = self._by_ref(provider_ref)
+        info = self._current_info(node)
         self._driver.reboot_node(node)
-        return self._to_info(node)
+        return info
+
+    def _move_reserved_ip(self, ip, node_id, action) -> None:
+        """Run ``action`` and wait until the provider reports ``ip`` on ``node_id`` (None = unassigned).
+
+        A request can be refused while the previous one is still settling, so a refused request is
+        retried. An accepted one is not sent again. Raises if the state is not reached in time.
+        """
+        accepted, error = False, None
+        for _ in range(_RESERVED_IP_POLLS):
+            try:
+                accepted = accepted or bool(action())
+                now = next((i for i in self._driver.ex_list_floating_ips()
+                            if i.ip_address == ip.ip_address), None)
+                if now is not None and str(now.node_id) == str(node_id):
+                    return
+            except Exception as e:  # noqa: BLE001 - kept and chained below if the state never arrives
+                error = e
+            time.sleep(_RESERVED_IP_POLL_SECONDS)
+        raise RuntimeError(f"reserved IP {ip.ip_address} did not reach the expected assignment") from error
+
+    def rotate_ip(self, provider_ref: str) -> dict:
+        """Swap the droplet's reserved IP for a new one (DigitalOcean only).
+
+        A droplet holds at most one reserved IP, so the old one is unassigned before the new one is
+        assigned, and released last. If a step fails, the old address is put back. The droplet's own
+        address cannot be released while the droplet exists: the first rotation adds a reserved IP
+        next to it and reports ``released=False``.
+        """
+        if self._provider not in _LC_ROTATE_IP:
+            return super().rotate_ip(provider_ref)
+        drv = self._driver
+        node = self._by_ref(provider_ref)
+        old = self._reserved_ip_of(node)
+        # libcloud puts the region NAME on the node. The create call needs the location with the slug.
+        region = node.extra.get("region")
+        location = next((loc for loc in drv.list_locations(ex_available=False) if loc.name == region), None)
+        if location is None:
+            raise ValueError(f"region {region!r} of node {provider_ref!r} not found")
+        new = drv.ex_create_floating_ip(location)
+        try:
+            if old is not None:
+                self._move_reserved_ip(old, None, lambda: drv.ex_detach_floating_ip_from_node(node, old))
+            self._move_reserved_ip(new, node.id, lambda: drv.ex_attach_floating_ip_to_node(node, new))
+        except Exception:
+            self._undo_rotation(node, old, new)
+            raise
+        released = old is not None and self._release_reserved_ip(old)
+        old_ip = old.ip_address if old is not None else self._to_info(node).ip
+        return {"provider_ref": provider_ref, "ip": new.ip_address, "old_ip": old_ip, "released": released}
+
+    def _release_reserved_ip(self, ip) -> bool:
+        """Release ``ip``. A failure is logged, not raised: the caller's outcome already stands, and the
+        address stays reserved (and billed) until someone releases it."""
+        try:
+            if self._driver.ex_delete_floating_ip(ip):
+                return True
+        except Exception:  # noqa: BLE001
+            logging.getLogger("registrar").exception("release of reserved IP %s failed", ip.ip_address)
+            return False
+        logging.getLogger("registrar").error("release of reserved IP %s was refused", ip.ip_address)
+        return False
+
+    def _undo_rotation(self, node, old, new) -> None:
+        self._release_reserved_ip(new)
+        if old is None:
+            return
+        try:
+            self._move_reserved_ip(
+                old, node.id, lambda: self._driver.ex_attach_floating_ip_to_node(node, old))
+        except Exception:  # noqa: BLE001 - the original failure is the one to raise
+            logging.getLogger("registrar").exception(
+                "could not put reserved IP %s back on node %s", old.ip_address, node.id)
 
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict:
         # libcloud exposes ex_import_keypair_from_string on EC2; DO uses ex_create_ssh_key
@@ -607,7 +728,7 @@ def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
 # ── libcloud-backed DNS (DigitalOcean, GoDaddy, Namecheap) ──────────────────────────────────────────
 
 _LC_DNS_MAP = {
-    "digitalocean": "DIGITALOCEAN",
+    "digitalocean": "DIGITAL_OCEAN",
     "godaddy": "GODADDY",
     "namecheap": "NAMECHEAP",
 }
@@ -617,17 +738,18 @@ class LibcloudDns(DnsDriver):
     """apache-libcloud DNS driver (DigitalOcean, GoDaddy, Namecheap).
 
     Backed by apache-libcloud (a hard dependency of this extension).
-    Env: REGISTRAR_<PROVIDER>_KEY, REGISTRAR_<PROVIDER>_SECRET
+    Credentials: the host settings seam (``secrets=``) first, then
+    REGISTRAR_<PROVIDER>_KEY / _SECRET for standalone.
     """
 
-    def __init__(self, provider: str):
+    def __init__(self, provider: str, secrets: dict | None = None):
         if not _LIBCLOUD_DNS:
             raise RuntimeError("apache-libcloud not installed (it is a hard dependency; run `uv sync`)")
         lc_name = _LC_DNS_MAP.get(provider)
         if lc_name is None:
             raise ValueError(f"unsupported libcloud DNS provider: {provider!r}")
-        key = os.environ.get(f"REGISTRAR_{provider.upper()}_KEY", "")
-        secret = os.environ.get(f"REGISTRAR_{provider.upper()}_SECRET", "")
+        key = _provider_secret(provider, "key", secrets)
+        secret = _provider_secret(provider, "secret", secrets)
         cls = _lc_dns_driver(getattr(_LC_DNS, lc_name))
         self._driver = cls(key, secret)
         self.name = provider
@@ -692,12 +814,16 @@ class NameComDns(DnsDriver):
         headers = {"Authorization": self._auth, "Content-Type": "application/json"}
         conn.request(method, f"/v4/{path.lstrip('/')}", json.dumps(body) if body else None, headers)
         resp = conn.getresponse()
+        if not 200 <= resp.status < 300:
+            # Without this a refused write would read as done. The body stays out: it can echo the request.
+            raise RuntimeError(f"name.com refused {method} with HTTP status {resp.status}")
         return json.loads(resp.read())
 
     def list_records(self, domain: str) -> list[dict]:
         data = self._req("GET", f"domains/{domain}/records")
+        # name.com takes an empty host and "@" both as the apex. Use one name, so an upsert finds the record.
         return [
-            {"id": str(r["id"]), "rtype": r["type"], "name": r["host"], "value": r["answer"],
+            {"id": str(r["id"]), "rtype": r["type"], "name": r.get("host") or "@", "value": r["answer"],
              "ttl": r.get("ttl", 300)}
             for r in data.get("records", [])
         ]
@@ -729,11 +855,8 @@ _COMPUTE: dict[str, type[ComputeDriver]] = {"null": NullCompute, "incus": IncusC
 _DNS: dict[str, type[DnsDriver]] = {"null": NullDns, "namecom": NameComDns}
 _SMS: dict[str, type[SmsDriver]] = {"null": NullSms}
 
-# Libcloud compute providers are resolved in get_compute so the host secrets dict can be threaded
-# in. They are intentionally NOT in _COMPUTE (a zero-arg factory cannot carry a secret).
-for _p in ("godaddy", "namecheap"):
-    _DNS[_p] = lambda p=_p: LibcloudDns(p)  # type: ignore[assignment]
-_DNS["digitalocean"] = lambda: LibcloudDns("digitalocean")  # type: ignore[assignment]
+# Libcloud providers are resolved in get_compute / get_dns so the host secrets dict can be threaded
+# in. They are intentionally NOT in these tables (a zero-arg factory cannot carry a secret).
 
 
 def get_compute(provider: str = "null", secrets: dict | None = None) -> ComputeDriver:
@@ -748,9 +871,25 @@ def get_compute(provider: str = "null", secrets: dict | None = None) -> ComputeD
     return fac() if callable(fac) else fac()
 
 
-def get_dns(provider: str = "null") -> DnsDriver:
+def can_rotate_ip(provider: str) -> bool:
+    """Whether the backend :func:`get_compute` resolves for ``provider`` can rotate a public IP. Needs no
+    credentials, so an approval can be refused before it is claimed."""
+    if provider in _LC_PROVIDER_MAP:
+        return provider in _LC_ROTATE_IP
+    return _COMPUTE.get(provider, NullCompute).rotate_ip is not ComputeDriver.rotate_ip
+
+
+def get_dns(provider: str = "null", secrets: dict | None = None) -> DnsDriver:
+    """Resolve a DNS driver. ``secrets`` is forwarded to the libcloud backends, as in get_compute."""
+    if provider in _LC_DNS_MAP:
+        return LibcloudDns(provider, secrets=secrets)
     fac = _DNS.get(provider, NullDns)
     return fac() if callable(fac) else fac()
+
+
+def dns_backend(provider: str) -> str:
+    """The name of the backend :func:`get_dns` really uses: ``null`` (the dry run) for an unknown provider."""
+    return provider if provider in _LC_DNS_MAP or provider in _DNS else "null"
 
 
 def get_sms(provider: str = "null") -> SmsDriver:

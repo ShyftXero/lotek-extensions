@@ -12,8 +12,13 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
+import pytest
+
+from registrar import service
+from registrar.drivers import NodeInfo
 from registrar.models import AuditRecord, Domain, StagedAction
 from registrar.service import visible_domains, visible_staged
+from tests.conftest import FakeUser
 
 API = "/registrar/api"
 MACHINE = "/registrar/machine"
@@ -162,3 +167,75 @@ def test_machine_audit_is_admin_only(pat_client, hooks, session_factory):
     hooks["pat_actor"] = type(hooks["pat_actor"])(role="admin")
     verbs = [a["verb"] for a in pat_client.get(f"{MACHINE}/audit").get_json()["audit"]]
     assert verbs == ["create_node"]
+
+
+# ── direct reads of a provider account (the action endpoints) ─────────────────────────────────────────
+
+
+@pytest.fixture
+def provider_reads(monkeypatch):
+    """Stand in for a provider account that holds infra of every engagement. Records each driver built."""
+    built = []
+
+    class Account:
+        def list_nodes(self):
+            return [NodeInfo("42", "foreign-box", ip="192.0.2.44")]
+
+        def list_records(self, domain):
+            return [{"id": "7", "rtype": "A", "name": "foreign-box", "value": "192.0.2.44", "ttl": 60}]
+
+    def build(provider, secrets=None):
+        built.append(provider)
+        return Account()
+
+    monkeypatch.setattr(service, "get_compute", build)
+    monkeypatch.setattr(service, "get_dns", build)
+    return built
+
+
+def _direct_read(client, hooks, route, role, verb, provider):
+    if route == "/registrar/machine/action":
+        hooks["actor"], hooks["can_write"], hooks["is_interactive"] = None, False, False
+        hooks["pat_actor"] = type(hooks["pat_actor"])(role=role)
+    else:
+        hooks["actor"] = FakeUser(role=role)
+    hooks["visible_engagement_ids"] = {uuid.uuid7()}
+    return client.post(route, json={"verb": verb, "provider": provider, "args": {"domain": "example.com"}})
+
+
+ACTION_ROUTES = pytest.mark.parametrize("route", ["/registrar/api/action", "/registrar/machine/action"])
+DIRECT_READS = pytest.mark.parametrize("verb", ["list_nodes", "list_records"])
+
+
+@ACTION_ROUTES
+@DIRECT_READS
+@pytest.mark.parametrize("provider", ["digitalocean", "vultr", "namecom", "incus"])
+def test_a_provider_account_read_is_refused_to_a_non_admin(client, hooks, provider_reads, route, verb,
+                                                           provider):
+    """The account spans every engagement (INV-TENANCY-06), so the provider is not even asked."""
+    res = _direct_read(client, hooks, route, "operator", verb, provider)
+    assert res.status_code == 403, res.get_data(as_text=True)
+    assert "foreign-box" not in res.get_data(as_text=True)
+    assert provider_reads == []
+
+
+@ACTION_ROUTES
+@DIRECT_READS
+def test_an_admin_still_reads_the_provider_account(client, hooks, provider_reads, route, verb):
+    res = _direct_read(client, hooks, route, "admin", verb, "digitalocean")
+    assert res.status_code == 200, res.get_data(as_text=True)
+    assert "foreign-box" in res.get_data(as_text=True)
+
+
+@ACTION_ROUTES
+@DIRECT_READS
+def test_the_null_dry_run_read_stays_open_to_an_operator(client, hooks, route, verb):
+    assert _direct_read(client, hooks, route, "operator", verb, "null").status_code == 200
+
+
+def test_execute_direct_refuses_a_provider_read_unless_told_the_caller_is_admin(session_factory,
+                                                                                provider_reads):
+    """A caller that forgets ``is_admin`` fails closed."""
+    with session_factory() as db, pytest.raises(service.ApprovalDenied, match="admin"):
+        service.execute_direct(db, verb="list_nodes", provider="digitalocean")
+    assert provider_reads == []
