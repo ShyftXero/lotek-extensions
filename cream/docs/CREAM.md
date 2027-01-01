@@ -279,7 +279,7 @@ something the export will not.
 |---|---|---|
 | Preview fragment | editor pane (`POST …/preview`) | Rendered from unsaved state inside a rolled-back savepoint. |
 | Standalone HTML | `GET /cream/documents/<uuid>/export.html` | Full page, inline `<style>`, `Content-Disposition: attachment`. |
-| PDF | `GET /cream/documents/<uuid>/export.pdf` | Requires the optional `weasyprint` extra. |
+| PDF | `GET /cream/documents/<uuid>/export.pdf` | Requires the `pdf` extra, which installs WeasyPrint (`pip install 'cream[pdf]'`). |
 
 **A download names itself.** The filename is the document number (`INV-2026-0001.pdf`), or — before
 issue — `invoice-draft-b839c91e20.pdf`, and the page's `<title>` is the matching handle (`Invoice
