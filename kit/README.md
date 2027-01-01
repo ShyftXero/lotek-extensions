@@ -21,6 +21,7 @@ is known by core as a hardcoded string literal.
 | `lotek_kit.attackpath` | The `attackpath/v1` document model — `normalize()`, `blank_model()`, `is_supported_schema_id()`. Ported from `vector/vector/schema.py`. |
 | `lotek_kit.assets` | Stdlib access to shipped browser assets, for inlining into a self-contained deliverable. |
 | `lotek_kit.static/` | The browser assets themselves — `reorder.{js,css}`, and the shared **reporting editor** primitive `reporting-editor.{js,css}` + `reporting-outbox.js` (a `contenteditable` ProseMirror-JSON editor with image paste→upload; extension-neutral — the host supplies its own `apiBase` (image upload POSTs to `apiBase + "/artifacts"`) and mounts via `window.LotekReportingEditor.mount`). |
+| `lotek_kit.static/live-table.{js,css}` | A table for rows that arrive while somebody reads it: `lotekLiveTable.mount(el, {storageKey, label, columns, defaultSort})`, then `.upsert(rows)`, or `.replace(rows)` to also remove the rows that are gone. Sorting, column order, hidden columns and focus survive each update. Core's `data-table.js` reads its rows once, at load. Needs `reorder.js`. Waiter is the first user |
 | `lotek_kit.static/vector-viewer.{js,css}` | A **byte-identical copy** of vector's attack-path / tour viewer, so a public page can load it from `/_kit/` without a login (everything under `/vector/*` is authenticated). Fix vector's copy, then `cp` it here — `tests/test_viewer_parity.py` fails on any drift. |
 
 ## Embedding a tour on a public page

@@ -1,0 +1,33 @@
+.wt-page { max-width: 1200px; margin: 0 auto; padding: 20px 16px; box-sizing: border-box; width: 100%; }
+.wt-page h2 { font-size: 16px; margin: 28px 0 8px; }
+.wt-page h2:first-child { margin-top: 0; }
+.wt-page [hidden] { display: none !important; } /* over .btn and .wt-address below */
+.wt-note { color: var(--muted); font-size: 13px; margin: 6px 0; }
+.wt-card, .wt-form { border: 1px solid var(--line); border-radius: 6px; background: var(--card); padding: 16px; }
+.wt-form { display: grid; gap: 14px; max-width: 620px; }
+.wt-form fieldset { border: 0; margin: 0; padding: 0; }
+.wt-form legend { padding: 0 0 6px; }
+.wt-form fieldset label { display: block; padding: 3px 0; }
+.wt-form > label { display: grid; gap: 5px; }
+.wt-form .wt-off { color: var(--muted); }
+.wt-form select, .wt-form input[type="text"] { box-sizing: border-box; width: 100%; padding: 8px 10px; font: inherit;
+  color: var(--ink); background: var(--field-bg); border: 1px solid var(--field-border); border-radius: 4px; }
+.wt-form .btn { justify-self: start; }
+.wt-page .btn, .wt-page .lk-move { display: inline-block; padding: 7px 14px; font: inherit; font-size: 13px; color: var(--ink);
+  background: var(--bg2); border: 1px solid var(--line-strong); border-radius: 4px; text-decoration: none; cursor: pointer; }
+.wt-page .lk-move { padding: 3px 8px; }
+.wt-page .lk-move:disabled { opacity: .4; cursor: default; }
+.wt-page .btn:hover { border-color: var(--accent); }
+.wt-page .wt-danger { color: var(--danger); border-color: var(--danger); }
+.wt-address { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.wt-address code { font-size: 16px; overflow-wrap: anywhere; }
+.wt-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px 20px; margin: 16px 0; }
+.wt-facts dt { color: var(--muted); font-size: 12px; }
+.wt-facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.wt-alert, .wt-warn { margin: 10px 0; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 4px;
+  overflow-wrap: anywhere; }
+.wt-alert { color: var(--danger); border-color: var(--danger); }
+.wt-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 14px; margin-top: 14px; }
+.wt-actions summary { cursor: pointer; padding: 7px 0; font-size: 13px; }
+.wt-raw { margin: 0; padding: 12px; max-height: 480px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 13px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }

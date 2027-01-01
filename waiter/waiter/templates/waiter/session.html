@@ -1,0 +1,54 @@
+{% extends waiter_base %}
+{% import "waiter/_page.html" as page %}
+{% block title %}{{ session.label or "Capture on " ~ session.server }}{% endblock %}
+{% block head_extra %}{{ page.styles() }}{% endblock %}
+
+{% block content %}
+<div class="wt-page" id="wt-session" data-stream="{{ url_for('waiter.stream', session_id=session.id) }}"
+     data-interactions="{{ url_for('waiter.index') }}interactions/">
+  <p><a href="{{ url_for('waiter.index') }}">All sessions</a></p>
+  {% if error %}<p class="wt-alert" role="alert">{{ error }}</p>{% endif %}
+  <p class="wt-alert" id="wt-live-error" role="alert" hidden></p>
+
+  <section class="wt-card" aria-label="Session status">
+    <div class="wt-address">
+      <code data-field="address">{{ session.address or "Waiting for an address" }}</code>
+      <button type="button" class="btn" id="wt-copy"{% if not session.address %} hidden{% endif %}>Copy</button>
+    </div>
+    <dl class="wt-facts">
+      <div><dt>State</dt><dd data-field="state">{{ session.state }}</dd></div>
+      <div><dt>Server (pinned)</dt><dd>{{ session.server }}</dd></div>
+      <div><dt>Last server contact</dt><dd data-field="contact_at">{{ session.contact_at or "None yet" }}</dd></div>
+      <div><dt>Hosting expiry</dt><dd>None (public server)</dd></div>
+      <div><dt>Stored</dt><dd data-field="stored">{{ session.stored_count }}</dd></div>
+      <div><dt>Started</dt><dd>{{ session.created_at }}{% if session.created_by %} by {{ session.created_by }}{% endif %}</dd></div>
+    </dl>
+    <p class="wt-alert" data-field="error"{% if not session.error %} hidden{% endif %}>{{ session.error or "" }}</p>
+    <p class="wt-alert" data-field="rejected"{% if not session.rejected_count %} hidden{% endif %}>
+      {{- session.rejected_count }} not stored. {{ session.rejected_reason or "" }}</p>
+    <p class="wt-warn" data-field="gap"{% if not session.gap_count %} hidden{% endif %}>
+      {{- "Possible capture gaps: %s. Last at %s: %s" | format(session.gap_count, session.gap_at, session.gap_reason) }}</p>
+    <p data-field="outcome"{% if not session.outcome %} hidden{% endif %}>{{ session.outcome or "" }}</p>
+    <div class="wt-actions">
+      <form method="post" action="{{ url_for('waiter.stop', session_id=session.id) }}" data-when="running"
+            {%- if session.state not in ("starting", "collecting") %} hidden{% endif %}>
+        {{ page.csrf(csrf_token) }}<button type="submit" class="btn">Stop capture</button>
+      </form>
+      <a class="btn" href="{{ url_for('waiter.evidence', session_id=session.id) }}">Download evidence</a>
+      <details data-when="ended"{% if session.active %} hidden{% endif %}>
+        <summary>Delete session</summary>
+        <form method="post" action="{{ url_for('waiter.delete', session_id=session.id) }}">
+          {{ page.csrf(csrf_token) }}
+          <p>This deletes the session and every stored interaction. You cannot undo it.</p>
+          <button type="submit" class="btn wt-danger">Delete session and evidence</button>
+        </form>
+      </details>
+    </div>
+  </section>
+
+  <h2>Interactions</h2>
+  <div id="wt-interactions"></div>
+  <noscript><p class="wt-alert">Live interactions need JavaScript. The evidence download works without it.</p></noscript>
+</div>
+{% endblock %}
+{% block body_extra %}{{ page.scripts() }}{% endblock %}

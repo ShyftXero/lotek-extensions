@@ -9,6 +9,7 @@ top of the [lotek](https://github.com/ShyftXero/lotek-core) framework. One repo,
 | **registrar** | `/registrar` | Offensive-infra inventory + control (servers/domains/DNS, provider-agnostic) |
 | **scribble** | `/scribble` | Pentest reporting + the vuln-enrichment proposal seam |
 | **vector** | `/vector` | Attack-path (kill-chain) diagram editor + HTML deliverable |
+| **waiter** | `/waiter` | Out-of-band interaction capture with interactsh (public servers, private hosting to follow) |
 
 Each is **bundled with lotek and enabled by default** — a fresh lotek install mounts all four out of the
 box (opt out per extension with `[extensions] <name> = false` or the admin Settings → Extensions toggle).

@@ -1,0 +1,12 @@
+{#- What the three Waiter pages share: the styles, and the hidden CSRF field of the host. -#}
+{% macro styles() %}
+<link rel="stylesheet" href="{{ url_for('lotek_kit.static', filename='reorder.css') }}">
+<link rel="stylesheet" href="{{ url_for('lotek_kit.static', filename='live-table.css') }}">
+<link rel="stylesheet" href="{{ url_for('waiter.static', filename='waiter.css') }}">
+{% endmacro %}
+{% macro scripts() %}
+<script src="{{ url_for('lotek_kit.static', filename='reorder.js') }}"></script>
+<script src="{{ url_for('lotek_kit.static', filename='live-table.js') }}"></script>
+<script src="{{ url_for('waiter.static', filename='waiter.js') }}"></script>
+{% endmacro %}
+{% macro csrf(token) %}{% if token %}<input type="hidden" name="csrf_token" value="{{ token() }}">{% endif %}{% endmacro %}
