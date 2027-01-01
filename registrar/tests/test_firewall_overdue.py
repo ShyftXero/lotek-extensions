@@ -285,7 +285,7 @@ def test_create_over_a_live_node_of_another_engagement_does_not_move_it(session_
 
 
 def test_create_over_a_live_node_does_not_reset_its_flag(session_factory, named_refs):
-    # The Incus driver reports a create as done even when the name is taken. The old node is still there.
+    # A create that runs twice reports the same ref again. The node is the one that was there.
     with session_factory() as db:
         row = _server(db, provider_ref="box", firewall_tag=None)
         _run(db, "set_firewall_rules", {"provider_ref": f"eng-{ENG}", "source": "10.0.0.1/32"})

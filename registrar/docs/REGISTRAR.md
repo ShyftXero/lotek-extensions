@@ -146,8 +146,14 @@ run) supports it. Approving it for another provider is refused with the reason, 
 reject it. When it has run, Registrar stages one `upsert_record` for each tracked A record that held the
 old address. Approve these to repoint DNS. An engagement's own domains and org-level domains are
 covered. An org-level one needs an admin: the notice after the approval says so, and the JSON result lists
-it in `repoint_needs_admin` as well as in `repoint_staged`. A domain checked out to another engagement is
-not touched.
+it in `repoint_needs_admin` as well as in `repoint_staged`. A domain checked out to another engagement
+than the node's is not touched. This includes every checked-out domain when the node is org-level. The notice
+says how many records were left on the old address, `repoint_skipped` in the JSON result counts them, and the
+server log names them. Repoint these by hand, with `value`.
+
+A node made outside Registrar has no server row, and only an admin can approve its rotation. If a tracked A
+record held its old address, Registrar adds the node to the inventory as a static, org-level server named
+after its `provider_ref`. Its repoints are then staged like those of any other server.
 
 Know this before you rotate on DigitalOcean:
 
@@ -274,6 +280,12 @@ pip install .[providers]   # apache-libcloud (compute + DNS) + twilio (SMS)
 
 The provider is chosen per action (`"provider"` in the request body); `"null"` is the default no-op
 backend. An unknown provider slug falls back to the `null` backend.
+
+**Incus.** The `incus` backend uses the instance name as the `provider_ref`. A name has 1 to 63 letters,
+digits or hyphens, with no hyphen at either end. The driver refuses any other name before it contacts Incus.
+A create succeeds only after Incus creates and starts the instance. If the start fails, the driver deletes
+the new instance, and the inventory gets no row. A destroy of an instance that Incus no longer has succeeds,
+so its row is marked destroyed.
 
 ---
 

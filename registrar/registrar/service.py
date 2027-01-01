@@ -52,6 +52,17 @@ class ActionFailed(RuntimeError):
     can carry request details, so it is only the ``__cause__`` and in the server log."""
 
 
+def _audit_a_target(args: dict) -> str:
+    """Where an A-record write points. A ``staged`` or ``rejected`` row is written before anything has
+    checked the target, so it is shown only when it parses as an address or a server id."""
+    try:
+        if args.get("value"):
+            return str(ipaddress.IPv4Address(str(args["value"])))
+        return f"server:{uuid.UUID(str(args.get('server_id')))}"
+    except ValueError:
+        return "<invalid>"
+
+
 # Allow-listed, secret-free projection of each verb's args for the audit detail (INV-SECRET-05).
 def _audit_detail(verb: str, args: dict, outcome: dict | None = None) -> str:
     """``outcome`` is the driver's result, present only on an ``executed`` row. Facts the provider decided
@@ -69,9 +80,8 @@ def _audit_detail(verb: str, args: dict, outcome: dict | None = None) -> str:
         return detail
     if verb == "upsert_record" and _is_a_record(args):
         # An A value is an address. Any other type may carry a token (a TXT challenge), so it stays out.
-        target = args.get("value") or f"server:{args.get('server_id', '')}"
         return (f"domain={str(args.get('domain', ''))[:120]} name={str(args.get('name', '@'))[:120]}"
-                f" A={str(target)[:64]}")
+                f" A={_audit_a_target(args)}")
     if verb in ("upsert_record", "register_domain", "delete_record"):
         return f"domain={str(args.get('domain', args.get('name', '')))[:120]}"
     if verb == "upload_ssh_key":
@@ -371,23 +381,45 @@ def _persist_record(db: Session, *, provider: str, args: dict, result: dict, eng
     row.provider_ref = str(result["record"].get("id") or "")[:255] or None
 
 
+def _a_records_on(db: Session, addresses: set) -> list[DnsRecord]:
+    """The tracked A records that point at one of ``addresses``."""
+    return list(db.scalars(select(DnsRecord).where(DnsRecord.rtype == "A", DnsRecord.value.in_(addresses))))
+
+
 def _persist_rotation(db: Session, *, provider: str, args: dict, result: dict, engagement_id,
                       initiator_id, actor, host_audit) -> None:
     """Store the new address and stage one DNS repoint per tracked A record that held the old one.
 
     A repoint is an outward change of its own, so it is STAGED, never run here. Each is bound to its
-    domain's checkout, which makes ``approve`` re-check the right engagement. Domains checked out to a
-    different engagement are left alone. ``result["repoint_staged"]`` lists the staged ids, and
-    ``result["repoint_needs_admin"]`` those of them that are org-level, so only an admin sees and approves.
+    domain's checkout, which makes ``approve`` re-check the right engagement. ``result["repoint_staged"]``
+    lists the staged ids, and ``result["repoint_needs_admin"]`` those of them that are org-level, so only an
+    admin sees and approves. A domain checked out to a different engagement is left alone:
+    ``result["repoint_skipped"]`` only counts such records, because the caller may not see that engagement,
+    and the server log names them.
+
+    A node with no server row (made outside Registrar) is added as static org-level inventory when a tracked
+    record held its address, so that the repoint follows it like any other server. Only an admin gets here
+    with such a node: :func:`_authorize_target` refuses it for a bound action.
     """
     rotation = result["rotation"]
-    result["repoint_staged"], result["repoint_needs_admin"] = [], []
-    for server in _target_servers(db, provider, args.get("provider_ref"), engagement_id):
+    result["repoint_staged"], result["repoint_needs_admin"], result["repoint_skipped"] = [], [], 0
+    ref = args.get("provider_ref")
+    servers = list(_target_servers(db, provider, ref, engagement_id))
+    if not servers and ref and engagement_id is None and _a_records_on(db, {rotation["old_ip"]}):
+        server = Server(kind=ServerKind.static, state=ServerState.active, name=str(ref)[:255],
+                        provider=provider, provider_ref=str(ref), ip=rotation["old_ip"])
+        db.add(server)
+        db.flush()
+        servers.append(server)
+    for server in servers:
         old = {server.ip, rotation["old_ip"]} - {None, rotation["ip"]}
         server.ip = rotation["ip"]
-        records = db.scalars(select(DnsRecord).where(DnsRecord.rtype == "A", DnsRecord.value.in_(old))).all()
-        for rec in records:
+        for rec in _a_records_on(db, old):
             if rec.domain.checked_out_to not in (None, server.engagement_id):
+                result["repoint_skipped"] += 1
+                logging.getLogger("registrar").warning(
+                    "rotation of %s left the A record %s.%s on its old address %s: the domain is checked out "
+                    "to another engagement", ref, rec.name, rec.domain.name, rec.value)
                 continue
             row = _add_staged(
                 db, verb="upsert_record", provider=rec.domain.provider,
@@ -443,7 +475,7 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             row.destroyed_at = None
             db.add(row)
         else:
-            # A live row stays as it is, because Incus also reports success when the name is taken.
+            # A live row keeps its engagement: a create never takes a node from the engagement that owns it.
             existing.state = ServerState.active
             if node.get("ip"):
                 existing.ip = node.get("ip")

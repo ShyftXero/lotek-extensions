@@ -412,7 +412,8 @@ def _load_visible_staged_or_404(db, staged_id):
 
 
 def _repoint_notice(detail: dict, *, is_admin: bool) -> str:
-    """Say where the DNS repoints of a rotation wait. An org-level one is not in a non-admin's list."""
+    """Say where the DNS repoints of a rotation wait, and how many records got none. An org-level repoint is
+    not in a non-admin's list."""
     hidden = 0 if is_admin else len(detail.get("repoint_needs_admin", []))
     listed = len(detail.get("repoint_staged", [])) - hidden
     out = ""
@@ -423,6 +424,12 @@ def _repoint_notice(detail: dict, *, is_admin: bool) -> str:
         out += (f" {hidden} DNS {'repoint needs' if hidden == 1 else 'repoints need'} an admin's approval "
                 f"and {'is' if hidden == 1 else 'are'} not listed below. "
                 "Ask an admin: until then DNS keeps the old address.")
+    skipped = detail.get("repoint_skipped", 0)
+    if skipped:
+        one = skipped == 1
+        out += (f" {skipped} DNS {'record still holds' if one else 'records still hold'} the old address and "
+                f"got no repoint. Ask an admin to repoint {'it' if one else 'them'}: the server log names "
+                f"{'it' if one else 'them'}.")
     return out
 
 

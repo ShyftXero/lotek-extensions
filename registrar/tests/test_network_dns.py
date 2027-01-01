@@ -263,6 +263,25 @@ def test_other_record_types_still_pass_and_keep_their_value_out_of_the_audit(ses
             _run(db, "upsert_record", {"domain": "example.com", "rtype": "TXT", "server_id": "x"})
 
 
+@pytest.mark.parametrize("target,shown", [
+    ({"value": "not-an-address"}, "<invalid>"),
+    ({"value": "not-an-address", "rtype": None}, "<invalid>"),  # no type counts as A
+    ({"server_id": "not-a-uuid"}, "<invalid>"),
+    ({}, "<invalid>"),
+    ({"value": "192.0.2.7"}, "192.0.2.7"),
+    ({"server_id": str(ENG)}, f"server:{ENG}"),
+])
+def test_the_audit_shows_an_a_target_only_when_it_is_one(session_factory, target, shown):
+    """The staged and the rejected row are written before anything has checked the target."""
+    with session_factory() as db:
+        staged = service.stage(db, verb="upsert_record", args=_a(**target), initiator_id=INITIATOR,
+                               engagement_id=ENG)
+        service.reject(db, staged, rejector_id=INITIATOR, rejector_name="first", is_interactive=True,
+                       can_write=True)
+        for result in ("staged", "rejected"):
+            assert _details(db, "upsert_record", result) == [f"domain=example.com name=www A={shown}"]
+
+
 def test_a_deleted_record_is_no_longer_tracked(session_factory, monkeypatch):
     dns = drivers.NullDns()
     monkeypatch.setattr(service, "get_dns", lambda *a, **k: dns)
@@ -552,6 +571,75 @@ def test_backends_without_an_ip_api_refuse(digitalocean):
         with pytest.raises(NotImplementedError, match=backend.name):
             backend.rotate_ip("42")
     assert fake.calls == []
+
+
+# ── a rotation never leaves a tracked record behind in silence ───────────────────────────────────────
+
+
+@pytest.fixture
+def droplet(digitalocean, monkeypatch):
+    """Droplet 42 with a reserved IP, answering through the service."""
+    compute, fake = digitalocean(held=["198.51.100.1"])
+    monkeypatch.setattr(service, "get_compute", lambda *a, **k: compute)
+    return fake
+
+
+_ROTATE_42 = {"verb": "rotate_ip", "args": {"provider_ref": "42"}, "provider": "digitalocean",
+              "engagement_id": None}
+
+
+def test_rotating_an_untracked_node_repoints_its_records(session_factory, droplet):
+    """A droplet made outside Registrar has no server row. Its released address must not stay in DNS."""
+    with session_factory() as db:
+        _record(db, _domain(db, engagement_id=None), value="198.51.100.1")
+        res = _run(db, is_admin=True, **_ROTATE_42)
+        assert res.detail["rotation"]["released"] is True
+        [sid] = res.detail["repoint_staged"]
+        assert res.detail["repoint_needs_admin"] == [sid]
+        server = db.scalars(select(Server)).one()  # now org-level inventory, so the repoint can follow it
+        assert (server.kind, server.provider_ref, server.ip, server.engagement_id) == (
+            ServerKind.static, "42", "198.51.100.2", None)
+
+        # Rotated again before anyone approved: the one repoint resolves to the newest address.
+        droplet.ips["198.51.100.3"] = types.SimpleNamespace(ip_address="198.51.100.3", node_id=None)
+        droplet.ex_create_floating_ip = lambda location: droplet.ips["198.51.100.3"]
+        assert _run(db, is_admin=True, **_ROTATE_42).detail["repoint_staged"] == []
+        _approve(db, db.get(StagedAction, uuid.UUID(sid)), is_admin=True)
+        assert _records(db) == [("www", "198.51.100.3", 60)]
+
+
+def test_rotating_an_untracked_node_without_records_adds_no_server(session_factory, droplet):
+    with session_factory() as db:
+        _record(db, _domain(db, engagement_id=None))  # points elsewhere
+        res = _run(db, is_admin=True, **_ROTATE_42)
+        assert (res.detail["repoint_staged"], res.detail["repoint_skipped"]) == ([], 0)
+        assert db.scalars(select(Server)).all() == []
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_an_org_level_node_reports_the_engagement_record_it_leaves(session_factory, droplet, caplog, tracked):
+    with session_factory() as db:
+        if tracked:
+            _server(db, engagement_id=None, ref="42", provider="digitalocean", ip="198.51.100.1")
+        _record(db, _domain(db), value="198.51.100.1")
+        res = _run(db, is_admin=True, **_ROTATE_42)
+        assert (res.detail["repoint_staged"], res.detail["repoint_skipped"]) == ([], 1)
+        assert "www.example.com" in caplog.text
+
+
+def test_the_page_says_a_record_was_left_without_naming_it(client, hooks, session_factory, caplog):
+    hooks["actor"] = FakeUser(role="operator")
+    hooks["visible_engagement_ids"] = {ENG}
+    with session_factory() as db:
+        _server(db)
+        _record(db, _domain(db, "foreign.example", engagement_id=OTHER))
+        sid = service.stage(db, verb="rotate_ip", args={"provider_ref": "null-a"}, initiator_id=INITIATOR,
+                            engagement_id=ENG).id
+    page = client.post(f"/registrar/staged/{sid}/approve", follow_redirects=True).get_data(as_text=True)
+    assert ("1 DNS record still holds the old address and got no repoint. Ask an admin to repoint it: "
+            "the server log names it.") in page
+    assert "foreign.example" not in page
+    assert "www.foreign.example" in caplog.text
 
 
 # ── the DNS driver reads the host's token ────────────────────────────────────────────────────────────
