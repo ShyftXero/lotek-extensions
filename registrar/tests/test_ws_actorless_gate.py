@@ -47,9 +47,9 @@ def test_resolve_server_denies_every_server_when_the_host_resolves_no_actor(
 
     with session_factory() as db:
         bound = Server(kind=ServerKind.transient, name="bound",
-                       engagement_id=uuid.uuid4(), ip="203.0.113.10")
+                       engagement_ids=[uuid.uuid4()], ip="203.0.113.10")
         unbound = Server(kind=ServerKind.static, name="floating",
-                         engagement_id=None, ip="203.0.113.11")
+                         engagement_ids=[], ip="203.0.113.11")
         db.add_all([bound, unbound])
         db.commit()
         bound_id, unbound_id = bound.id, unbound.id
@@ -138,7 +138,8 @@ def open_ws(app, monkeypatch):
 def _add_server(session_factory, *, engagement_id):
     kind = ServerKind.static if engagement_id is None else ServerKind.transient
     with session_factory() as db:
-        server = Server(kind=kind, name="box", engagement_id=engagement_id, ip="203.0.113.10")
+        server = Server(kind=kind, name="box", ip="203.0.113.10",
+                        engagement_ids=[] if engagement_id is None else [engagement_id])
         db.add(server)
         db.commit()
         return server.id
