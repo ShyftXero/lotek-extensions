@@ -13,6 +13,7 @@ import logging
 import uuid
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
+from markupsafe import Markup
 
 from bugreport._version import __version__
 from bugreport.deps import (
@@ -62,11 +63,22 @@ def _editor_api_base(report_id) -> str:
 
 def _render_report_body(report):
     """A report's stored body -> sanitized HTML, with inline-image artifacts resolved to THIS report's
-    own raw-artifact URLs (visibility-gated, same-origin)."""
-    return render_body(
-        report.body,
-        artifact_url=lambda aid: url_for("bugreport.artifact_raw", report_id=report.id, attachment_id=aid),
-    )
+    own raw-artifact URLs (visibility-gated, same-origin).
+
+    The reporter controls the document's shape, and a list page renders many reports. So a body that
+    cannot be rendered costs only itself: the reader gets a fixed text, and the log names the report."""
+    try:
+        rendered = render_body(
+            report.body,
+            artifact_url=lambda aid: url_for(
+                "bugreport.artifact_raw", report_id=report.id, attachment_id=aid
+            ),
+        )
+        rendered.encode("utf-8")  # a lone surrogate would otherwise fail later, with the whole response
+    except Exception:
+        _log.warning("bugreport: the body of report %s cannot be rendered", report.id, exc_info=True)
+        return Markup("<p>This body cannot be shown.</p>")
+    return rendered
 
 
 @bp.context_processor
