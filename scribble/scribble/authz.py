@@ -358,6 +358,9 @@ def _gate() -> None:
     # core (`tests/test_scribble_extension.py`) that a stub host cannot stand in for — this repo's suite
     # would prove logic, never the mount. Tracked as a follow-on; it is a hook swap, no longer a missing
     # hook.
+    #
+    # The collab websocket upgrade is a GET that leads to writes, so this method check does not cover it.
+    # `collab/crdt.py::authorize_connection` asks `can_operate_on` itself.
     if request.method not in _SAFE_METHODS and not host_can_write():
         abort(403)
 
