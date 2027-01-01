@@ -1,0 +1,32 @@
+{# lotek#656 / #447: what an operator sees when a core job page's "Add to report" form hits the coverage
+   gate. Served WITH the 409, in place of the host's bare error page. The form repeats the refused request
+   to the same URL plus `acknowledge_inconclusive`. The host's CSRF injector adds the token on submit, as
+   it does for every other Scribble form. #}
+{% extends scribble_base %}
+{% block title %}Scan coverage is inconclusive{% endblock %}
+{% block content %}
+<div class="card scribble-coverage-refusal">
+  <h2>Nothing was added to the report yet</h2>
+  <p>This scan job needs your confirmation first, because {{ reason }}.</p>
+  {% if modules %}
+  <p>Modules with no evidence: <span class="mono">{{ modules | join(', ') }}</span>.</p>
+  {% endif %}
+  <p>You can still add the findings it has. The report cannot claim that anything else this scan covered is
+    clean, so Scribble also adds a coverage note to the report that says so.</p>
+  <form method="post" action="{{ request.path }}" class="scribble-coverage-refusal-actions">
+    <input type="hidden" name="acknowledge_inconclusive" value="true" />
+    {% for id in finding_ids %}
+    <input type="hidden" name="finding_ids" value="{{ id }}" />
+    {% endfor %}
+    <a class="btn" href="/jobs/{{ job_id }}">Back to the scan job</a>
+    <button type="submit" class="btn btn-primary">Add anyway (coverage inconclusive)</button>
+  </form>
+</div>
+
+<style>
+  .scribble-coverage-refusal { max-width: 640px; }
+  .scribble-coverage-refusal h2 { margin-top: 0; }
+  .scribble-coverage-refusal .mono { overflow-wrap: anywhere; }
+  .scribble-coverage-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+</style>
+{% endblock %}
