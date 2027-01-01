@@ -12,22 +12,22 @@
 
   <form method="post" action="{{ url_for('sshim.mint') }}" id="mint-form">
     {# Profile FIRST. The built-in "lotek host" entry is the primary path: it resolves to THIS
-       dashboard's own sshd, so the rendezvous is already filled and Mint is one click. A saved profile
-       or an ad-hoc address still work. #}
+       dashboard's own host, so Mint is one click when the host starts a relay container. Without one the
+       operator adds the sshd port. A saved profile or an ad-hoc address still work. #}
     <h2>Profile</h2>
     <div class="row">
       <label style="flex:1">Rendezvous / target
         <select name="profile_id" id="profile_id" style="width:100%">
-          <option value="{{ primary_id }}" selected
+          <option value="{{ primary_id }}" {{ 'selected' if defaults.profile_id == primary_id }}
             data-topology="relay_reverse_socks"
-            data-rhost="{{ primary_host }}" data-rport="" data-ruser="" data-name="{{ primary_label }}"
-            data-ahost="" data-aport="22" data-auser="" data-cidr="">★ {{ primary_label }} — {{ primary_host }}:{{ primary_port }}</option>
-          <option value="" data-topology="" data-rhost="" data-rport="" data-ruser=""
+            data-rhost="{{ primary_host }}" data-rport="{{ '' if relay_offered else (primary_port or '') }}" data-ruser="" data-name="{{ primary_label }}"
+            data-ahost="" data-aport="22" data-auser="" data-cidr="">★ {{ primary_label }} — {{ primary_host }}{% if relay_offered %} · random port{% elif primary_port %}:{{ primary_port }}{% else %} · enter its SSH port{% endif %}</option>
+          <option value="" {{ 'selected' if not defaults.profile_id }} data-topology="" data-rhost="" data-rport="" data-ruser=""
             data-ahost="" data-aport="22" data-auser="" data-cidr="">— ad-hoc (fill below) —</option>
           {% for p in profiles %}
-          <option value="{{ p.id }}"
+          <option value="{{ p.id }}" {{ 'selected' if defaults.profile_id == p.id|string }}
             data-topology="{{ p.topology }}" data-rhost="{{ p.rendezvous_host or '' }}"
-            data-rport="{{ p.rendezvous_port }}" data-ruser="{{ p.rendezvous_user }}"
+            data-rport="{{ p.rendezvous_port or '' }}" data-ruser="{{ p.rendezvous_user }}"
             data-ahost="{{ p.anchor_host or '' }}" data-aport="{{ p.anchor_port }}"
             data-auser="{{ p.anchor_user }}" data-cidr="{{ p.cidr }}">{{ p.name }}</option>
           {% endfor %}
@@ -61,11 +61,14 @@
       <div class="row">
         <label>Host <input type="text" name="rendezvous_host" value="{{ defaults.rendezvous_host }}"
                            placeholder="your vps / tailnet sshd" id="rv-host"></label>
-        <label>Port <input type="number" name="rendezvous_port" value="" min="1" max="65535" placeholder="blank = random per pivot"></label>
-        <label>User <input type="text" name="rendezvous_user" value="{{ defaults.rendezvous_user }}"
+        <label>Port <input type="number" name="rendezvous_port" class="wide-hint" value="{{ defaults.rendezvous_port }}" min="1" max="65535"
+                           placeholder="{{ 'blank = random per pivot' if relay_offered else 'its sshd port' }}"></label>
+        <label>User <input type="text" name="rendezvous_user" class="wide-hint" value="{{ defaults.rendezvous_user }}"
                        placeholder="blank = random per pivot"></label>
       </div>
       <p class="note">No default host ships — name your own. The loopback port each session forwards to is random.
+        {% if relay_offered %}Leave <b>Port</b> blank and the relay container gets a random high port.
+        {% else %}This host starts no relay container, so enter the <b>Port</b> your own sshd listens on.{% endif %}
         Leave <b>User</b> blank and every pivot gets its <b>own</b> random low-privilege identity (and password):
         an account must already exist on the box (a relay container provisions one from
         <code>USER_NAME</code>/<code>USER_PASSWORD</code>; an external sshd only if you pin a real user here).</p>
@@ -149,7 +152,8 @@
     if (o.value && o.value !== '') form.name.value = (o.dataset.name || o.textContent).trim();
     sync();
   }
-  applyProfile();
+  // Not after a rejected mint: that would overwrite what the operator typed.
+  {% if not error %}applyProfile();{% endif %}
   if (pf) pf.addEventListener('change', applyProfile);
 })();
 </script>

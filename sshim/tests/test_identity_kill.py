@@ -263,6 +263,15 @@ def _mint_through_api(client):
     return resp.get_json()
 
 
+def test_the_machine_api_refuses_a_missing_port_without_a_relay(client):
+    resp = client.post("/sshim/machine/sessions", json={
+        "topology": "relay_reverse_socks", "rendezvous_host": "vps.example",
+    })
+    assert resp.status_code == 400
+    assert "Rendezvous port is required" in resp.get_json()["detail"]
+    assert client.get("/sshim/machine/sessions").get_json()["sessions"] == []
+
+
 # ── (i) the list endpoint never returns a password ──────────────────────────
 
 def test_the_machine_list_never_returns_a_password(client):

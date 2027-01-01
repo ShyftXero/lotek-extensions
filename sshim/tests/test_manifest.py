@@ -84,6 +84,20 @@ def test_the_rendezvous_default_is_blank_everywhere():
     assert "shyft.us" not in setting["default"]
 
 
+def test_no_rendezvous_port_default_is_22():
+    """A default of 22 in any layer would pin a port the operator never chose."""
+    import inspect
+
+    from sshim import blueprint, models, plan, service
+
+    assert plan.Profile(name="t", topology="relay_reverse_socks").rendezvous_port is None
+    fields = inspect.signature(service.profile_from_fields).parameters
+    assert fields["rendezvous_port"].default is None
+    assert models.Profile.__table__.c.rendezvous_port.default.arg == 0  # 0 = not pinned
+    assert blueprint._split_host_port("relay.example") == ("relay.example", None)
+    assert blueprint._split_host_port("") == ("", None)
+
+
 def test_the_core_ref_columns_are_uuid_typed():
     """INV-INTEGRITY-03. ``owner_id`` holds a CORE (host) id, and ``profile_id`` an sshim id — core v2
     keys every surrogate PK on UUIDv7, so an ``Integer``/``String`` here is the `cannot cast type uuid to

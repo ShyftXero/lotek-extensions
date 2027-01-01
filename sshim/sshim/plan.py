@@ -103,7 +103,9 @@ class Profile:
     topology: str
     # rendezvous (topology A/C) — the always-on box both legs dial.
     rendezvous_host: str | None = None
-    rendezvous_port: int = 22
+    # None = nobody pinned a port. A relay container brings its own; an external sshd needs a real one
+    # (see render_plan). Never default this to 22: a fixed port is the operator's explicit choice.
+    rendezvous_port: int | None = None
     rendezvous_user: str = ""          # "" = random per-pivot identity
     # anchor (topology B; also the sshd box for topology C).
     anchor_host: str | None = None
@@ -210,7 +212,11 @@ _WIN_OPTS = (
 )
 
 
-def _validate(profile: Profile) -> None:
+def validate_profile(profile: Profile) -> None:
+    """Raise ``ValueError`` when the topology lacks a host it needs.
+
+    A missing rendezvous PORT passes here, because a relay container may still supply one at mint.
+    :func:`render_plan` refuses it once no container did."""
     if profile.topology not in TOPOLOGIES:
         raise ValueError(f"topology must be one of {TOPOLOGIES}, got {profile.topology!r}")
     if profile.topology in ("relay_reverse_socks", "relay_sshuttle") and not profile.rendezvous_host:
@@ -382,8 +388,13 @@ def render_plan(sess: Session) -> Plan:
     `ps` viewer on the borrowed box. The USERNAME is on argv (it has to be), which
     is why a per-pivot one is generated: the login is worthless without the secret.
     """
-    _validate(sess.profile)
+    validate_profile(sess.profile)
     t = sess.profile.topology
+    if t != "direct_socks" and sess.profile.rendezvous_port is None:
+        raise ValueError(
+            "Rendezvous port is required: no relay container was started for this pivot, so both legs dial "
+            "your own SSH server. Give the port its sshd listens on (rendezvous_port)."
+        )
     anchor: dict[str, str] = {}
     operator: dict[str, str] = {}
     notes: list[str] = []
@@ -490,11 +501,12 @@ CREDENTIAL_KINDS = (CREDENTIAL_EPHEMERAL, CREDENTIAL_PASSWORD, CREDENTIAL_KEY)
 WELL_KNOWN_SSH_PORTS = frozenset({21, 22, 23, 80, 443, 2222, 3389, 8080, 8443})
 
 
-def inbound_surface(profile: Profile) -> tuple[str | None, int]:
+def inbound_surface(profile: Profile) -> tuple[str | None, int | None]:
     """``(host, port)`` of the ONE port this profile exposes to a public/third-party network.
 
     Topologies A/C expose the rendezvous's sshd; topology B dials the anchor's sshd directly, so the
-    anchor port is the inbound one. Deciding that here keeps :func:`deviation_risks` topology-blind.
+    anchor port is the inbound one. A ``None`` port means nobody pinned one. Deciding that here keeps
+    :func:`deviation_risks` topology-blind.
     """
     if profile.topology == "direct_socks":
         return profile.anchor_host, profile.anchor_port
@@ -517,7 +529,7 @@ def deviation_risks(profile: Profile, *, credential: str = CREDENTIAL_EPHEMERAL)
         raise ValueError(f"credential must be one of {CREDENTIAL_KINDS}, got {credential!r}")
     risks: list[str] = []
     host, port = inbound_surface(profile)
-    if host and (port < 1024 or port in WELL_KNOWN_SSH_PORTS):
+    if host and port is not None and (port < 1024 or port in WELL_KNOWN_SSH_PORTS):
         risks.append(
             f"Inbound port {port} on {host} is a fixed, well-known service port. sshim's default is a "
             "random high port; scanners and brute-force sweeps try 22 and 443 first."
