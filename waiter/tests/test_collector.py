@@ -79,6 +79,20 @@ def test_a_server_that_is_not_one_host_name_is_refused(call, server):
     assert call("PUT", f"/sessions/{uuid.uuid7()}", {"server": server})[0] == 400
 
 
+LONGEST = ".".join(["a" * 63] * 3 + ["b" * 61])  # 253 characters
+
+
+@pytest.mark.parametrize("name,good", [
+    ("oast.me", True), ("a-1.b.example", True), (LONGEST, True), (LONGEST + "b", False),
+    ("a" * 64 + ".me", False), ("oast." + "m" * 64, False), ("me", False), ("oast.m", False),
+    ("oast.m3", False), ("-a.me", False), ("a-.me", False), (".me", False), ("a..me", False),
+    ("oast.me.", False), ("OAST.me", False), ("oast.me\n", False), ("\u00e4.me", False), ("\u0663.me", False),
+    ("0." * 2000, False),
+])
+def test_a_host_name_is_bounded_labels_with_a_letter_suffix(name, good):
+    assert collector.is_host_name(name) is good
+
+
 def test_starting_twice_keeps_the_one_capture(call, path, fake_client):
     first = read(call, path, lambda body: body["address"])["address"]
     fake_client.name("other")

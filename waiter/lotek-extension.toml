@@ -60,7 +60,7 @@ table_prefix = "waiter_"
 # a hash of the build folder, because the host builds only when the tag is absent.
 [[service_containers]]
 name = "waiter-collector"
-image = "lotek-waiter-collector:d217fba86fdf"
+image = "lotek-waiter-collector:da1c551896eb"
 port = 8080
 build_context = "collector"
 healthcheck_path = "/health"

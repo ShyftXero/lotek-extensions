@@ -49,8 +49,22 @@ MIN_TOKEN_CHARS = 32
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _SECRET = re.compile(r"(secret=)[^&\s\"]+")
-_HOST = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _SESSION = re.compile(r"[0-9a-f-]{36}")
+_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+_LABEL = _LETTERS | frozenset("0123456789-")
+
+
+def is_host_name(text: str) -> bool:
+    """One lower-case DNS name of two labels or more. Not a pattern: CodeQL reports one as slow."""
+    labels = text.split(".")
+    return (
+        len(text) <= 253
+        and len(labels) >= 2
+        and all(0 < len(label) <= 63 and _LABEL.issuperset(label) for label in labels)
+        and not any(label.startswith("-") or label.endswith("-") for label in labels)
+        and len(labels[-1]) >= 2
+        and _LETTERS.issuperset(labels[-1])
+    )
 
 
 def clean_log(line: str) -> str:
@@ -355,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
             server = json.loads(self.rfile.read(int(length)))["server"]
         except (ValueError, KeyError, TypeError):
             return self._reply(400, {"error": "a server is required"})
-        if not isinstance(server, str) or not _HOST.fullmatch(server):
+        if not isinstance(server, str) or not is_host_name(server):
             return self._reply(400, {"error": "the server must be a host name"})
         try:
             capture = self.collector.start(session, server)

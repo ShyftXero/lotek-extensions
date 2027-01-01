@@ -39,7 +39,7 @@ _log = logging.getLogger(__name__)
 
 # Equal to [[service_containers]] in the manifest. A test checks it, and that the tag fits the image folder.
 SERVICE = "waiter-collector"
-IMAGE = "lotek-waiter-collector:d217fba86fdf"
+IMAGE = "lotek-waiter-collector:da1c551896eb"
 PORT = 8080
 
 TICK_SECONDS = 2.0
