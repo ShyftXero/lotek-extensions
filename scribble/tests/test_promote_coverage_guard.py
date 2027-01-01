@@ -19,10 +19,12 @@ What is pinned here:
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
 from sqlalchemy import select
+from werkzeug.datastructures import MultiDict
 
 import scribble.models as fm
 from scribble.coverage import COVERAGE_NOTE_TITLE
@@ -601,6 +603,79 @@ def test_adopt_by_core_one_click_acknowledged_pours_and_notes(client, stub_host,
         titles = {f.title for f in board.findings}
     assert "SQLi" in titles
     assert COVERAGE_NOTE_TITLE.format(job_id="job-1") in titles
+
+
+def _submit_add_anyway(client, page: str, action: str):
+    """Post what a browser posts when the operator clicks the refusal page's button."""
+    form = re.search(r'<form method="post" action="([^"]+)".*?</form>', page, re.S)
+    assert form, page
+    assert form.group(1) == action
+    assert "Add anyway (coverage inconclusive)</button>" in form.group(0)
+    fields = re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form.group(0))
+    return client.post(form.group(1), data=MultiDict(fields))
+
+
+@pytest.mark.parametrize(
+    ("assessed", "reason", "modules"),
+    [(None, "never measured", ()), (False, "produced no tool evidence", UNASSESSED)],
+    ids=["assessed_none", "assessed_false"],
+)
+@pytest.mark.parametrize("selected", [False, True], ids=["add_all", "add_selected"])
+def test_job_page_refusal_explains_itself_and_its_button_adds_the_findings(
+    client, stub_host, session_factory, assessed, reason, modules, selected
+):
+    """#447: both job-page buttons answered with the host's bare 409 page and no way to go on.
+
+    Follows the page's own form rather than a hand-built POST, so a field the page forgets to carry (the
+    override, or the operator's selection) fails here.
+    """
+    uid = _session_operator(stub_host)
+    stub_host.engagement_summaries_value = [
+        {"id": CORE, "name": "E", "client_id": ACME, "client_name": "Acme"},
+    ]
+    ids = [uuid.uuid7() for _ in range(3)]
+    stub_host.findings.add_job(
+        "job-1",
+        engagement_id=CORE, owner_id=uid,
+        dtos=[FakeFindingDTO(id=i, title=t) for i, t in zip(ids, "ABC", strict=True)],
+        assessed=assessed, unassessed_modules=modules,
+    )
+    action = f"{UI}/by-core/{CORE}/{'promote-findings' if selected else 'adopt-job'}/job-1"
+
+    r = client.post(action, data={"finding_ids": [str(ids[0]), str(ids[2])]} if selected else {})
+    page = r.get_data(as_text=True)
+    assert r.status_code == 409
+    assert reason in page
+    assert ("Modules with no evidence" in page) is bool(modules)
+    assert all(m in page for m in modules)
+    assert 'href="/jobs/job-1"' in page  # the way out that adds nothing
+    with session_factory() as db:
+        assert db.scalars(select(fm.ReportBoard)).all() == []  # the fresh board rolled back
+
+    r = _submit_add_anyway(client, page, action)
+    assert r.status_code in (302, 303), r.data
+    with session_factory() as db:
+        board = db.scalars(select(fm.ReportBoard)).one()
+        notes = _notes(db, board.id)
+        assert [n.created_by for n in notes] == ["op"]  # the acknowledgement, and who gave it
+        assert {f.title for f in board.findings} - {notes[0].title} == (
+            {"A", "C"} if selected else {"A", "B", "C"}
+        )
+
+
+def test_refusal_page_escapes_what_the_request_sent(client, stub_host):
+    """`finding_ids` is echoed into the page before anything has validated it."""
+    uid = _session_operator(stub_host)
+    stub_host.engagement_summaries_value = [
+        {"id": CORE, "name": "E", "client_id": ACME, "client_name": "Acme"},
+    ]
+    stub_host.findings.add_job("job-1", engagement_id=CORE, owner_id=uid, dtos=[], assessed=None)
+
+    r = client.post(
+        f"{UI}/by-core/{CORE}/promote-findings/job-1", data={"finding_ids": '"><script>x</script>'}
+    )
+    assert r.status_code == 409
+    assert "<script>x" not in r.get_data(as_text=True)
 
 
 def test_board_js_actually_sends_the_override_the_template_offers():
