@@ -33,7 +33,7 @@ from scribble.models import normalize_strategic_recommendations
 from scribble.reporting import narrative as _narrative
 from scribble.reporting.layouts import enabled_section_keys, is_no_findings_mode
 from scribble.templating import build_context
-from scribble.templating.resolver import client_display_name, resolve_text
+from scribble.templating.resolver import client_display_name, substitute_keys
 
 
 @dataclass
@@ -991,9 +991,10 @@ def build_report_context(engagement, *, artifact_url=None) -> ReportContext:
         variables["COMPANY_NAME"] = company_name
 
     def _prose(text: str | None) -> str:
-        # Every authored prose field resolves ``{{VARIABLE}}`` HERE, once, through the resolver the findings
-        # use, so both renderers read (and then escape) the same resolved text (#470).
-        return resolve_text(text or "", variables)
+        # Every authored prose field resolves ``{{VARIABLE}}`` HERE, once, so both renderers read (and then
+        # escape) the same text (#470). Keys only, never Jinja: this prose names the payloads that were sent.
+        # A browser posts CRLF line ends, and the renderers split paragraphs on "\n\n".
+        return substitute_keys(text or "", variables).replace("\r\n", "\n")
 
     for g in groups_out:
         g.no_findings_text = _prose(g.no_findings_text)

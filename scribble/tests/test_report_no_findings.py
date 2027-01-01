@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import io
 import re
+from html import unescape
 
 import docx
 import pytest
@@ -354,6 +355,50 @@ def test_authored_prose_resolves_engagement_variables(session_factory, field):
     # An unknown tag stays visible, as it does in a finding.
     expected = "Prose for Acme, {{NOT_A_KEY}}."
     assert expected in _render(session_factory, eid, layout="no-findings")
+    assert expected in _render_docx_text(session_factory, eid)
+
+
+@pytest.mark.parametrize(
+    "field", ["goals_text", "strengths_text", "methodology_text", "scope_limitations_text"]
+)
+def test_prose_posted_by_a_browser_keeps_its_paragraphs_and_lines(client, session_factory, field):
+    """A browser posts a textarea's line ends as CRLF. Paragraphs and list lines must come out as typed."""
+    eid = _clean_engagement(session_factory, section_order=_no_findings_order())
+    r = client.post(f"/scribble/engagements/{eid}/report/prose",
+                    data={field: "First para.\r\n\r\n- one\r\n- two"})
+    assert r.status_code == 302
+    with session_factory() as db:
+        data = render_report_docx(build_report_context(db.get(ReportBoard, eid)))
+    paras = [p.text for p in docx.Document(io.BytesIO(data)).paragraphs]
+    at = paras.index("First para.")
+    assert paras[at + 1] == "- one\n- two"
+    html = _render(session_factory, eid, layout="no-findings")
+    assert "<p>First para.</p><p>- one<br/>- two</p>" in html
+
+
+@pytest.mark.parametrize("field", [
+    "methodology_text", "scope_limitations_text", "goals_text", "strengths_text", "no_findings_text",
+])
+@pytest.mark.parametrize("probes", [
+    "{{7*7}}",
+    "{{1/0}}",
+    "{{7*'7'}} {{'a'+1}} {{range(999999999)}} {{self}} {{lipsum}} {{config}} {{config.items()}} "
+    "{{COMPANY_NAME.upper()}} {{.x}} {# note #} {% if 1 %}",
+])
+def test_a_template_injection_probe_prints_as_typed(session_factory, field, probes):
+    """Prose names the payloads a tester sent. Only a known key resolves; nothing is ever evaluated."""
+    sent = f"Sent {probes} to "
+    cols = {field: sent + "{{COMPANY_NAME}}, {{ COMPANY_NAME }}."}
+    eid = _clean_engagement(
+        session_factory, section_order=_no_findings_order(),
+        **({} if field == "no_findings_text" else cols),
+    )
+    if field == "no_findings_text":
+        with session_factory() as db:
+            db.add(FindingGroup(engagement_id=eid, name="Web", order_index=0, **cols))
+            db.commit()
+    expected = sent + "Acme, Acme."
+    assert expected in unescape(_render(session_factory, eid, layout="no-findings"))
     assert expected in _render_docx_text(session_factory, eid)
 
 

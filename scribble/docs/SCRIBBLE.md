@@ -330,6 +330,10 @@ returns it, and a Report Board collecting a job's findings belongs to that job's
 Promotion behaviour worth relying on:
 
 - **Explicit and operator-triggered.** There is no automatic post-scan hook. The job Details tab's **Add to report** button (`adopt_job_by_core`) resolves or creates a Report Board and pours the job's findings in one step — nothing floods a Report Board without operator action. A job page surfaces the assigned Report Board's name after a promotion.
+- **Inconclusive coverage needs a confirmation.** When a job's scan coverage was never measured, or no
+  module produced evidence, **Add all findings to report** and **Add selected findings to report** add
+  nothing at first. A page explains why and offers **Add anyway (coverage inconclusive)**. Confirming adds
+  the findings and writes a coverage note, attributed to the operator, into the report.
 - **Idempotent.** Every promoted finding stamps `source_finding_id`, so a re-run skips exactly what it
   already promoted regardless of title collisions across hosts, and re-POSTing a single
   `lotek_finding_id` returns the existing finding with `"deduped": true` instead of a duplicate.
@@ -478,7 +482,7 @@ and the `.docx`, and only while the section has no finding in the report.
 All authored prose (Methodology, Scope, Goals, Identified Strengths, section statements) resolves the
 engagement-wide `{{VARIABLE}}` keys, which the prose editors offer under *Insert variable…*: `COMPANY_NAME`,
 `ENGAGEMENT_NAME`, `ASSESSOR`, `TODAY`, `START_DATE`, `END_DATE`. A key without a value stays visible as its
-tag.
+tag. Nothing else is evaluated: a payload such as `{{7*7}}` prints as typed.
 
 A Report Board-level artifact is exposed to the renderers as `ReportContext.artifacts` (an additive field
 on the otherwise frozen contract) and rendered by the `evidence` block; the section — and its toolbar

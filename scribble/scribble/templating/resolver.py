@@ -141,6 +141,22 @@ def resolve_text(text: str, ctx: dict[str, Any]) -> str:
         return text
 
 
+_KEY_TAG_RE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+
+
+def substitute_keys(text: str, ctx: dict[str, Any]) -> str:
+    """Replace each ``{{KEY}}`` that has a value in ``ctx`` and leave every other character as typed.
+
+    For prose that quotes what a tester sent: it evaluates nothing, so a payload such as ``{{7*7}}``
+    prints as written.
+    """
+    def _value(m: re.Match[str]) -> str:
+        value = ctx.get(m[1])
+        return m[0] if is_unpopulated(value) else str(value)
+
+    return _KEY_TAG_RE.sub(_value, text)
+
+
 def make_var_resolver(ctx: dict[str, Any]) -> Callable[[str], str]:
     """A ``resolve_var(key) -> str`` callback for the HTML/docx walkers' ``variable`` nodes."""
 
