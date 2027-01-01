@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from scribble import checklists as C
 from scribble.artifacts_api import _as_uuid
+from scribble.authz import deny_without_write
 from scribble.deps import open_session
 from scribble.enums import ChecklistKind
 from scribble.models import (
@@ -156,6 +157,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/checklists/templates")
     def create_checklist_template():
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         if payload.get("markdown"):
             data = C.parse_markdown(payload["markdown"])
@@ -194,6 +198,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/checklists/templates/<uuid:tid>")
     def edit_checklist_template(tid: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         with open_session() as db:
             t = db.get(ChecklistTemplate, tid)
@@ -218,6 +225,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/checklists/templates/<uuid:tid>/hide")
     def hide_checklist_template(tid: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         hidden = bool(payload.get("hidden", True))
         with open_session() as db:
@@ -230,6 +240,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/checklists/templates/<uuid:tid>/reset")
     def reset_checklist_template(tid: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         with open_session() as db:
             t = db.get(ChecklistTemplate, tid)
             if t is None:
@@ -247,6 +260,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/checklists/templates/<uuid:tid>/duplicate")
     def duplicate_checklist_template(tid: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         with open_session() as db:
             src = db.get(ChecklistTemplate, tid)
             if src is None:
