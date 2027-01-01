@@ -3,7 +3,7 @@
 {% block title %}Registrar — Infrastructure{% endblock %}
 {% block appbar_title %}Infrastructure{% endblock %}
 {% block content %}
-<div style="max-width:1000px;margin:0 auto;padding:28px 20px;width:100%">
+<div style="max-width:1000px;margin:0 auto;padding:28px 20px;width:100%;box-sizing:border-box">
   <h1 style="font-size:20px;margin:0 0 4px">Offensive infrastructure</h1>
   <p style="color:#7f93a3;margin:0 0 20px;font-size:13px">
     Servers, domains, and DNS used during engagements — provider-agnostic (driver backends). Outward
@@ -19,6 +19,7 @@
        style="display:inline-block;padding:8px 14px;border:1px solid #2f5a6b;background:#12283a;color:#8fd0f0;border-radius:6px;text-decoration:none;font-size:13px">+ Provision a server</a>
   </div>
   {% endif %}
+  <p style="margin:0 0 18px;font-size:13px"><a href="{{ url_for('registrar_tunnel.recordings_page') }}">Session recordings</a></p>
 
   <h2 style="font-size:15px;margin:18px 0 6px">Staged actions <span style="color:#7f93a3;font-weight:400">(awaiting approval)</span></h2>
   <p style="color:#7f93a3;margin:0 0 8px;font-size:12px">
@@ -84,7 +85,7 @@
   {% endif %}
   {% if servers %}
   {{ dt_filter("servers-table", "filter servers — name, kind, state, provider, IP, role…") }}
-  <div class="table-scroll">
+  <div class="table-scroll" style="overflow-x:auto">
     <table id="servers-table" class="table data-table" data-dt data-dt-page-size="25"
            data-dt-colfilter data-dt-empty="No servers match this filter.">
       <thead><tr>
@@ -109,7 +110,18 @@
           <td>{{ s.role }}</td>
           <td>{{ s.engagements | join(", ") or "-" }}</td>
           <td style="white-space:nowrap">
-            <a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH</a>
+            <a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH{{ ' (live)' if s.live }}</a>
+            {% if can_write and s.lifecycle %}
+            {% for action in ('reboot', 'destroy') %}
+            <form method="post" action="{{ url_for('registrar.server_action', server_id=s.id, action=action) }}" id="{{ action }}-{{ s.id }}" style="display:inline">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
+            </form>
+            <button type="button" class="cr-server" data-form="{{ action }}-{{ s.id }}" data-mode="{{ action }}"
+                    data-provider="{{ s.provider }}" data-summary='{{ {"server": s.name, "ip": s.ip}|tojson }}'
+                    aria-label="{{ action|capitalize }} {{ s.name }}"
+                    style="margin-left:8px;padding:4px 10px;border:1px solid {{ '#6b2f3a' if action == 'destroy' else '#27455c' }};background:{{ '#3a1720' if action == 'destroy' else '#0d1a26' }};color:{{ '#ff9db0' if action == 'destroy' else '#dfe9f0' }};border-radius:4px;cursor:pointer">{{ action|capitalize }}</button>
+            {% endfor %}
+            {% endif %}
             {% if can_write and s.linkable %}&nbsp; <a href="{{ url_for('registrar.infra_engagements', kind='servers', item_id=s.id) }}" aria-label="Manage engagements of {{ s.name }}">Manage</a>{% endif %}
           </td>
         </tr>
@@ -211,7 +223,7 @@
   .cr-modal-go{padding:8px 16px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:6px;cursor:pointer;font-size:13px}
   .cr-modal-go.danger{border-color:#6b2f3a;background:#3a1720;color:#ff9db0}
   .cr-modal-cancel{padding:8px 16px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:6px;cursor:pointer;font-size:13px}
-  .cr-approve:focus-visible,.cr-reject:focus-visible,.cr-modal-go:focus-visible,.cr-modal-cancel:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
+  .cr-approve:focus-visible,.cr-reject:focus-visible,.cr-server:focus-visible,.cr-modal-go:focus-visible,.cr-modal-cancel:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
 </style>
 {% endblock %}
 
@@ -238,6 +250,14 @@
       titleEl.textContent='Reject staged action';
       leadEl.textContent='This cancels the staged '+verb+' action — it will not run. The initiator can re-stage it.';
       go.textContent='Reject'; go.className='cr-modal-go danger';
+    }else if(mode==='reboot'){
+      titleEl.textContent='Reboot server';
+      leadEl.textContent='Everything running on it stops, and every remote session to it ends.';
+      go.textContent='Reboot'; go.className='cr-modal-go';
+    }else if(mode==='destroy'){
+      titleEl.textContent='Destroy server';
+      leadEl.textContent='This deletes the server and its disk at '+(btn.getAttribute('data-provider')||'the provider')+'. It cannot be undone.';
+      go.textContent='Destroy'; go.className='cr-modal-go danger';
     }else{
       titleEl.textContent='Approve & execute';
       leadEl.textContent='This '+verb+' runs now against '+(btn.getAttribute('data-provider')||'the provider')+'. It creates or changes billable, attributable offensive infrastructure.';
@@ -249,7 +269,7 @@
     cancel.focus();
   }
   function close(){modal.hidden=true;targetForm=null;if(lastTrigger){lastTrigger.focus();lastTrigger=null;}}
-  document.querySelectorAll('.cr-approve,.cr-reject').forEach(function(b){b.addEventListener('click',function(){open(b);});});
+  document.querySelectorAll('.cr-approve,.cr-reject,.cr-server').forEach(function(b){b.addEventListener('click',function(){open(b);});});
   go.addEventListener('click',function(){if(targetForm) targetForm.submit();});
   cancel.addEventListener('click',close);
   modal.addEventListener('click',function(e){if(e.target===modal) close();});

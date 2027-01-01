@@ -33,12 +33,16 @@ def resolve_server(db: Session, server_id: uuid.UUID, *, visible_engagement_ids,
     return server
 
 
-def ssh_connect_args(*, hostname: str, port: int, username: str,
-                     private_key: str) -> dict[str, str]:
-    """Ordered guacd SSH connection args. The private key stays in this dict, in memory only."""
+def ssh_connect_args(*, hostname: str, port: int, username: str, private_key: str = "",
+                     passphrase: str = "") -> dict[str, str]:
+    """guacd SSH connection args, by the names guacd asks for. The private key stays in this dict, in
+    memory only. Without a key, guacd asks for the password inside the terminal."""
     return {
         "hostname": hostname,
         "port": str(int(port)),
         "username": username,
         "private-key": private_key,
+        "passphrase": passphrase,
+        "enable-sftp": "true",
+        "sftp-root-directory": "/",
     }

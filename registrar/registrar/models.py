@@ -165,3 +165,48 @@ class AuditRecord(Base, UuidPk):
     tier: Mapped[str] = mapped_column(String(16))
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)  # args + result summary (no secrets)
     result: Mapped[str] = mapped_column(String(32))  # executed | staged | error
+
+
+class RemoteSession(Base, UuidPk):
+    """One live (or past) Guacamole session to a server. guacd holds the session itself; this row holds
+    what guacd does not know: which engagement it belongs to, who opened it, and whom they let in."""
+
+    __tablename__ = "registrar_sessions"
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("registrar_servers.id", ondelete="CASCADE"), index=True
+    )
+    # Copied when the session opens: the server row may later stand for a new node of another engagement.
+    server_name: Mapped[str] = mapped_column(String(255))
+    # The ONE engagement the opener worked for, also on a shared server: a recording stays with it.
+    engagement_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    protocol: Mapped[str] = mapped_column(String(8))
+    guacd_ref: Mapped[str] = mapped_column(String(64))  # the id a second participant joins by
+    share: Mapped[str] = mapped_column(String(8), default="off")  # off | view | control
+    opened_by_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    opened_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    opened_at: Mapped[datetime] = mapped_column(DateTime)
+
+    server: Mapped[Server] = relationship()
+    connections: Mapped[list[SessionConnection]] = relationship(
+        back_populates="session", cascade="all, delete-orphan", order_by="SessionConnection.id"
+    )
+
+
+class SessionConnection(Base, UuidPk):
+    """One participant's connection to a session, and the screen recording of it if there is one."""
+
+    __tablename__ = "registrar_session_connections"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("registrar_sessions.id", ondelete="CASCADE"), index=True
+    )
+    username: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    mode: Mapped[str] = mapped_column(String(8))  # view | control
+    joined_at: Mapped[datetime] = mapped_column(DateTime)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime)  # a crashed worker never sets left_at
+    left_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    recording: Mapped[str | None] = mapped_column(String(8), nullable=True)  # where: disk | s3
+    recording_bytes: Mapped[int | None] = mapped_column(nullable=True)
+
+    session: Mapped[RemoteSession] = relationship(back_populates="connections")

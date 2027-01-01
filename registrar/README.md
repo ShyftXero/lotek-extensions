@@ -24,14 +24,20 @@ installed package.
   (via the host `visible_engagement_ids` seam); static (org) infra is **admin-only**.
 - A server or a domain belongs to **any number of engagements**, one row in a link table for each.
 - Tables `registrar_*`: `registrar_servers`, `registrar_server_engagements`, `registrar_domains`,
-  `registrar_domain_engagements`, `registrar_dns_records`,
-  `registrar_staged_actions`, `registrar_audit`.
+  `registrar_domain_engagements`, `registrar_dns_records`, `registrar_staged_actions`,
+  `registrar_sessions`, `registrar_session_connections`, `registrar_audit`.
 
 ## Drivers (minimal, like scribble/vector)
 
-`ComputeDriver` / `DnsDriver` / `SmsDriver` ABCs. The MVP ships one **in-memory `null` backend** per axis
-so the gate/audit machinery runs with **no egress and no credentials**; real backends (libcloud
-compute+DNS, twilio SMS) implement the same ABCs (`pip install .[providers]`).
+`ComputeDriver` / `DnsDriver` / `SmsDriver` ABCs. One **in-memory `null` backend** per axis runs the
+gate/audit machinery with **no egress and no credentials**. Real backends implement the same ABCs: libcloud
+compute (DigitalOcean, AWS in `registrar/aws.py`) and DNS, twilio SMS (`pip install .[providers]`).
+
+## Remote sessions
+
+`registrar/tunnel.py` bridges the browser to `guacd`, `registrar/guac.py` speaks its protocol, and
+`registrar/sessions.py` holds the rules: who may open, watch, drive and replay a session. The browser side is
+`registrar/static/remote.js` over the vendored guacamole-common-js (`registrar/static/lib/VENDOR.md`).
 
 ## Action-safety gate
 

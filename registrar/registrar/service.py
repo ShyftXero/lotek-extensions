@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import socket
 import time
@@ -32,8 +33,9 @@ from registrar.cloudinit import (
     default_firewall_rules,
     ensure_relay_reach,
     render_cloud_init,
+    safe_firewall_source,
 )
-from registrar.drivers import get_compute, get_dns, get_sms, tier_of
+from registrar.drivers import firewall_at_boot, get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, Domain, Server, ServerEngagement, StagedAction
 
@@ -63,7 +65,17 @@ def _audit_detail(verb: str, args: dict) -> str:
         item, eng = (str(args.get(key, ""))[:64] for key in ("item_id", "engagement_id"))
         return f"item={item} engagement={eng}"
     if verb == "connect":
-        return f"server={str(args.get('server_id', ''))[:64]} proto={str(args.get('protocol', ''))[:8]}"
+        return (f"server={str(args.get('server_id', ''))[:64]} proto={str(args.get('protocol', ''))[:8]}"
+                f" session={str(args.get('session_id', ''))[:64]} mode={str(args.get('mode', ''))[:8]}")
+    if verb == "share_session":
+        return f"session={str(args.get('session_id', ''))[:64]} share={str(args.get('share', ''))[:8]}"
+    if verb in ("file_upload", "file_download"):
+        # The path, never the content.
+        path = str(args.get("path", ""))
+        cut = f" [cut, {len(path)} characters]" if len(path) > 200 else ""
+        return f"session={str(args.get('session_id', ''))[:64]} path={path[:200]}{cut}"
+    if verb == "play_recording":
+        return f"recording={str(args.get('recording_id', ''))[:64]}"
     return ""
 
 
@@ -91,11 +103,11 @@ class ActionResult:
 
 
 def _node_tags(args: dict) -> list:
-    """The tags a ``create_node`` with these args carries: the caller's own, else the engagement tag."""
-    if args.get("tags"):
-        return args["tags"]
+    """The tags a ``create_node`` with these args carries. The engagement tag always stands first, also
+    next to tags the caller named: it is what the engagement firewall covers a node by."""
+    tags = args.get("tags") or []
     engagement_id = args.get("engagement_id")
-    return [f"eng-{engagement_id}"] if engagement_id else []
+    return list(dict.fromkeys([f"eng-{engagement_id}", *tags])) if engagement_id else tags
 
 
 def provision_args(args: dict) -> dict:
@@ -120,6 +132,18 @@ def provision_args(args: dict) -> dict:
             guacd_source=args.get("guacd_source") or None,
         )
     return out
+
+
+def seed_firewall_rules(guacd_source: str | None) -> list[dict]:
+    """The rules a provider firewall starts with when the node gets it at launch: inbound from the relay
+    and from guacd, egress as configured. Inbound is world-open only if the caller NAMED 0.0.0.0/0 as the
+    guacd source, which the approver sees in the staged args."""
+    from registrar.deps import firewall_defaults
+    source = resolve_relay_ip(safe_firewall_source(guacd_source)) or safe_firewall_source(guacd_source)
+    if source.startswith("127."):
+        source = ""  # the guacd default: an address no provider ever sees traffic from
+    return compose_firewall_rules(relay_ip=_configured_relay_ip(), extra_sources=[source],
+                                  outbound_open=firewall_defaults()["outbound_open"])
 
 
 # Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
@@ -281,6 +305,14 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
                 _require_operator_on_all(server.engagement_ids, can_operate_on)
 
 
+def _bind_engagement(verb: str, args: dict, engagement_id) -> dict:
+    """A bound ``create_node`` carries its engagement into the driver call. The machine API names it next
+    to ``args``, not in them, and the tag is what the engagement firewall covers the node by."""
+    if verb == "create_node" and engagement_id is not None:
+        return {**args, "engagement_id": str(engagement_id)}
+    return args
+
+
 def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
                     engagement_id=None) -> None:
     """Reflect an executed compute action into the ``registrar_servers`` inventory.
@@ -348,8 +380,14 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             node = (result or {}).get("node") or {}
             for s in _target_servers(db, provider, ref, engagement_id):
                 s.state = ServerState.active
-                if node.get("ip"):
+                # A start without an address yet: the old one is not this server's any more.
+                if node.get("ip") or not (result or {}).get("address_survives_stop", True):
                     s.ip = node.get("ip")
+    elif verb == "stop_node" and not (result or {}).get("address_survives_stop", True):
+        ref = args.get("provider_ref")
+        if ref:
+            for s in _target_servers(db, provider, ref, engagement_id):
+                s.ip = None  # it may be somebody else's from now on
 
 
 # Provider catalogs (sizes/images/regions) for the provision form. Probing a real provider is a network
@@ -467,21 +505,27 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
             return {"nodes": [n.__dict__ for n in d.list_nodes()]}
         if verb == "create_node":
             filled = provision_args(args)
+            tag = next((t for t in filled.get("tags") or [] if str(t).startswith("eng-")), None)
+            if d.firewall_at_boot and tag:
+                d.ensure_firewall(tag, rules=seed_firewall_rules(args.get("guacd_source")))
+            # An omitted size or region is the DRIVER's default: a DigitalOcean slug means nothing to EC2.
+            chosen = {k: filled[k] for k in ("size", "region") if filled.get(k)}
             return {"node": d.create_node(
                 name=filled.get("name", "node"),
-                size=filled.get("size", "s-1vcpu-1gb"),
-                region=filled.get("region", "nyc1"),
                 ssh_key_ids=filled.get("ssh_key_ids"),
                 image=filled.get("image"),
                 user_data=filled.get("user_data"),
                 tags=filled.get("tags"),
+                **chosen,
             ).__dict__}
         if verb == "destroy_node":
             return {"destroyed": d.destroy_node(args.get("provider_ref", ""))}
         if verb == "start_node":
-            return {"node": d.start_node(args.get("provider_ref", "")).__dict__}
+            return {"node": d.start_node(args.get("provider_ref", "")).__dict__,
+                    "address_survives_stop": d.address_survives_stop}
         if verb == "stop_node":
-            return {"node": d.stop_node(args.get("provider_ref", "")).__dict__}
+            return {"node": d.stop_node(args.get("provider_ref", "")).__dict__,
+                    "address_survives_stop": d.address_survives_stop}
         if verb == "restart_node":
             return {"node": d.restart_node(args.get("provider_ref", "")).__dict__}
         if verb == "upload_ssh_key":
@@ -590,6 +634,7 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
     _authorize_target(db, verb=verb, provider=provider, args=args,
                       engagement_id=engagement_id, is_admin=is_admin, can_operate_on=can_operate_on)
+    args = _bind_engagement(verb, args, engagement_id)
     # Durable attempt marker COMMITTED before the real-money provider call, so a crash or a commit failure
     # after the call still leaves an audit trail — never a silent, invisible, billable orphan.
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
@@ -663,6 +708,7 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
                       engagement_id=staged.engagement_id, is_admin=is_admin,
                       can_operate_on=can_operate_on)
+    args = _bind_engagement(staged.verb, args, staged.engagement_id)
     # Atomically CLAIM the row BEFORE the (non-idempotent, real-money) provider side-effect: flip
     # pending->executing with a conditional UPDATE and COMMIT the claim before dispatch. A concurrent
     # approver or a re-approve after a mid-flight failure then finds the row no longer 'pending' and
@@ -779,6 +825,11 @@ def visible_links(item: Server | Domain, visible_engagement_ids) -> list[uuid.UU
             if visible_engagement_ids is None or e in visible_engagement_ids]
 
 
+def operable_links(item: Server | Domain, can_operate_on) -> list[uuid.UUID]:
+    """The item's engagements the caller operates on, oldest link first."""
+    return [e for e in item.engagement_ids if can_operate_on(e)]
+
+
 def server_json(s: Server, visible_engagement_ids, overdue: set[uuid.UUID]) -> dict:
     """One server as both JSON APIs return it. ``overdue`` comes from :func:`firewall_overdue_ids`.
     ``engagement_id`` is the oldest visible link, kept for callers from before a server could have several."""
@@ -817,6 +868,27 @@ def visible_servers(db: Session, *, visible_engagement_ids, is_admin: bool) -> l
         s for s in db.scalars(select(Server)).all()
         if infra_visible(s, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin)
     ]
+
+
+def refresh_server_ip(db: Session, server: Server, *, secrets: dict | None = None) -> None:
+    """Fill in the address of a server that was still booting when its create call returned. Without one
+    it has no remote session. Where an address does not survive a stop, a known one is checked as well: the
+    server may have been stopped or started outside lotek. A provider that does not answer leaves the row
+    as it is."""
+    if not server.provider_ref or server.state not in (ServerState.active, ServerState.missing):
+        return
+    try:
+        driver = get_compute(server.provider, secrets=secrets)
+        if server.ip and driver.address_survives_stop:
+            return
+        nodes = driver.list_nodes()
+    except Exception:  # noqa: BLE001 - a page that only wants the address must still render
+        logging.getLogger("registrar").warning("no address for server %s", server.id, exc_info=True)
+        return
+    # Only a running node: one that is stopping still shows the address it is about to lose.
+    server.ip = next((n.ip for n in nodes if n.provider_ref == server.provider_ref
+                      and n.state in ("running", "active")), None)
+    db.commit()
 
 
 def _scope_included(bound_engagement_id, *, visible_engagement_ids, is_admin: bool) -> bool:
@@ -870,7 +942,8 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
 
     Derived on every read, so it needs no scheduler, and it clears when a firewall lands. It only FLAGS:
     teardown is ``destroy_node``, which a human must approve (INV-EXT-02). The evidence is the executed
-    audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it.
+    audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it. A driver
+    with ``firewall_at_boot`` launches no tagged node without its firewall, so there the tag is enough.
     """
     cutoff = (now or datetime.now(UTC)) - FIREWALL_GRACE
     fenced = {
@@ -885,7 +958,8 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
         if s.kind is ServerKind.transient and s.provider_ref
         and s.state not in (ServerState.missing, ServerState.destroyed)
         and s.created_at.replace(tzinfo=UTC) <= cutoff  # stored as naive UTC
-        and (s.firewall_tag is None or (s.provider, f"ref={s.firewall_tag}") not in fenced)
+        and (s.firewall_tag is None or not (
+            firewall_at_boot(s.provider) or (s.provider, f"ref={s.firewall_tag}") in fenced))
     }
 
 

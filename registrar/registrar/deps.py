@@ -320,11 +320,15 @@ def operator_denied(username: str | None = None) -> bool:
     return name.strip().lower() in _parse_names(raw)
 
 
-def provision_defaults() -> dict:
+def provision_defaults(provider: str = "digitalocean") -> dict:
     """Operator-set provision-form defaults, from settings: size / region / image / username.
 
     Blank/absent settings fall back to sane built-ins. The FORM populates its pickers from the provider;
-    these are only the pre-selected values."""
+    these are only the pre-selected values. The size and region settings hold DigitalOcean slugs, so AWS
+    starts from the first entry of its own lists."""
+    if provider == "aws":
+        return {"size": "", "region": "", "image": "",
+                "username": str(host_setting("default_username", "operator") or "operator")}
     return {
         "size": str(host_setting("default_size", "s-1vcpu-1gb") or "s-1vcpu-1gb"),
         "region": str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
@@ -367,6 +371,11 @@ def host_audit():
     or None standalone. NOT swallowed: an audit failure must abort the action (defensibility) — the
     caller runs it inside the same transaction as the change."""
     return _extras().get("audit")
+
+
+def host_blobs():
+    """The host's object store for this extension (``put`` / ``open``), or None when it has none."""
+    return _extras().get("blobs")
 
 
 def host_is_interactive() -> bool:

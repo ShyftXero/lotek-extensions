@@ -12,6 +12,7 @@ from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
+from registrar.access import AccessDenied, resolve_server
 from registrar.cloudinit import _safe_public_key
 from registrar.deps import (
     current_actor_id,
@@ -21,6 +22,7 @@ from registrar.deps import (
     firewall_default_args,
     firewall_defaults,
     get_config,
+    guacd_firewall_source,
     host_audit,
     host_can_operate_on,
     host_can_write,
@@ -32,7 +34,7 @@ from registrar.deps import (
     provision_defaults,
     resolve_staged_engagement,
 )
-from registrar.enums import ServerKind
+from registrar.enums import ServerKind, ServerState
 from registrar.models import AuditRecord, Domain, Server, StagedAction
 from registrar.service import (
     FIREWALL_GRACE,
@@ -46,8 +48,10 @@ from registrar.service import (
     firewall_overdue_ids,
     infra_visible,
     link_engagement,
+    operable_links,
     provider_catalog,
     reject,
+    seed_firewall_rules,
     stage,
     unlink_engagement,
     visible_domains,
@@ -55,10 +59,11 @@ from registrar.service import (
     visible_servers,
     visible_staged,
 )
+from registrar.sessions import live_sessions
 
 # Compute providers offered in the provision form. "null" is the in-memory dry-run backend (no egress);
-# "digitalocean" is the real libcloud backend. Others land as their drivers are proven (phase 4: aws).
-_PROVISION_PROVIDERS = ("digitalocean", "null")
+# "digitalocean" and "aws" are the real libcloud backends. Others land as their drivers are proven.
+_PROVISION_PROVIDERS = ("digitalocean", "aws", "null")
 
 # Pentest-flavoured words for an auto-suggested server name (runner-style). The result is a valid hostname
 # label (alnum-bounded, dot/hyphen) so it passes create_node's _HOSTNAME_RE.
@@ -116,7 +121,7 @@ def _provision_context(*, provider: str, form: dict | None = None, errors: dict 
     two can never drift. Probes the selected provider's catalog (fail-soft to the null static catalog) and
     resolves the firewall PREVIEW for the current image + current-IP opt-in."""
     form = form or {}
-    defaults = provision_defaults()
+    defaults = provision_defaults(provider)
     fw = firewall_defaults()
     opt_ip = _truthy(form.get("fw_add_current_ip")) if form else fw["allow_current_ip"]
     current_ip = _client_ip()
@@ -127,6 +132,8 @@ def _provision_context(*, provider: str, form: dict | None = None, errors: dict 
         operator_ip=current_ip if (opt_ip and current_ip) else None,
         is_windows=is_windows, outbound_open=fw["outbound_open"],
     )
+    if provider == "aws":  # not a preview there: these rules are applied at launch
+        preview["rules"] = seed_firewall_rules(guacd_firewall_source())
     return {
         "providers": _PROVISION_PROVIDERS,
         "selected_provider": provider,
@@ -240,12 +247,15 @@ def dashboard():
     with cfg.session_factory() as db:
         server_rows = visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
         overdue = firewall_overdue_ids(db, server_rows)
+        live = {session.server_id for session in live_sessions(
+            db, [s.id for s in server_rows], visible_engagement_ids=visible, is_admin=is_admin)}
         servers = [
             {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
              "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip or "-",
              "role": s.role or "-", "firewall_overdue": s.id in overdue,
              "engagements": [labels.get(e, str(e)) for e in visible_links(s, visible)],
-             "linkable": s.kind is not ServerKind.static}
+             "linkable": s.kind is not ServerKind.static,
+             "lifecycle": _has_lifecycle(s), "live": s.id in live}
             for s in server_rows
         ]
         domains = [
@@ -357,9 +367,10 @@ def provision_submit():
             return _rerender_form(provider, form, errors)
 
         args: dict = {"name": name, "username": username, "ssh_public_key": pubkey,
-                      "size": (f.get("size") or "s-1vcpu-1gb").strip(),
-                      "region": (f.get("region") or "nyc1").strip(),
                       "engagement_id": str(engagement_id)}
+        for key in ("size", "region"):  # left out, the driver takes its own default
+            if value := (f.get(key) or "").strip():
+                args[key] = value
         role = (f.get("role") or "").strip()
         if role:
             args["role"] = role
@@ -376,34 +387,82 @@ def provision_submit():
 
         # Self-serve: an interactive, non-denied operator provisions directly. A PAT/agent (not interactive)
         # or a denied operator (admin deny-list) falls back to the two-person staged path.
-        interactive = host_is_interactive()
-        denied = operator_denied()
-        if interactive and not denied:
-            try:
-                execute_self_serve(
-                    db, verb="create_node", provider=provider, args=args,
-                    actor=current_actor_username(), engagement_id=engagement_id,
-                    is_interactive=interactive, can_write=host_can_write(),
-                    can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
-                    denied=denied, host_audit=host_audit(), secrets=provider_secrets())
-            except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
-                return _rerender_form(provider, form, {"form": str(e)})
-            except Exception:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
-                # Do not leak the driver exception (it can carry request bodies / token fragments) into the
-                # UI; log it server-side under a correlation ref and show only that ref.
-                ref = uuid.uuid4().hex[:12]
-                logging.getLogger("registrar").exception("self-serve provision failed ref=%s", ref)
-                return _rerender_form(provider, form, {"form": (
-                    f"Provision failed (ref {ref}). Check the registrar provider token/settings, or ask an "
-                    "admin to read the server log for this ref.")})
-            return redirect(url_for("registrar.dashboard", notice="Server provisioned."))
-        stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
-              engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
+        try:
+            staged = _run_or_stage(db, "create_node", provider, args, engagement_id)
+        except ActionFailed as e:
+            return _rerender_form(provider, form, {"form": str(e)})
+    return redirect(url_for("registrar.dashboard", notice=staged or "Server provisioned."))
+
+
+class ActionFailed(Exception):
+    """An action the operator started did not happen. The message is safe to show."""
+
+
+def _run_or_stage(db, verb: str, provider: str, args: dict, engagement_id) -> str | None:
+    """Run a confirm-tier action for an interactive, non-denied operator (None), or stage it for a second
+    one and return the notice that says so. Raises ActionFailed."""
+    interactive = host_is_interactive()
+    denied = operator_denied()
+    if interactive and not denied:
+        try:
+            result = execute_self_serve(
+                db, verb=verb, provider=provider, args=args,
+                actor=current_actor_username(), engagement_id=engagement_id,
+                is_interactive=interactive, can_write=host_can_write(),
+                can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
+                denied=denied, host_audit=host_audit(), secrets=provider_secrets())
+        except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
+            raise ActionFailed(str(e)) from e
+        except Exception as e:  # noqa: BLE001 - a driver/provider failure must surface as an error, not a 500
+            raise ActionFailed(_failure_notice(verb)) from e
+        if result.detail.get("destroyed") is False:
+            raise ActionFailed("the provider did not confirm the destroy: the server may still run and bill")
+        return None
+    stage(db, verb=verb, provider=provider, args=args, initiator_id=current_actor_id(),
+          engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
     reason = "you are on the provisioning deny-list" if denied else "this is not an interactive session"
-    return redirect(url_for(
-        "registrar.dashboard",
-        notice=f"Provision staged ({reason}) — a different operator approves it below to create the server.",
-    ))
+    return f"{verb} staged ({reason}): a different operator approves it below."
+
+
+def _failure_notice(verb: str) -> str:
+    """Log the exception being handled and say so without leaking it: a driver exception can carry request
+    bodies or token fragments, so the page shows only a reference."""
+    ref = uuid.uuid4().hex[:12]
+    logging.getLogger("registrar").exception("%s failed ref=%s", verb, ref)
+    return (f"{verb} failed (ref {ref}). Check the registrar provider token/settings, or ask an "
+            "admin to read the server log for this ref.")
+
+
+@bp.post("/server/<uuid:server_id>/<any(reboot, destroy):action>")
+def server_action(server_id, action):
+    """Reboot or destroy one server from the dashboard, through the same gates as provisioning."""
+    if not host_can_write():
+        abort(403)
+    with get_config().session_factory() as db:
+        try:
+            server = resolve_server(db, server_id, visible_engagement_ids=host_visible_engagement_ids(),
+                                    is_admin=current_actor_is_admin())
+        except AccessDenied:
+            abort(404)
+        if not _has_lifecycle(server):
+            abort(409)
+        operable = operable_links(server, host_can_operate_on)
+        if server.engagement_ids and not operable:
+            abort(403)  # also before staging: a request nobody may make is not put in the queue
+        # Bound to one engagement of theirs. Who executes it must operate on every one (_authorize_target).
+        engagement_id = next(iter(operable), None)
+        verb, done = {"reboot": ("restart_node", "is rebooting"),
+                      "destroy": ("destroy_node", "destroyed")}[action]
+        try:
+            staged = _run_or_stage(db, verb, server.provider, {"provider_ref": server.provider_ref},
+                                   engagement_id)
+        except ActionFailed as e:
+            return redirect(url_for("registrar.dashboard", error=str(e)))
+        return redirect(url_for("registrar.dashboard", notice=staged or f"{server.name} {done}."))
+
+
+def _has_lifecycle(server) -> bool:
+    return bool(server.provider_ref) and server.state is ServerState.active
 
 
 def _load_visible_staged_or_404(db, staged_id):
@@ -435,8 +494,10 @@ def approve_staged_ui(staged_id):
                     host_audit=host_audit(), secrets=provider_secrets())
             notice = "Staged action approved and executed."
             return redirect(url_for("registrar.dashboard", notice=notice))
-        except (ApprovalDenied, ConfirmationRequired) as e:
+        except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
             return redirect(url_for("registrar.dashboard", error=str(e)))
+        except Exception:  # noqa: BLE001 - the provider refused; the row is `failed` and audited
+            return redirect(url_for("registrar.dashboard", error=_failure_notice("the approved action")))
 
 
 @bp.post("/staged/<uuid:staged_id>/reject")

@@ -56,6 +56,44 @@ group = "Providers"
 help = "Region slug used when a provision request does not name one."
 
 [[settings]]
+key = "aws_key"
+label = "AWS access key id"
+type = "str"
+secret = true
+group = "Providers"
+help = """Access key of the IAM user the EC2 driver acts as. It needs to describe, run, start, stop,
+reboot and terminate instances, and to describe, create and edit security groups. Leave blank to use
+the REGISTRAR_AWS_KEY environment variable instead."""
+
+[[settings]]
+key = "aws_secret"
+label = "AWS secret access key"
+type = "str"
+secret = true
+group = "Providers"
+help = "Secret of the access key above. Blank uses REGISTRAR_AWS_SECRET."
+
+[[settings]]
+key = "aws_region"
+label = "AWS region"
+type = "str"
+default = "us-east-1"
+group = "Providers"
+help = """The one region Registrar works in. Servers launched in another region cannot be rebooted or
+destroyed from here after you change it."""
+
+[[settings]]
+key = "session_recording"
+label = "Record remote sessions"
+type = "choice"
+choices = ["off", "disk", "s3"]
+default = "off"
+group = "Access"
+help = """Record the screen of every remote session: to the dashboard's disk, or to lotek's object store
+(s3). The clipboard, transferred files and keystrokes are not recorded, but what shows on the screen is.
+A recording the object store does not take (over 100 MB, or no store configured) stays on disk."""
+
+[[settings]]
 key = "guacd_host"
 label = "guacd host"
 type = "str"
