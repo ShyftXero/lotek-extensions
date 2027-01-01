@@ -19,7 +19,7 @@
   <p class="mono" style="font-size:12px;margin:2px 0 8px;color:var(--dim)">
     Relay mode:
     {% if _mode == 'container' %}<strong style="color:var(--lime-soft)">core-hosted single-use container</strong>
-      <span class="sub">— this pivot's random user &amp; password are installed by that container</span>
+      <span class="sub">(this pivot's user &amp; credential are installed by that container)</span>
     {% else %}<strong>{{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }}</strong>
       <span class="sub">— external; this session's account must already exist there</span>
     {% endif %}
@@ -54,6 +54,26 @@
   {% if dead_reason %}
   <div class="note">{{ dead_reason }} No commands and no credential are served for this session.
     <a href="{{ url_for('sshim.mint_form') }}">Mint a new pivot</a>.</div>
+  {% elif plan and plan.session.ssh_private_key %}
+  {# A core-hosted relay accepts only this key. The save commands read it from the paste or the clipboard,
+     so it stays out of argv and out of the shell history. The Windows one reads the clipboard when it
+     RUNS, so the key must be copied after the command is pasted: keep that order in the text. #}
+  {% set _port = plan.session.profile.rendezvous_port %}
+  <div class="warn">⚡ SSH key for this pivot (user <code class="mono">{{ plan.session.ssh_user }}</code>).
+    Save it on <strong>each</strong> box before you run that box's leg:
+    <pre class="secret" id="secret">{{ plan.session.ssh_private_key }}</pre>
+    <div class="row">
+      <button class="btn" type="button" onclick="copyText('secret',this)">Copy private key</button>
+    </div>
+    <div class="row"><span>Linux: run this, then copy and paste the key, then press Ctrl-D</span>
+      <code class="mono" id="save-posix">(umask 077; cat &gt; ~/.sshim-{{ _port }}.key)</code>
+      <button class="btn" type="button" onclick="copyText('save-posix',this)">Copy Linux save</button></div>
+    <div class="row"><span>Windows PowerShell: paste this, then copy the key, then press Enter</span>
+      <code class="mono" id="save-win" style="overflow-wrap:anywhere">[IO.File]::WriteAllText("$HOME\.sshim-{{ _port }}.key", ((Get-Clipboard) -join "`n") + "`n")</code>
+      <button class="btn" type="button" onclick="copyText('save-win',this)">Copy Windows save</button></div>
+    <span class="sub">Delete <code>~/.sshim-{{ _port }}.key</code> when you are done. The key opens only this
+      relay, and stops working when the relay is removed.</span>
+  </div>
   {% elif plan and plan.session.ssh_password %}
   {# The pivot's OWN generated identity. The password is stored SEALED on this instance (never
      cleartext), so its owner can re-fetch it here from a different borrowed box. #}
@@ -65,9 +85,12 @@
       <button class="btn" type="button" onclick="copyText('secret',this)">Copy password</button>
     </div>
     <span class="sub">A generated identity only exists if something <em>provisioned</em> it on the
-      rendezvous: an sshim relay container does (from <code>USER_NAME</code>/<code>USER_PASSWORD</code>); an
-      external box does not — pin a real user in the profile for those.</span>
+      rendezvous. An external box has only its own accounts, so pin a real user in the profile there.</span>
   </div>
+  {% elif plan and plan.session.key_auth %}
+  <div class="note">⚠ This session's stored private key could not be unsealed on this instance (its sealing
+    key is missing or corrupt). The relay accepts nothing else, so
+    <a href="{{ url_for('sshim.mint_form') }}">re-mint</a> for a fresh one.</div>
   {% elif plan %}
   <div class="note">⚠ This session's stored password could not be unsealed on this instance (its sealing
     key is missing or corrupt). The commands below are still correct — paste a credential you know, or
