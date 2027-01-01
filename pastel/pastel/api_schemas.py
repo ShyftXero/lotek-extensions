@@ -42,5 +42,6 @@ class CreatePasteRequest(BaseModel):
         None, description="Optional absolute ISO-8601 expiry (wins over expires_in if both are sent)."
     )
     max_reads: int | None = Field(
-        None, ge=1, description="Optional: retire the paste after this many successful GUID fetches."
+        None, ge=1,
+        description="Optional: retire the paste after this many reads. Each read is a POST to the GUID URL.",
     )

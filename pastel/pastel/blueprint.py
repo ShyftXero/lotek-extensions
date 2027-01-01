@@ -8,6 +8,8 @@ Two surfaces, deliberately split by how a read is counted:
   GUID fetch, not an authed owner view).
 * **Public surface** (``/p/<guid>`` + ``/p/<guid>/raw``) is UNAUTHENTICATED, the GUID *is* the
   credential, and every fetch that returns content runs the full access gate and counts as a read.
+  A read-limited paste returns content only to a POST: a GET is what a link unfurler sends, so it must
+  not spend a read (#458).
 
 A paste the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle). An expired,
 over-limit, retired, or unknown GUID is an identical flat 404.
@@ -39,6 +41,7 @@ from pastel.deps import (
     host_can_write,
     is_standalone,
 )
+from pastel.downloads import NO_STORE
 from pastel.downloads import send_file as send_paste_file
 from pastel.models import MAX_BODY, MAX_TITLE, TTL_TOKENS
 from pastel.render_html import render_markdown
@@ -47,6 +50,7 @@ from pastel.service import (
     Invalid,
     PasteGone,
     PasswordRequired,
+    ReadConfirmationRequired,
     StorageError,
     adjust_access,
     create,
@@ -277,6 +281,36 @@ def bulk_delete():
 # --------------------------------------------------------------------------- public surface (GUID)
 
 
+@bp.after_request
+def _no_store_public(resp: Response) -> Response:
+    """No cache may hold any answer of the GUID surface: content, challenge, or 404."""
+    if "guid" in (request.view_args or {}):
+        resp.headers["Cache-Control"] = NO_STORE
+    return resp
+
+
+def _read_confirmed() -> bool:
+    """Only a POST spends a read of a read-limited paste. GET and HEAD are what prefetchers send."""
+    return request.method == "POST"
+
+
+def _post_to_read(guid: str) -> Response:
+    """Refuse a GET for the source or a file of a read-limited paste, and say how to read it.
+
+    A 405, not a 200 page, so a script fails loudly instead of saving this text as the content. The
+    empty Basic user in the curl line marks a caller without cookies, which a host may exempt from CSRF.
+    """
+    view_url = url_for("pastel.public_view", guid=guid, _external=True)
+    return Response(
+        "This paste is read-limited. A GET does not open it, so a link preview cannot use up a read.\n"
+        f"In a browser, open {view_url}\n"
+        f"In a shell, run: curl -X POST -u ':<password, if any>' '{request.base_url}'\n",
+        status=405,
+        headers={"Allow": "POST", "X-Content-Type-Options": "nosniff"},
+        mimetype="text/plain",
+    )
+
+
 def _challenge() -> Response:
     return Response(
         "password required\n",
@@ -293,17 +327,22 @@ def _basic_password() -> str | None:
     return None
 
 
-@bp.get("/p/<guid>")
+@bp.route("/p/<guid>", methods=["GET", "POST"])
 def public_view(guid: str):
-    """Rendered public view. Runs the full access gate and COUNTS as a read."""
+    """Rendered public view. Runs the full access gate and COUNTS as a read.
+
+    A GET of a read-limited paste renders a page with a button instead. It counts nothing and shows
+    nothing of the paste, not even the title."""
     with get_config().session_factory() as db:
         try:
             paste = fetch_for_read(
                 db, guid, password=_basic_password(), host_audit=host_audit(),
-                blobs=host_blobs(),
+                blobs=host_blobs(), confirmed=_read_confirmed(),
             )
         except PasswordRequired:
             return _challenge()
+        except ReadConfirmationRequired:
+            return render_template("pastel/confirm.html", guid=guid)
         if paste is None:
             abort(404)
 
@@ -325,17 +364,19 @@ def public_view(guid: str):
         return render_template("pastel/view.html", **ctx)
 
 
-@bp.get("/p/<guid>/raw")
+@bp.route("/p/<guid>/raw", methods=["GET", "POST"])
 def public_raw(guid: str):
-    """Raw markdown source. Runs the full access gate and COUNTS as a read."""
+    """Raw markdown source. Runs the full access gate and COUNTS as a read. Read-limited: POST only."""
     with get_config().session_factory() as db:
         try:
             paste = fetch_for_read(
                 db, guid, password=_basic_password(), host_audit=host_audit(),
-                blobs=host_blobs(), body_ok=False,
+                blobs=host_blobs(), body_ok=False, confirmed=_read_confirmed(),
             )
         except PasswordRequired:
             return _challenge()
+        except ReadConfirmationRequired:
+            return _post_to_read(guid)
         if paste is None:
             abort(404)
         return Response(
@@ -428,9 +469,9 @@ def public_file_upload_put(guid: str):
 # --------------------------------------------------------------------------- file download route
 
 
-@bp.get("/p/<guid>/files/<uuid:file_id>")
+@bp.route("/p/<guid>/files/<uuid:file_id>", methods=["GET", "POST"])
 def public_file_download(guid: str, file_id: uuid.UUID):
-    """Stream one file. Runs the full paste access gate and COUNTS as a read.
+    """Stream one file. Runs the full paste access gate and COUNTS as a read. Read-limited: POST only.
 
     Note: blobs are NOT passed to fetch_for_read to avoid deleting a blob mid-stream on the
     final read (the content is served first; cleanup happens via delete_paste / purge_expired).
@@ -442,10 +483,12 @@ def public_file_download(guid: str, file_id: uuid.UUID):
         try:
             paste = fetch_for_read(
                 db, guid, password=_basic_password(), host_audit=host_audit(),
-                body_ok=False,
+                body_ok=False, confirmed=_read_confirmed(),
             )
         except PasswordRequired:
             return _challenge()
+        except ReadConfirmationRequired:
+            return _post_to_read(guid)
         if paste is None:
             abort(404)
         row = load_file(db, file_id, paste.id)

@@ -18,9 +18,10 @@ icon = "📋"
 machine_prefix = "/machine"
 # The UNAUTHENTICATED public surface (relative to url_prefix): the GUID paste URLs a reader opens with
 # no login. The host validates this is a strict sub-path of url_prefix, so it can only expose part of
-# THIS extension. Read-only GET, so not CSRF-exempt. What guards it is NOT a session: the URL carries a
-# 128-bit unguessable GUID that names one paste, plus (optionally) an expiry, a read-count cap and an
-# HTTP Basic password. There is no anonymous list, count or search surface.
+# THIS extension. Not CSRF-exempt: a read-limited paste is read with a POST from its own page. What
+# guards it is NOT a session: the URL carries a 128-bit unguessable GUID that names one paste, plus
+# (optionally) an expiry, a read-count cap and an HTTP Basic password. There is no anonymous list, count
+# or search surface.
 public_prefix = "/p"
 docs = "docs/PASTEL.md"
 docs_title = "Pastel (pastes)"

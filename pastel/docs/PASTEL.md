@@ -26,7 +26,21 @@ the link can read the paste; there is no anonymous list, search, or metadata sur
 - `GET /pastel/p/<guid>` — rendered (markdown → sanitized HTML).
 - `GET /pastel/p/<guid>/raw` — the raw markdown source as `text/plain`.
 
-Both are unauthenticated and both **count as a read**.
+Both are unauthenticated and both **count as a read**. No answer on a GUID URL may be cached
+(`Cache-Control: no-store`).
+
+A **read-limited** paste (`max_reads`) is different: only a `POST` to the same URL reads it. Chat apps
+and crawlers fetch a link with `GET` to build a preview, and that must not use up a read.
+
+- In a browser, the link opens a page with an **Open paste** button. The page shows nothing of the paste.
+- In a script, send a `POST`. A `GET` of `/raw` or of a file answers **405** and counts nothing.
+
+  ```sh
+  curl -fsS -X POST -u ':' https://lotek.example/pastel/p/<guid>/raw
+  ```
+
+  Keep `-u ':'` also without a password (with one: `-u ':s3cret'`). lotek asks a `POST` without HTTP
+  Basic for a CSRF token.
 
 ## Access controls (#369)
 
@@ -40,7 +54,8 @@ seconds). Checked **lazily on every read**; `service.sweep_expired()` exists for
 correctness does not depend on it.
 
 ### Read-count limit
-`max_reads = N` retires the paste after N successful GUID fetches (rendered *or* `/raw`). Counting is one
+`max_reads = N` retires the paste after N reads (rendered, `/raw`, or a file). A read is a `POST`, see
+"Reading a paste". `GET` and `HEAD` never count against the limit. Counting is one
 atomic conditional `UPDATE ... WHERE read_count < max_reads`, so under concurrent fetches the paste is
 never served past the cap. The owner's authed preview (`/pastel/<id>`) never counts.
 

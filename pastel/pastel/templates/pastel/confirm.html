@@ -1,0 +1,43 @@
+{# What a GET of a read-limited paste shows (#458). Link unfurlers see this page, so it must not carry
+   anything of the paste: no title, no body, no file names. #}
+{% extends pastel_base %}
+{% block title %}Read-limited paste · Pastel{% endblock %}
+{% block appbar_title %}Read-limited paste{% endblock %}
+
+{% block head_extra %}
+<style>
+  .px-wrap{max-width:900px;margin:0 auto;padding:28px 20px;width:100%;box-sizing:border-box}
+  .px-wrap h1{font-size:20px;margin:0 0 8px}
+  .px-wrap p{margin:0 0 18px;line-height:1.5}
+  .px-open{display:flex;gap:10px;flex-wrap:wrap}
+  .px-open button{background:#16313b;color:#9fe9d7;border:1px solid #2a5566;border-radius:4px;padding:10px 16px;font-size:14px;cursor:pointer}
+  .px-open button.px-second{background:#0e151c}
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="px-wrap">
+  <h1>This paste is read-limited</h1>
+  <p>It can be opened only a set number of times. Opening it now uses one read.</p>
+  <form class="px-open" method="post" action="{{ url_for('pastel.public_view', guid=guid) }}">
+    {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
+    <button type="submit">Open paste</button>
+    <button type="submit" class="px-second" formaction="{{ url_for('pastel.public_raw', guid=guid) }}">Open raw</button>
+  </form>
+</div>
+{% endblock %}
+
+{% block body_extra %}
+<script>
+  // A double click would send two POSTs and spend two reads, so a second submit right after the first is
+  // dropped. The block ends by itself (a stopped request gets no answer) and when Back restores this page.
+  (function () {
+    var form = document.querySelector('.px-open'), sentAt = null;
+    form.addEventListener('submit', function (e) {
+      if (sentAt !== null && e.timeStamp - sentAt < 2000) e.preventDefault();
+      else sentAt = e.timeStamp;
+    });
+    window.addEventListener('pageshow', function () { sentAt = null; });
+  })();
+</script>
+{% endblock %}
