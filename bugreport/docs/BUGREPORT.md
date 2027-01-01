@@ -1,12 +1,13 @@
 # Bug reports
 
-A text box for anything that looks wrong. Reports are **captured here** — they are not filed into
+A place to report anything that looks wrong. Reports are **captured here** — they are not filed into
 GitHub, Jira or a ticket queue, and nothing leaves this instance.
 
 ## Filing one
 
-Open **Bug reports** in the sidebar, write a one-line title and as much detail as you like, and submit.
-That is the whole flow — there are no attachments, severities, labels or assignees to fill in.
+Open **Bug reports** in the sidebar, enter a title and a description, and submit. To attach a file or
+paste an inline image, edit the saved report — attachments belong to a report that already exists.
+Attachments are private unless you explicitly share them (see [Attaching files](#attaching-files)).
 
 Agents file the same way over the API:
 
@@ -39,8 +40,8 @@ only respond to it.
 
 ## Limits
 
-Text only: a 200-character title and a 20,000-character body, and nothing else — no files, no images,
-no links that get fetched. Lists show the newest 500 reports.
+Titles are limited to 200 characters and stored bodies to 20,000 characters. Lists show the newest
+500 reports. For file limits, see [Attaching files](#attaching-files).
 
 ## Read-only accounts
 

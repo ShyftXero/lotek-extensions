@@ -38,6 +38,7 @@ from registrar.models import AuditRecord
 from registrar.service import (
     ConfirmationRequired,
     execute_direct,
+    firewall_overdue_ids,
     stage,
     tier_of,
     visible_domains,
@@ -61,9 +62,11 @@ def list_servers():
     with get_config().session_factory() as db:
         rows = visible_servers(db, visible_engagement_ids=host_visible_engagement_ids(),
                                is_admin=_is_admin(actor))
+        overdue = firewall_overdue_ids(db, rows)
         return jsonify(servers=[
             {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
-             "provider": s.provider, "ip": s.ip, "role": s.role,
+             "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip, "role": s.role,
+             "firewall_overdue": s.id in overdue,
              "engagement_id": str(s.engagement_id) if s.engagement_id else None}
             for s in rows
         ])
