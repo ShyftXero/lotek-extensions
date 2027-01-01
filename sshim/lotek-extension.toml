@@ -68,10 +68,9 @@ base = "sshim.models:Base"       # the module whose IMPORT registers the tables
 table_prefix = "sshim_"
 
 # ── The per-pivot relay container (lotek#1747) ─────────────────────────────────────────────────────
-# sshim generates a random ssh_user/ssh_password per pivot. That identity only EXISTS if something
-# provisions it, and an external sshd cannot: an operator's box has whatever accounts it has. This
-# container is what makes the random credential real — lotek-pivot-sshd reads USER_NAME/USER_PASSWORD
-# and creates that account inside the container.
+# A pivot's login only EXISTS if something provisions it, and an external sshd cannot: an operator's box
+# has whatever accounts it has. Core starts this container with a user and the public half of a one-use
+# key, and returns the private half to sshim. The image accepts key logins only.
 #
 # `sharing = "exclusive"` because a relay must NOT be shared: one container per pivot means one netns,
 # one loopback and one authorized_keys, so no session can reach another's SOCKS port. `binding =
@@ -80,7 +79,10 @@ table_prefix = "sshim_"
 # silently falling back to an unprovisioned host.
 [[service_containers]]
 name = "sshim-relay"
-image = "lotek-pivot-sshd:533144219762"   # content-addressed tag of the relay sshd image
+# Core builds this image under a tag that is the hash of its Dockerfile, and runs the name below as it
+# stands: without a tag docker would look for `:latest`, which core never builds. So keep this equal to
+# core's PIVOT_SSHD_IMAGE until core resolves a name without a tag.
+image = "lotek-pivot-sshd:86eaf168ca89"
 port = 2222                                # the in-container sshd port (public port is allocated per pivot)
 sharing = "exclusive"
 binding = "public"
