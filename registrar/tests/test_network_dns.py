@@ -29,7 +29,7 @@ from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, DnsRecord, Domain, Server, StagedAction
 from tests.conftest import FakeUser
 
-ENG, OTHER = uuid.uuid7(), uuid.uuid7()
+ENG, OTHER, THIRD = uuid.uuid7(), uuid.uuid7(), uuid.uuid7()
 INITIATOR, CONFIRMER = uuid.uuid7(), uuid.uuid7()
 
 
@@ -56,15 +56,22 @@ def _record(db, domain, value="203.0.113.10", name="www", ttl=60):
     return row
 
 
+def _link(db, item, *engagement_ids):
+    item.engagement_ids = []
+    db.flush()  # the old links go first: one pair of item and engagement is unique
+    item.engagement_ids = list(engagement_ids)
+    db.commit()
+
+
 def _approve(db, staged, *, is_admin=False, **kw):
     return service.approve(db, staged, confirmer_id=CONFIRMER, confirmer_name="second", is_interactive=True,
                            can_write=True, confirmer_denied=False, is_admin=is_admin, **kw)
 
 
-def _run(db, verb, args, *, engagement_id=ENG, provider="null", is_admin=False):
+def _run(db, verb, args, *, engagement_id=ENG, provider="null", is_admin=False, **kw):
     staged = service.stage(db, verb=verb, provider=provider, args=args, initiator_id=INITIATOR,
                            engagement_id=engagement_id)
-    return _approve(db, staged, is_admin=is_admin)
+    return _approve(db, staged, is_admin=is_admin, **kw)
 
 
 def _a(**args):
@@ -190,7 +197,7 @@ def test_an_admin_write_adds_an_unknown_domain_as_org_inventory(session_factory)
         _run(db, "upsert_record", _a(domain="New.Example.", value="192.0.2.7"), engagement_id=None,
              is_admin=True)
         domain = db.scalars(select(Domain)).one()
-        assert (domain.name, domain.provider, domain.checked_out_to) == ("new.example", "null", None)
+        assert (domain.name, domain.provider, domain.engagement_ids) == ("new.example", "null", [])
         assert _records(db) == [("www", "192.0.2.7", 300)]
 
 
@@ -238,7 +245,7 @@ def test_a_live_write_takes_over_a_checked_out_dry_run_domain(session_factory, l
     with session_factory() as db:
         domain = _domain(db)
         _run(db, "upsert_record", _a(value="192.0.2.7"), provider="digitalocean")
-        assert (domain.provider, domain.checked_out_to) == ("digitalocean", ENG)
+        assert (domain.provider, domain.engagement_ids) == ("digitalocean", [ENG])
         _run(db, "upsert_record", _a(value="192.0.2.8"))  # a later dry run does not take it back
         assert domain.provider == "digitalocean"
         assert _records(db) == [("www", "192.0.2.7", 300)]
@@ -336,6 +343,56 @@ def test_a_repoint_is_scoped_to_the_domains_own_checkout(session_factory):
         assert staged[0].engagement_id is None
         with pytest.raises(service.ApprovalDenied, match="admin"):
             _approve(db, staged[0])
+
+
+@pytest.mark.parametrize("server_in,domain_in,bound_to", [
+    ([OTHER, ENG], [OTHER, ENG], ENG),      # both share two: the rotation's own engagement wins
+    ([ENG, OTHER], [THIRD, OTHER], OTHER),  # shared only through an engagement the rotation did not name
+    ([ENG, OTHER], [THIRD], None),          # nothing shared: left alone
+])
+def test_a_repoint_is_bound_to_an_engagement_that_server_and_domain_share(
+        session_factory, server_in, domain_in, bound_to):
+    with session_factory() as db:
+        server, domain = _server(db), _domain(db)
+        _link(db, server, *server_in)
+        _link(db, domain, *domain_in)
+        _record(db, domain)
+        res = _run(db, "rotate_ip", {"provider_ref": "null-a"})
+        staged = [db.get(StagedAction, uuid.UUID(i)) for i in res.detail["repoint_staged"]]
+        assert [s.engagement_id for s in staged] == ([bound_to] if bound_to else [])
+        assert res.detail["repoint_skipped"] == (0 if bound_to else 1)
+        for s in staged:
+            _approve(db, s)
+            assert _records(db) == [("www", server.ip, 60)]
+
+
+def test_an_admins_unbound_rotation_repoints_a_shared_domain(session_factory):
+    with session_factory() as db:
+        server, domain = _server(db), _domain(db)
+        _link(db, server, ENG, OTHER)
+        _link(db, domain, THIRD, OTHER)
+        _record(db, domain)
+        _run(db, "rotate_ip", {"provider_ref": "null-a"}, engagement_id=None, is_admin=True)
+        assert db.scalars(select(StagedAction).where(
+            StagedAction.status == "pending")).one().engagement_id == OTHER
+
+
+def test_rotating_a_shared_server_needs_an_operator_on_all_its_engagements(session_factory):
+    with session_factory() as db:
+        server = _server(db)
+        _link(db, server, ENG, OTHER)
+        with pytest.raises(service.ApprovalDenied, match="not an operator"):
+            _run(db, "rotate_ip", {"provider_ref": "null-a"}, can_operate_on=lambda eid: eid == ENG)
+        assert server.ip == "203.0.113.10"
+
+
+def test_a_record_may_point_at_a_server_through_any_of_its_engagements(session_factory):
+    with session_factory() as db:
+        server = _server(db)
+        _link(db, server, OTHER, ENG)
+        _domain(db)
+        _run(db, "upsert_record", _a(server_id=str(server.id)))
+        assert [(name, value) for name, value, _ in _records(db)] == [("www", "203.0.113.10")]
 
 
 def test_rotate_refuses_another_engagements_server(session_factory):
@@ -597,8 +654,8 @@ def test_rotating_an_untracked_node_repoints_its_records(session_factory, drople
         [sid] = res.detail["repoint_staged"]
         assert res.detail["repoint_needs_admin"] == [sid]
         server = db.scalars(select(Server)).one()  # now org-level inventory, so the repoint can follow it
-        assert (server.kind, server.provider_ref, server.ip, server.engagement_id) == (
-            ServerKind.static, "42", "198.51.100.2", None)
+        assert (server.kind, server.provider_ref, server.ip, server.engagement_ids) == (
+            ServerKind.static, "42", "198.51.100.2", [])
 
         # Rotated again before anyone approved: the one repoint resolves to the newest address.
         droplet.ips["198.51.100.3"] = types.SimpleNamespace(ip_address="198.51.100.3", node_id=None)

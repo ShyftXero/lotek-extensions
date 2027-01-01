@@ -109,7 +109,7 @@ def test_approve_succeeds_when_confirmer_is_an_operator_on_the_engagement(client
     # droplet was created by a prior create_node that persisted this row; seed it directly here.
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="c2",
-                      provider="null", provider_ref="null-x", engagement_id=eng))
+                      provider="null", provider_ref="null-x", engagement_ids=[eng]))
         db.commit()
     from tests.conftest import FakeUser
     hooks["actor"] = FakeUser(username="confirmer", role="operator")
@@ -130,7 +130,7 @@ def test_approve_denied_for_deny_listed_confirmer_via_json_route(app, client, ho
     sid = _stage_as(client, hooks, eng)
     with session_factory() as db:
         db.add(Server(kind=ServerKind.transient, state=ServerState.active, name="c2",
-                      provider="null", provider_ref="null-x", engagement_id=eng))
+                      provider="null", provider_ref="null-x", engagement_ids=[eng]))
         db.commit()
     from tests.conftest import FakeUser
     hooks["actor"] = FakeUser(username="intern", role="operator")  # not admin
