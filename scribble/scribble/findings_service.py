@@ -30,6 +30,7 @@ from typing import NamedTuple
 
 from sqlalchemy import delete, func, select, update
 
+from scribble import enrichment
 from scribble.artifacts_api import _as_uuid  # noqa: E402 -- one shared body-id parser (lotek#335)
 from scribble.enums import (
     FindingStatus,
@@ -48,6 +49,7 @@ from scribble.models import (
     ReportRender,
     Retest,
     VariableValue,
+    VulnerabilityTemplate,
 )
 
 # ── every FK column in the schema that references ``scribble_findings.id`` ───────────────────────────
@@ -587,6 +589,7 @@ def prepare_engagement_delete(db, engagement: ReportBoard) -> None:
     clear_finding_referrers(db, [f.id for f in engagement.findings])
     for model in _ENGAGEMENT_UNCASCADED:
         db.execute(delete(model).where(model.engagement_id == engagement.id))
+    enrichment.drop_pending(db, engagement.id)
     db.flush()
 
 
@@ -649,6 +652,7 @@ def delete_finding(db, finding: BoardFinding) -> DeletedFinding:
     for artifact in list(finding.artifacts):
         db.delete(artifact)
     clear_finding_referrers(db, [finding.id])
+    enrichment.drop_pending(db, finding.engagement_id, finding=finding)
     detached_child_ids = detach_children(db, finding)
     db.delete(finding)
     return DeletedFinding(storage_paths, detached_child_ids)
@@ -700,3 +704,95 @@ def record_retest(
         finding.status = new_status
     db.flush()
     return retest
+
+
+# ── save a finding's write-up to the vuln library (#430) ─────────────────────────────────────────────
+
+
+def library_cves(db, finding: BoardFinding) -> tuple[list[str], bool]:
+    """The CVEs a template saved from ``finding`` can be keyed to, and whether a person has to choose.
+
+    A parent card has none of its own, so they come from the scan rows under it. A row can stand for several
+    scan findings. When those findings do not all have the same CVEs, the text is broader than any single
+    one, and only a person can say which it is about."""
+    from scribble.promote import cve_lists, observations
+
+    lists = cve_lists(finding)
+    if not any(lists):
+        rows = db.scalars(
+            select(BoardFinding)
+            .where(BoardFinding.parent_id == finding.id)
+            .order_by(BoardFinding.order_index)
+        )
+        lists = [cves for row in rows if observations(row) for cves in cve_lists(row)]
+    cves = list(dict.fromkeys(cve for each in lists for cve in each))
+    return cves, bool(cves) and len({frozenset(each) for each in lists}) > 1
+
+
+def save_to_library(
+    db, finding: BoardFinding, *, name: str = "", update: bool = False, chosen_cves=()
+) -> VulnerabilityTemplate:
+    """Store ``finding``'s write-up as a CVE-keyed library template called ``name``, or ``update`` the one
+    it came from.
+
+    The library is shared by every client, so only reusable parts go: description, remediation,
+    references and CVE ids. ``details``/``reproduction`` hold this client's evidence and stay behind, as
+    do pictures, which point at this engagement's artifacts. So does the title: a scanner may write the
+    host into it, so a person gives the name. A new template also takes the category and rating. An update
+    leaves name, category and rating alone, because the library's rating is not this host's.
+
+    The new row is human-authored: a person pressed the button, so promotion may match it. An update
+    never changes ``machine_authored``, so an agent's template does not become eligible by the back door
+    (INV-EXT-02).
+
+    ``chosen_cves`` counts only where :func:`library_cves` leaves the choice to a person.
+
+    Only a flat scan finding points to the new template afterwards, so that the next save can update it. A
+    parent card and the rows under it keep the template they came from: promotion finds the card by it. A
+    finding somebody wrote keeps none: with a template of its own title it would look like a card, and the
+    next scan would put its hosts there in place of the one that was typed."""
+    from scribble.content import schema
+    from scribble.content.render_html import render_block
+    from scribble.metadata import normalize_cve_ids, visible_references
+    from scribble.prosemirror_sanitize import sanitize_prosemirror
+
+    template = finding.template if update else None
+    if template is None:
+        if not name:
+            raise ValueError("a new library template needs a name")
+        template = VulnerabilityTemplate(
+            name=name[:512], category=finding.category, default_severity=finding.severity,
+            cvss_score=finding.cvss_score, cvss_vector=finding.cvss_vector,
+            content_json={}, content_html={}, references=[], active=True,
+        )
+        db.add(template)
+    blocks = {}
+    for block in ("description", "remediation"):
+        doc = _without_pictures((finding.content_json or {}).get(block))
+        if schema.has_content(doc):
+            blocks[block] = sanitize_prosemirror(doc)
+    template.content_json = {**(template.content_json or {}), **blocks}
+    template.content_html = {
+        **(template.content_html or {}), **{name: render_block(doc) for name, doc in blocks.items()}
+    }
+    links = [ref["url"] or ref["label"] for ref in visible_references(finding.references)]
+    template.references = list(dict.fromkeys([*(template.references or []), *links]))
+    cves, choose = library_cves(db, finding)
+    if choose:
+        cves = [cve for cve in cves if cve in chosen_cves]
+    template.cve_ids = normalize_cve_ids([*(template.cve_ids or []), *cves])
+    db.flush()
+    if finding.parent_id is None and finding.source_finding_id is not None:
+        finding.template_id = template.id
+    return template
+
+
+def _without_pictures(node: dict | None) -> dict | None:
+    from scribble.content import schema
+
+    if not node or "content" not in node:
+        return node
+    pictures = (schema.INLINE_IMAGE, schema.FIGURE, schema.IMAGE)
+    return {**node, "content": [
+        _without_pictures(child) for child in node["content"] or [] if child.get("type") not in pictures
+    ]}

@@ -1,0 +1,46 @@
+{#
+  Severity proposals waiting for a person (#430): what is proposed, why, and the two answers.
+  Included by the board (every proposal of the report) and the finding page (its own).
+
+  Context: proposals, a list of (EnrichmentProposal, BoardFinding); back, "board" | "finding".
+  The styles travel with the partial: mounted in lotek, scribble.css is never linked (ext#44).
+#}
+{% if proposals %}
+<section class="card scribble-proposals" aria-labelledby="scribble-proposals-title">
+  <h3 id="scribble-proposals-title">Severity may be too low{% if back == "board" %} ({{ proposals | length }}){% endif %}</h3>
+  <ul>
+    {% for p, f in proposals %}
+    <li>
+      <div class="scribble-proposal-what">
+        <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
+        <span aria-hidden="true">&rarr;</span><span class="scribble-sr-only">proposed:</span>
+        <span class="sev sev-{{ p.suggested_severity.value }}">{{ p.suggested_severity.value }}</span>
+        {% if back == "board" %}
+        <a href="{{ url_for('scribble.finding_detail', finding_id=f.id) }}">{{ f.title }}</a>
+        {% if f.target_host %}<span class="muted">{{ f.target_host }}</span>{% endif %}
+        {% endif %}
+      </div>
+      <p>{{ p.reason }} <span class="muted">Source: {{ p.source }}, {{ p.created_at.strftime('%Y-%m-%d') }}.</span></p>
+      {% if scribble_can_write %}
+      <form method="post" action="{{ url_for('scribble.decide_severity_proposal', finding_id=f.id) }}">
+        <input type="hidden" name="proposal_id" value="{{ p.id }}" />
+        <input type="hidden" name="back" value="{{ back }}" />
+        <button type="submit" class="btn btn-primary" name="decision" value="accept">Set to {{ p.suggested_severity.value }}</button>
+        <button type="submit" class="btn" name="decision" value="dismiss">Dismiss</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+<style>
+  .scribble-proposals { border: 2px solid var(--danger, #ff6b6b); }
+  .scribble-proposals h3 { margin-top: 0; }
+  .scribble-proposals ul { list-style: none; margin: 0; padding: 0; }
+  .scribble-proposals li + li { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+  .scribble-proposal-what { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .scribble-proposals p { margin: 6px 0 8px; }
+  .scribble-proposals form { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+  .scribble-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+{% endif %}

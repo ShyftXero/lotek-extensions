@@ -32,6 +32,7 @@ from sqlalchemy.exc import IntegrityError
 
 from scribble.artifacts_storage import MAX_OBJECT_BYTES, persist_bytes
 from scribble.dispositions import confidence_from_dto, snapshot_source_facts, status_from_dto
+from scribble.enrichment import enrich_promoted, fill_new_parents
 from scribble.enums import ArtifactKind, ArtifactPlacement
 from scribble.facts import resolve_variables, synthesize_parent_variables
 from scribble.metadata import (
@@ -235,6 +236,15 @@ def _matched_template(db: Any, dto: Any) -> VulnerabilityTemplate | None:
     """The active, human-authored ``VulnerabilityTemplate`` this finding resolves to, or ``None`` (no
     mapping, a mapping to a deleted/retired template, a MACHINE-authored one, or nothing to match on).
 
+    WHERE A PROMOTED FINDING'S PROSE COMES FROM, first match wins:
+
+    1. a library template keyed to the finding's CVE. Somebody wrote it about exactly this vulnerability.
+    2. a template matched by signature (``resolve_vuln_template``). Also written by a person, but about a
+       class of problem: one "outdated software" rule covers hundreds of CVEs, so it must not hide (1).
+    3. what the scanner wrote, and a CVE-detail lookup for the blocks that are still empty
+       (``enrichment.enrich_promoted``). Nobody on the team has read either, so neither may displace (1)
+       or (2).
+
     This is the AUTOMATIC path: promotion instantiates whatever a ``ScribbleVulnMap`` rule matches, with
     no human choosing the template and no tenancy check — the library is a single shared table and
     ``from_template`` copies ``content_json`` verbatim into a client-facing finding. A write-scoped PAT
@@ -243,6 +253,9 @@ def _matched_template(db: Any, dto: Any) -> VulnerabilityTemplate | None:
     excluded HERE — they stay explicitly instantiable by id (a deliberate act by someone who already
     holds the destination engagement), just never silently adopted.
     """
+    by_cve = _cve_template(db, normalize_cve_ids(getattr(dto, "cve", None)))
+    if by_cve is not None:
+        return by_cve
     facts = getattr(dto, "facts", None) or {}
     template_id = resolve_vuln_template(
         db,
@@ -258,6 +271,26 @@ def _matched_template(db: Any, dto: Any) -> VulnerabilityTemplate | None:
     if template is None or not template.active:
         return None
     return None if getattr(template, "machine_authored", False) else template
+
+
+def _cve_template(db: Any, cve_ids: list[str]) -> VulnerabilityTemplate | None:
+    """The newest active, human-authored template keyed to one of ``cve_ids``, in the finding's own CVE
+    order. Newest, so "save to library" takes effect even when an older write-up names the same CVE.
+
+    ponytail: reads every template's id list, because JSON containment is not portable between the two
+    backends and a library is hundreds of rows. A (cve_id, template_id) table is the step after that."""
+    if not cve_ids:
+        return None
+    rows = db.execute(
+        select(VulnerabilityTemplate.id, VulnerabilityTemplate.cve_ids)
+        .where(VulnerabilityTemplate.active.is_(True), VulnerabilityTemplate.machine_authored.is_(False))
+        .order_by(VulnerabilityTemplate.id.desc())
+    ).all()
+    for cve in cve_ids:
+        for template_id, keyed in rows:
+            if cve in (keyed or []):
+                return db.get(VulnerabilityTemplate, template_id)
+    return None
 
 
 def _load_declarations(db: Any) -> list[tuple[str, str | None, list]]:
@@ -318,6 +351,7 @@ def _source_overrides(dto: Any) -> dict[str, Any]:
         "cwe_ids": cwe_ids,
         "owasp_categories": derive_owasp(cwe_ids),
         "source_facts": snapshot_source_facts(dto),
+        "observed_as": [_observation(dto)],
     }
 
 
@@ -334,17 +368,17 @@ def _reference_override(dto: Any, template: VulnerabilityTemplate | None) -> lis
     )
 
 
-def _get_or_create_parent(
-    db: Any, *, engagement_id: int, template: VulnerabilityTemplate, actor: str | None, order_index: int
-) -> tuple[BoardFinding, bool]:
-    """Find-or-create the ONE parent ``BoardFinding`` this template's matched instances nest under.
+def _own_card(
+    db: Any, *, engagement_id: uuid.UUID, template: VulnerabilityTemplate
+) -> BoardFinding | None:
+    """The ONE parent ``BoardFinding`` this template's matched instances nest under, if it exists yet.
 
     Idempotency key: ``(engagement_id, template_id, parent_id IS NULL, source_finding_id IS NULL,
     title == template.name)`` -- the null parent_id/source_finding_id pair is exactly what distinguishes
     a parent WE created here from an ordinary child/flat row (every row promoted from a real scan finding
-    always stamps ``source_finding_id``). Returns ``(parent, created_bool)``.
+    always stamps ``source_finding_id``).
     """
-    existing = (
+    return (
         db.execute(
             select(BoardFinding)
             .where(
@@ -359,8 +393,12 @@ def _get_or_create_parent(
         .scalars()
         .first()
     )
-    if existing is not None:
-        return existing, False
+
+
+def _new_card(
+    db: Any, *, engagement_id: uuid.UUID, template: VulnerabilityTemplate, actor: str | None,
+    order_index: int,
+) -> BoardFinding:
     parent = BoardFinding.from_template(
         template,
         engagement_id=engagement_id,
@@ -371,7 +409,129 @@ def _get_or_create_parent(
     )
     db.add(parent)
     db.flush()  # assign parent.id so children can set parent_id in the same transaction
-    return parent, True
+    return parent
+
+
+def _cves(source: Any) -> frozenset[str]:
+    """The CVEs of a scan finding."""
+    return frozenset(normalize_cve_ids(getattr(source, "cve", None)))
+
+
+def _observation(dto: Any) -> dict[str, Any]:
+    """What a scan finding said, as ``BoardFinding.observed_as`` keeps it."""
+    return {"title": getattr(dto, "title", None) or "Untitled",
+            "cves": normalize_cve_ids(getattr(dto, "cve", None))}
+
+
+def observations(row: BoardFinding) -> list[dict[str, Any]]:
+    """Every scan finding ``row`` stands for, oldest first. Empty for a row no scan has touched.
+
+    Two findings that resolve to one template on one host share a row. ``source_facts`` holds only the last
+    of them and ``cve_ids`` only the first, so neither says what the row is. A row from before the column
+    existed has no more than those two."""
+    if row.observed_as:
+        return row.observed_as
+    first = [{"title": None, "cves": list(row.cve_ids or [])}] if row.source_finding_id is not None else []
+    return first + ([_observation(SimpleNamespace(**row.source_facts))] if row.source_facts else [])
+
+
+def cve_lists(row: BoardFinding) -> list[list[str]]:
+    """The CVEs of each finding ``row`` stands for. ``cve_ids`` speaks for the one that made the row, since
+    a person may have corrected it there."""
+    seen = [o["cves"] for o in observations(row)]
+    if row.source_finding_id is None:  # a person made it
+        return [row.cve_ids, *seen] if row.cve_ids else seen
+    return [row.cve_ids or [], *seen[1:]]
+
+
+def _refresh(row: BoardFinding, dto: Any) -> None:
+    """Another scan finding turned out to be what ``row`` stands for: keep its snapshot as the latest
+    evidence, and remember it. No typed column changes, so an operator's edit is never clobbered."""
+    seen, now = observations(row), _observation(dto)
+    row.observed_as = seen if now in seen else [*seen, now]
+    row.source_facts = snapshot_source_facts(dto)
+
+
+def _keyed_cves(dto: Any, template: VulnerabilityTemplate | None) -> frozenset[str]:
+    """Those of ``dto``'s CVEs that ``template`` is keyed to. Only then is the CVE itself what the finding
+    is about, and not one detail of a broader rule."""
+    return _cves(dto).intersection(template.cve_ids or []) if template is not None else frozenset()
+
+
+class _Observed:
+    """The scan rows a board already holds, found by what was OBSERVED and not by the template they came
+    from. A saved template or a changed vuln-map rule gives the next scan of the same host another template,
+    and looking under that template's card alone would put the finding in the report a second time.
+
+    A row is the same observation when host, port and URL agree and one of the findings it stands for either
+    has the same title and shares a CVE (or both have none), or shares a CVE the template is keyed to. A
+    scanner may add to a CVE list between two scans, so the lists need not be equal, but an equal one comes
+    first. The same title with other CVEs is another finding. Rows a person wrote or added by hand are
+    matched only once a scan has seen them."""
+
+    def __init__(self, findings: list[BoardFinding]) -> None:
+        self._at: dict[tuple, list[tuple[BoardFinding, str | None, frozenset[str]]]] = {}
+        self._cards: dict[str, set[tuple[uuid.UUID, frozenset[str]]]] = {}
+        for f in findings:
+            seen = [(o["title"], frozenset(o["cves"])) for o in observations(f)]
+            if not seen:
+                continue
+            seen.append((None, frozenset(f.cve_ids or [])))  # what a person typed counts as well
+            for title, cves in seen:
+                self._at.setdefault((f.target_host, f.target_port, f.target_url), []).append((f, title, cves))
+                for cve in cves if f.parent_id is not None else ():
+                    self._cards.setdefault(cve, set()).add((f.parent_id, cves))
+
+    def find(
+        self, dto: Any, *, title: str, target: tuple, template: VulnerabilityTemplate | None
+    ) -> BoardFinding | None:
+        cves = _cves(dto)
+        host, _port, url = target
+        keyed = _keyed_cves(dto, template) if host or url else frozenset()  # no host: a CVE says too little
+        rows = self._at.get(target, [])
+        same_title = [(f, seen) for f, seen_title, seen in rows if seen_title == title]
+        return next((f for f, seen in same_title if seen == cves), None) \
+            or next((f for f, seen in same_title if seen & cves), None) \
+            or next((f for f, _title, seen in rows if keyed and seen == cves), None) \
+            or next((f for f, _title, seen in rows if seen & keyed), None)
+
+    def cards(self, dto: Any, template: VulnerabilityTemplate) -> set[uuid.UUID]:
+        """The ids of the cards that hold a CVE ``template`` is keyed to and ``dto`` has. Those with a row
+        of exactly ``dto``'s CVEs, where there are any."""
+        cves = _cves(dto)
+        hits = {hit for cve in _keyed_cves(dto, template) for hit in self._cards.get(cve, ())}
+        return {card for card, seen in hits if seen == cves} or {card for card, _seen in hits}
+
+
+def _card_for(
+    db: Any, cards: dict[Any, BoardFinding], *, engagement: Any, observed: _Observed,
+    template: VulnerabilityTemplate, dto: Any, actor: str | None, order_index: int,
+) -> tuple[BoardFinding, bool]:
+    """The card ``dto``'s row goes under, and whether it was made just now.
+
+    For a CVE-keyed template, the card that already holds its CVE comes first, whichever template made it:
+    a template saved halfway through an engagement must not split one vulnerability over two cards, with
+    some hosts under each. Where several hold it, the template's own card is preferred. Everything else goes
+    under the template's own card.
+
+    ``observed`` shows the board as it was before the run and is asked first, so the order of the findings
+    does not matter. ``cards`` remembers the other answers of the run. Its key is the CVEs for a keyed
+    template, so that two templates for the same CVEs share a card."""
+    holders = observed.cards(dto, template)
+    if holders:
+        own = _own_card(db, engagement_id=engagement.id, template=template) if len(holders) > 1 else None
+        card_id = own.id if own is not None and own.id in holders else min(holders)  # else the oldest
+        return db.get_one(BoardFinding, card_id), False
+    key = _cves(dto) if _keyed_cves(dto, template) else template.id
+    if key in cards:
+        return cards[key], False
+    card = _own_card(db, engagement_id=engagement.id, template=template)
+    created = card is None
+    if card is None:
+        card = _new_card(
+            db, engagement_id=engagement.id, template=template, actor=actor, order_index=order_index)
+    cards[key] = card
+    return card, created
 
 
 def promote_one(
@@ -664,6 +824,9 @@ def promote_job(
         # (the rolled-back attempt's findings are gone and its would-be screenshots were never written).
         # The Artifact rows join the caller's open transaction, committed with the findings they evidence.
         ss_targets = result.pop("_ss_targets", [])
+        # Lookups run here for the same reason: a lost race must not send a client's CVEs out twice. New
+        # rows only, so a re-promote keeps its dated snapshots and never touches an operator's edit.
+        enrich_promoted(db, engagement, result.pop("_new"), new_parents=result.pop("_new_parents"))
         if actor is not None:
             _attach_scan_screenshots(db, engagement=engagement, targets=ss_targets, actor=actor)
         _attach_poc_screenshots(
@@ -784,7 +947,9 @@ def _promote_findings(
         ``(parent_id, target_host, target_port, target_url)`` and a flat/unmapped row on
         ``(title, target_host, target_port, target_url)``. A hit refreshes ``source_facts`` (evidence /
         last-seen via ``updated_at``) on the existing row instead of inserting a sibling — so a report
-        never grows a second affected-host row for the same observation.
+        never grows a second affected-host row for the same observation. Before either of these keys, the
+        whole board is searched (:class:`_Observed`), since the template a finding resolves to can change
+        between two scans.
 
     Returns ``{"promoted", "skipped", "parents", "refs"}`` where ``refs`` maps each represented scan
     finding's id to the ``BoardFinding`` id it lives on (new OR deduped-into), so the caller can stamp the
@@ -797,8 +962,15 @@ def _promote_findings(
     }
     # Legacy fallback: rows promoted before ``source_finding_id`` existed carry NULL there, so the
     # precise dedup above can't see them -- guard those by title instead (scoped to null-source rows,
-    # which is also where a PARENT row itself always lives).
-    legacy_titles = {f.title for f in engagement.findings if f.source_finding_id is None}
+    # which is also where a PARENT row itself always lives). A row made from a template, a card with scan
+    # rows under it and a host added to a card are not such rows: their title says nothing about which
+    # scan finding was promoted, and a card must go on taking new hosts.
+    cards_with_scan_rows = {f.parent_id for f in engagement.findings if f.source_finding_id is not None}
+    legacy_titles = {
+        f.title for f in engagement.findings
+        if f.source_finding_id is None and f.template_id is None and f.parent_id is None
+        and f.id not in cards_with_scan_rows
+    }
     # Pre-existing rows keyed by their source finding id, for the re-promote source_facts refresh below.
     existing_by_source = {
         f.source_finding_id: f for f in engagement.findings if f.source_finding_id is not None
@@ -816,12 +988,15 @@ def _promote_findings(
             )
         elif f.source_finding_id is not None and f.group_id is None:
             flat_by_sig.setdefault((f.title, f.target_host, f.target_port, f.target_url), f)
+    observed = _Observed(engagement.findings)
+    rows_by_id = {f.id: f for f in engagement.findings}
     siblings = [f for f in engagement.findings if f.group_id is None]
 
     order_index = len(siblings)
-    # Keyed by ``template.id``, a UUIDv7 since the scribble UUID-PK migration — the annotations said
-    # ``int`` (leftover from the int-PK era), which typechecks as a real error against ``template.id``.
-    parents_by_template: dict[uuid.UUID, BoardFinding] = {}
+    cards: dict[Any, BoardFinding] = {}  # see ``_card_for``
+    # Every card this run put a row under or refreshed one of, and its NEW rows, both by the card's id: two
+    # templates can share a card (see ``_card_for``).
+    touched_parents: dict[uuid.UUID, BoardFinding] = {}
     parent_children: dict[uuid.UUID, list[Any]] = {}
     # Scan-finding id -> the BoardFinding it is represented by. Existing/deduped rows resolve their id
     # immediately; freshly-inserted rows get their uuid7 PK only on flush, so they are resolved AFTER the
@@ -832,9 +1007,9 @@ def _promote_findings(
     # scan-screenshot attach AFTER the final flush (so new rows' PKs exist). Deduped/refreshed rows are
     # included too, so a re-promote keeps the evidence (the attach is idempotent per source sha256).
     screenshot_targets: list[tuple[Any, Any, str | None]] = []
-    promoted = 0
+    created_rows: list[BoardFinding] = []
+    new_parents: list[BoardFinding] = []
     skipped = 0
-    parents_created = 0
 
     for dto in findings:
         title = getattr(dto, "title", None) or "Untitled"
@@ -851,7 +1026,7 @@ def _promote_findings(
             # (not a real re-promote) correctly finds nothing to refresh.
             existing = existing_by_source.get(dto_id) if dto_id is not None else None
             if existing is not None:
-                existing.source_facts = snapshot_source_facts(dto)
+                _refresh(existing, dto)
                 if dto_id is not None:
                     refs[dto_id] = existing.id
                 screenshot_targets.append(
@@ -880,27 +1055,32 @@ def _promote_findings(
 
         template = _matched_template(db, dto)
         overrides["references"] = _reference_override(dto, template)
+        seen = observed.find(dto, title=title, target=(t_host, t_port, t_url), template=template)
+        if seen is not None:
+            _refresh(seen, dto)
+            if seen.parent_id in rows_by_id:
+                touched_parents[seen.parent_id] = rows_by_id[seen.parent_id]
+            if dto_id is not None:
+                refs[dto_id] = seen.id
+                promoted_source_ids.add(dto_id)
+            screenshot_targets.append((seen, job_id, web_url))
+            skipped += 1
+            continue
         if template is not None:
-            parent = parents_by_template.get(template.id)
-            if parent is None:
-                parent, created = _get_or_create_parent(
-                    db,
-                    engagement_id=engagement.id,
-                    template=template,
-                    actor=actor_username,
-                    order_index=order_index,
-                )
+            parent, created = _card_for(
+                db, cards, engagement=engagement, observed=observed, template=template, dto=dto,
+                actor=actor_username, order_index=order_index,
+            )
+            touched_parents[parent.id] = parent
+            if created:
                 order_index += 1
-                parents_by_template[template.id] = parent
-                parent_children[template.id] = []
-                if created:
-                    parents_created += 1
+                new_parents.append(parent)
             # Observation dedup (#1323): a child for this host:port:url already under this parent (a
             # repeat scan) refreshes evidence instead of adding a sibling affected-host row.
             dedup_key = (parent.id, t_host, t_port, t_url)
             existing_child = child_by_target.get(dedup_key)
             if existing_child is not None:
-                existing_child.source_facts = snapshot_source_facts(dto)
+                _refresh(existing_child, dto)
                 if dto_id is not None:
                     refs[dto_id] = existing_child.id
                     promoted_source_ids.add(dto_id)
@@ -910,7 +1090,7 @@ def _promote_findings(
             overrides["parent_id"] = parent.id
             overrides["order_index"] = order_index
             finding = BoardFinding.from_template(template, **overrides)
-            parent_children[template.id].append(dto)
+            parent_children.setdefault(parent.id, []).append(dto)
             child_by_target[dedup_key] = finding
         else:
             # Flat/unmapped observation dedup (#1323): (title, host, port, url) within the engagement —
@@ -919,7 +1099,7 @@ def _promote_findings(
             flat_key = (title, t_host, t_port, t_url)
             existing_flat = flat_by_sig.get(flat_key)
             if existing_flat is not None:
-                existing_flat.source_facts = snapshot_source_facts(dto)
+                _refresh(existing_flat, dto)
                 if dto_id is not None:
                     refs[dto_id] = existing_flat.id
                     promoted_source_ids.add(dto_id)
@@ -935,7 +1115,7 @@ def _promote_findings(
             promoted_source_ids.add(dto_id)
             new_by_source[dto_id] = finding
         screenshot_targets.append((finding, job_id, web_url))
-        promoted += 1
+        created_rows.append(finding)
 
     # One deterministic synthesis pass per parent, once every one of its children is known.
     # Fold in the parent's EXISTING board children (Plague #298 r1 CONCERN 1): synthesizing over ONLY
@@ -951,9 +1131,9 @@ def _promote_findings(
             existing_children_by_parent.setdefault(f.parent_id, []).append(
                 SimpleNamespace(**(f.source_facts or {}))
             )
-    for template_id, parent in parents_by_template.items():
+    for parent in touched_parents.values():
         children = (existing_children_by_parent.get(parent.id) or []) + (
-            parent_children.get(template_id) or []
+            parent_children.get(parent.id) or []
         )
         if children:
             parent.variables = synthesize_parent_variables(children, declarations)
@@ -972,8 +1152,8 @@ def _promote_findings(
         refs[dto_id] = finding.id
 
     return {
-        "promoted": promoted, "skipped": skipped, "parents": parents_created, "refs": refs,
-        "_ss_targets": screenshot_targets,
+        "promoted": len(created_rows), "skipped": skipped, "parents": len(new_parents), "refs": refs,
+        "_ss_targets": screenshot_targets, "_new": created_rows, "_new_parents": new_parents,
     }
 
 
@@ -1002,30 +1182,33 @@ def remap_job_findings(db: Any, *, engagement: Any, job_finding_ids) -> dict:
         if f.parent_id is None and f.source_finding_id is not None
         and str(f.source_finding_id) in ids
     ]
-    parents_by_template: dict[Any, Any] = {}
+    observed = _Observed(engagement.findings)
+    cards: dict[Any, BoardFinding] = {}  # see ``_card_for``
+    touched: dict[uuid.UUID, BoardFinding] = {}
     reparented = 0
-    parents_created = 0
+    new_parents: list[BoardFinding] = []
     order_index = len(engagement.findings)
     for f in flats:
-        dto = SimpleNamespace(**(f.source_facts or {}))
+        # The snapshot is the last finding the row stands for; its CVEs are those of all of them.
+        dto = SimpleNamespace(**{
+            **(f.source_facts or {}),
+            "cve": [*(f.cve_ids or []), *(cve for o in observations(f) for cve in o["cves"])]})
         template = _matched_template(db, dto)
         if template is None:
             continue  # still no mapping for this signature -> leave it flat, exactly as before
-        parent = parents_by_template.get(template.id)
-        if parent is None:
-            parent, created = _get_or_create_parent(
-                db, engagement_id=engagement.id, template=template,
-                actor=f.created_by, order_index=order_index,
-            )
+        parent, created = _card_for(
+            db, cards, engagement=engagement, observed=observed, template=template, dto=dto,
+            actor=f.created_by, order_index=order_index,
+        )
+        if created:
             order_index += 1
-            parents_by_template[template.id] = parent
-            if created:
-                parents_created += 1
+            new_parents.append(parent)
+        touched[parent.id] = parent
         f.parent_id = parent.id
         reparented += 1
     # Re-synthesize each touched parent from ALL its children now (existing + just-reparented),
     # reconstructed from their frozen source_facts -- the same pass promote_job runs after a pour.
-    for parent in parents_by_template.values():
+    for parent in touched.values():
         child_dtos = [
             SimpleNamespace(**(c.source_facts or {}))
             for c in engagement.findings
@@ -1033,7 +1216,9 @@ def remap_job_findings(db: Any, *, engagement: Any, job_finding_ids) -> dict:
         ]
         if child_dtos:
             parent.variables = synthesize_parent_variables(child_dtos, declarations)
-    return {"reparented": reparented, "parents_created": parents_created}
+    # The report printed these rows' own text until now, and prints the new card's from here on.
+    fill_new_parents(new_parents, flats)
+    return {"reparented": reparented, "parents_created": len(new_parents)}
 
 
 # ── un-adopt (#635): the inverse of promote_job — ONE home for "did job J enrich this finding" ──────

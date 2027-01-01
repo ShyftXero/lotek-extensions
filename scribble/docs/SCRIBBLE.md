@@ -333,8 +333,9 @@ Promotion behaviour worth relying on:
 - **Idempotent.** Every promoted finding stamps `source_finding_id`, so a re-run skips exactly what it
   already promoted regardless of title collisions across hosts, and re-POSTing a single
   `lotek_finding_id` returns the existing finding with `"deduped": true` instead of a duplicate.
-- **Template-aware.** Each finding resolves through the VulnMap to a library template (rendered from
-  that write-up) or, failing a match, is bridged verbatim from the scan finding's own prose.
+- **Template-aware.** Each finding resolves to a library template, by its CVE first and then through the
+  VulnMap, and is rendered from that write-up. Failing a match, it is bridged verbatim from the scan
+  finding's own prose, and a CVE lookup may fill what is empty (see *CVE details*).
 - **Aggregating.** Findings that resolve to the same template are nested one level: a parent finding
   carries the write-up, per-host children carry their own target and evidence. The **HTML/PDF** report
   renders that nesting — including each child's own attached evidence, inside that child's row (see
@@ -683,9 +684,55 @@ checkout's constraints. Every read site treats a retrofitted column as possibly 
 `(engagement_id, idempotency_key)` rather than a composite UNIQUE constraint that could not be added
 retroactively.
 
-**Enrichment proposes, never applies.** The severity-enrichment seam writes a *proposal* row for a
-human to accept or reject and never mutates core scan data. The shipped driver is the null one: no
-lookup, no egress, no proposals. A real driver replaces it.
+**Enrichment fills gaps and proposes. It never overrules a person.** Core scan data is never touched, and
+a severity changes only when somebody accepts the proposal. See the next section.
+
+## CVE details, severity proposals and the library
+
+When a scan finding with a CVE is promoted, Scribble can look that CVE up. It does so only when the Report
+Board allows it (**Edit → Enrich findings with KEV / EPSS threat intel and CVE details**), and never for an
+internal engagement. Scribble makes no request itself: the host's `verdicts_for_cves` and `cve_details_for`
+hooks do, through whichever extension provides them. An admin manages the CVE-detail sources in exploiteer's
+settings. One promotion asks once for each CVE and writes one `cve_detail_lookup` audit row that names the
+CVEs it sent.
+
+**Where a finding's text comes from**, first match wins:
+
+1. A library template keyed to the finding's CVE. A person wrote it about exactly this vulnerability.
+2. A template the vuln-map matches by signature. A person wrote it too, but about a class of problem. One
+   rule covers hundreds of CVEs, so it must not hide a more exact write-up.
+3. The scanner's own text, and the CVE lookup for a description, remediation or reference list that is still
+   empty. Nobody on the team has read either of them, so neither displaces a template.
+
+A lookup never replaces text that is there. The finding page shows the looked-up text beside it, with a
+**Copy** button, and names the source and the day it was retrieved. When a source did not answer, the page
+says so: missing details do not mean that the CVE is harmless.
+
+Findings that matched a template sit under a parent card, and the report prints the card's text. So a card
+that a promotion, or mapping a job again, has just made gets the looked-up text too, where the template left
+a gap. A card that was on the board before is not touched.
+
+**Severity proposals.** A CVSS band above the finding's severity raises a proposal. So does a CVE in the CISA
+KEV catalogue when the finding is below high. The board lists the open proposals with the reason and outlines
+the findings. **Set to …** applies one, to the finding and to the parent card the report rates it by.
+**Dismiss** closes it. Nothing is ever proposed or applied downwards. Deleting a finding or a board deletes
+its open proposals. Those somebody answered stay on record.
+
+**Save to library**, on the finding page, stores the description, remediation, references and CVE ids as a
+new template, which the next scan with that CVE uses. You give the template its name, and the form offers the
+CVE id. A parent card takes the CVE from the hosts under it. Two scan findings on one host can share a row,
+which then has the CVEs of both. Where the CVEs differ, you tick which ones the text is about. The finding's
+title is not taken, but its category and rating are. **Update** writes the text to the template the finding
+came from, and leaves its name, category and rating alone. The newest template wins when two name the same
+CVE. Machine-authored templates stay out of automatic matching, also after an update (INV-EXT-02).
+
+Saving, or changing the vuln-map, does not double what is on a board. A row remembers every scan finding it
+stands for. A repeat scan looks at the same host, port and URL for one with the same title and a CVE in
+common (or none on both sides), or with the CVE a template is keyed to, and refreshes that row wherever it
+is. A new host joins the card that already holds its CVE, and the report prints that card's text.
+That also holds for each CVE of a template that names several. A new template's own text shows for CVEs that
+have no card on the board yet. A finding you wrote by hand is not linked to the template you save from it: a
+scan with that CVE gets a card of its own, and your finding stays as it is.
 
 ## Which report Theme renders — three levels, in order
 

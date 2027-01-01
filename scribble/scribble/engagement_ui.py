@@ -73,7 +73,7 @@ from flask import abort, current_app, jsonify, redirect, render_template, reques
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from scribble import coverage, finding_grouping_adapter, findings_service, host
+from scribble import coverage, enrichment, finding_grouping_adapter, findings_service, host
 from scribble.artifacts_storage import delete_file, guess_content_type
 from scribble.authz import can_view_client_id, can_view_engagement, host_is_mounted
 from scribble.content import schema
@@ -826,8 +826,17 @@ def register(api_bp, bp) -> None:
             methodology_default = prose.methodology_default_text()
             scope_default = prose.scope_limitations_default_text()
 
+            # Severity proposals waiting for an answer, and the cards to outline: a nested per-host row
+            # has no card of its own, so its parent's card carries the outline.
+            proposals = enrichment.pending_proposals(db, engagement)
+            flagged: dict = {}
+            for proposal, f in proposals:
+                flagged.setdefault(f.parent_id if f.id in nested_ids else f.id, proposal.reason)
+
             return render_template(
                 "scribble/engagement.html",
+                proposals=proposals,
+                flagged=flagged,
                 methodology_default=methodology_default,
                 scope_default=scope_default,
                 engagement=engagement,
@@ -1314,9 +1323,18 @@ def register(api_bp, bp) -> None:
                 .order_by(BoardFinding.order_index)
             ))
             suppressible_sections = [*schema.DEFAULT_BLOCKS, "affected_assets", "evidence", "references"]
+            # Beside a block that already says exactly this, a suggestion is noise.
+            suggestions = {
+                block: text for block, text in enrichment.suggested_prose(finding.cve_detail).items()
+                if (finding.content_json or {}).get(block) != schema.doc_from_text(text)
+            }
+
+            library_cves, choose_cves = findings_service.library_cves(db, finding)
 
             return render_template(
                 "scribble/finding.html",
+                library_cves=library_cves,
+                choose_cves=choose_cves,
                 finding=finding,
                 blocks=blocks,
                 severities=list(severity_enum()),
@@ -1331,6 +1349,10 @@ def register(api_bp, bp) -> None:
                 affected_children=affected_children,
                 suppressible_sections=suppressible_sections,
                 suppressed_set=set(finding.suppressed_sections or []),
+                suggestions=suggestions,
+                failed_sources=enrichment.failed_sources(finding.cve_detail),
+                proposals=[(p, f) for p, f in enrichment.pending_proposals(db, finding.engagement)
+                           if f.id == finding.id],
             )
 
     # ================================================================= POST: per-host report disposition
@@ -1391,6 +1413,60 @@ def register(api_bp, bp) -> None:
                 ))
                 db.commit()
         return redirect(url_for("scribble.finding_detail", finding_id=finding_id))
+
+    # ======================================================== POST: answer a severity proposal (#430)
+
+    @bp.post("/findings/<uuid:finding_id>/severity-proposal", endpoint="decide_severity_proposal")
+    def decide_severity_proposal(finding_id: uuid.UUID):
+        """Accept or dismiss ONE pending severity proposal. Like the host rows above, the proposal is
+        named in the FORM and looked up among this finding's own pending ones, so an id from another
+        finding, or one a colleague has just answered, is a plain redirect."""
+        proposal_id = _as_uuid(request.form.get("proposal_id"))
+        decision = request.form.get("decision")
+        if decision not in ("accept", "dismiss"):
+            abort(400, "decision must be accept or dismiss")
+        with open_session() as db:
+            finding = db.get(BoardFinding, finding_id)
+            if finding is None:
+                abort(404)
+            engagement_id = finding.engagement_id
+            for proposal, subject in enrichment.pending_proposals(db, finding.engagement):
+                if proposal.id == proposal_id and subject.id == finding.id:
+                    actor_id = current_actor_id()
+                    enrichment.decide(
+                        db, proposal, accept=decision == "accept",
+                        decided_by=actor_id if isinstance(actor_id, uuid.UUID) else None,
+                    )
+                    db.commit()
+        if request.form.get("back") == "board":
+            return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id))
+        return redirect(url_for("scribble.finding_detail", finding_id=finding_id))
+
+    # ================================================================ POST: save to the vuln library (#430)
+
+    @bp.post("/findings/<uuid:finding_id>/save-to-library", endpoint="save_finding_to_library")
+    def save_finding_to_library(finding_id: uuid.UUID):
+        """Save this finding's write-up as a library template called ``name`` (``mode=new``), or update the
+        template it came from (``mode=update``). See ``findings_service.save_to_library``."""
+        from scribble.api_pat import _audit  # lazy: _audit + the host audit seam live in api_pat.py
+
+        update = request.form.get("mode") == "update"
+        name = (request.form.get("name") or "").strip()
+        with open_session() as db:
+            finding = db.get(BoardFinding, finding_id)
+            if finding is None:
+                abort(404)
+            if not name and not (update and finding.template):
+                abort(400)
+            template = findings_service.save_to_library(
+                db, finding, name=name, update=update, chosen_cves=request.form.getlist("cve_ids"))
+            _audit(
+                db, "save_to_library", subject_type="vuln_template", subject_id=template.id,
+                after={"name": template.name, "cve_ids": template.cve_ids, "updated": update,
+                       "finding_id": str(finding.id)},
+            )
+            db.commit()
+            return redirect(url_for("scribble.library_detail", template_id=template.id))
 
     # ============================================================================ POST: record a retest
 

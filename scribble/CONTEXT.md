@@ -40,7 +40,8 @@ _Avoid_: link, citation, source (the last is the reference's ORIGIN axis, below)
 
 **Reference source**:
 Where a reference came from — `template` (the matched library template's refs), `scan` (the scan
-finding's `DTO.references`), or `author` (a human added it in the editor). Promote UNIONS the template +
+finding's `DTO.references`), `cve_detail` (looked up by CVE, only when the finding had none), or `author`
+(a human added it in the editor). Promote UNIONS the template +
 scan refs, deduped by normalized URL; on collision the operator/`author` wins. Stored, but hidden in the
 report by default.
 
@@ -61,6 +62,16 @@ A DATED point-in-time KEV/EPSS lookup on a finding's CVEs — `{as_of, source, c
 (the exploiteer extension) is optional, so the `as_of` is mandatory and the report always says "KEV as of
 `<date>`" rather than asserting a stale fact as current. Enrichment-managed (computed by the enrichment
 driver from exploiteer's verdict feed, degrading to none when absent), never hand-typed.
+
+**CVE detail**:
+A DATED snapshot of what a CVE source says about a finding's CVEs (description, remediation, references,
+fixed versions, CVSS), in the `cve_detail` column with each record's `source` and `retrieved_at`. It fills
+empty blocks at promotion and is a suggestion beside the rest. Distinct from the Threat-intel snapshot,
+which says whether a CVE is exploited, not what it is.
+
+**Severity proposal**:
+A suggested RAISE of one finding's severity, with its reason, waiting for a person to accept or dismiss it.
+_Avoid_: override (that is the engagement's overall risk), recommendation
 
 ## Themes
 

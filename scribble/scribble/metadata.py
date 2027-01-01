@@ -31,7 +31,10 @@ from typing import Any
 REF_SOURCE_TEMPLATE = "template"   # the matched library VulnerabilityTemplate.references
 REF_SOURCE_SCAN = "scan"           # the scan finding's DTO.references
 REF_SOURCE_AUTHOR = "author"       # added/edited by a human in the finding editor
-_REF_SOURCES = frozenset({REF_SOURCE_TEMPLATE, REF_SOURCE_SCAN, REF_SOURCE_AUTHOR})
+REF_SOURCE_CVE_DETAIL = "cve_detail"  # looked up by CVE at promotion (scribble.enrichment)
+_REF_SOURCES = frozenset(
+    {REF_SOURCE_TEMPLATE, REF_SOURCE_SCAN, REF_SOURCE_AUTHOR, REF_SOURCE_CVE_DETAIL}
+)
 
 # Bound on a finding's stored references. The authoring surfaces cap the INPUT before they call in (api_pat
 # `_REFERENCE_LIST_MAX`), but ``merge_references`` also runs at PROMOTE time on ``DTO.references`` — scan

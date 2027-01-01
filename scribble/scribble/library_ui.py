@@ -11,7 +11,7 @@ Full CRUD for the vuln template library, keyed on **edit-in-place**:
   create a new row.
 - Create (`bp` page + `api_bp` JSON action).
 - **Duplicate** (`api_bp` JSON action) — a SEPARATE, optional action that forks a template into a new
-  row (``name + " (copy)"``), copying every field (including the original's `active` flag); the
+  row (``name + " (copy)"``), copying every field but `cve_ids` (including the original's `active` flag); the
   `content_html` cache is rebuilt from the copied `content_json` rather than copied.
 - Delete / deactivate (`api_bp` JSON action) — never a hard delete: the `/delete` endpoint *toggles*
   `active`, so it is fully reversible (the detail page's state-aware button reactivates through it).
@@ -59,6 +59,7 @@ from scribble.content import schema
 from scribble.content.render_html import render_block
 from scribble.deps import current_actor_username, host_can_write, open_session, severity_enum
 from scribble.enums import Severity
+from scribble.metadata import normalize_cve_ids
 from scribble.models import ScribbleVulnMap, Tag, VulnerabilityTemplate
 
 _REGISTERED = False
@@ -219,6 +220,7 @@ def register(api_bp, bp) -> None:
                 cvss_score=_parse_float(payload.get("cvss_score")),
                 cvss_vector=(payload.get("cvss_vector") or None) or None,
                 references=_parse_references(payload.get("references")),
+                cve_ids=normalize_cve_ids(payload.get("cve_ids")),
                 content_json={},
                 content_html={},
                 active=True,
@@ -263,6 +265,8 @@ def register(api_bp, bp) -> None:
                 template.cvss_vector = (payload.get("cvss_vector") or None) or None
             if "references" in payload:
                 template.references = _parse_references(payload.get("references"))
+            if "cve_ids" in payload:
+                template.cve_ids = normalize_cve_ids(payload.get("cve_ids"))
             if "active" in payload:
                 template.active = bool(payload.get("active"))
             if "tags" in payload:
@@ -292,6 +296,7 @@ def register(api_bp, bp) -> None:
                 content_json=_deep_copy(original.content_json or {}),
                 content_html={},
                 references=list(original.references or []),
+                # NOT cve_ids: the newest template wins a CVE, so a draft copy would take over at once.
                 active=original.active,
                 tags=list(original.tags),
             )
