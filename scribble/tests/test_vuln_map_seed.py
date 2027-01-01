@@ -11,13 +11,19 @@ warning; re-running is idempotent across "restarts" (no duplicate rows).
 from __future__ import annotations
 
 import json
+import re
+import uuid
 
 import pytest
 from sqlalchemy import select
 
 import scribble.models as fm
+from scribble import promote
 from scribble.enums import Severity
+from scribble.reporting import build_report_context
+from scribble.reporting.render_html import render_report_html
 from scribble.seed.loader import seed_vuln_map
+from tests.conftest import FakeFindingDTO
 
 
 def test_seed_maps_every_shipped_entry_to_a_real_active_template(session_factory):
@@ -58,6 +64,91 @@ def test_seed_maps_every_shipped_entry_to_a_real_active_template(session_factory
             db.get(fm.VulnerabilityTemplate, ssti.template_id).name
             == "Server-Side Template Injection (SSTI)"
         )
+        # WAF detection: `waf-detect` is a nuclei template id, not a source, so the row keys on the
+        # dedupe_key prefix lotek's nuclei parser writes (#471).
+        waf = by_key[(None, None, "nuclei:waf-detect:", None, None)]
+        assert (
+            db.get(fm.VulnerabilityTemplate, waf.template_id).name
+            == "Web Application Firewall Detected"
+        )
+
+
+def _nuclei_dto(
+    template_id: str, name: str, tags: list[str], description: str, host: str = "app.example.test"
+) -> FakeFindingDTO:
+    """A finding as lotek's nuclei parser emits it: source `nuclei`, title `name [template-id]`, and
+    dedupe_key `nuclei:<template-id>:<host>:<matched-at>`."""
+    return FakeFindingDTO(
+        id=uuid.uuid7(),
+        title=f"{name} [{template_id}]",
+        source="nuclei",
+        severity="info",
+        dedupe_key=f"nuclei:{template_id}:{host}:https://{host}/",
+        description=description,
+        facts={"template_id": template_id, "tags": tags},
+    )
+
+
+def test_waf_detect_finding_auto_adopts_the_informational_writeup(session_factory):
+    """#471: the nuclei `waf-detect` finding resolves to the fleshed-out, human-authored
+    `Web Application Firewall Detected` template, so promote adopts the full write-up instead of bridging
+    the one-line `A web application firewall was detected.` body verbatim."""
+    dto = _nuclei_dto(
+        "waf-detect", "waf detection", ["waf", "tech", "misc", "discovery"],
+        "A web application firewall was detected.",
+    )
+    with session_factory() as db:
+        template = promote._matched_template(db, dto)
+    assert template is not None, "waf-detect finding should resolve to a library template"
+    assert template.name == "Web Application Firewall Detected"
+    assert template.active and not template.machine_authored
+    # The adopted write-up is substantially richer than the one-line scan body.
+    from scribble.content import schema
+
+    blob = " ".join(
+        schema.plain_text(template.content_json.get(b, schema.empty_doc()))
+        for b in schema.DEFAULT_BLOCKS
+    )
+    assert len(blob) > 500
+    assert "defense-in-depth" in blob.lower()
+
+
+@pytest.mark.parametrize("hosts", [["a.example.test"], ["a.example.test", "b.example.test"]])
+def test_waf_writeup_promoted_as_a_job_keeps_the_count_text_out_of_commands(session_factory, hosts):
+    """Whole-job promotion makes a parent, where `{{TARGET_URL}}` and `{{AFFECTED}}` become count text
+    (`2 hosts (see Affected Assets below)`). That reads well in a sentence, never inside a command."""
+    dtos = [
+        _nuclei_dto("waf-detect", "waf detection", ["waf"], "A WAF was detected.", host=host)
+        for host in hosts
+    ]
+    anchor = uuid.uuid7()
+    with session_factory() as db:
+        client = fm.Client(name="Acme Co")
+        db.add(client)
+        db.flush()
+        board = fm.ReportBoard(name="E", client_id=client.id, core_engagement_id=anchor)
+        db.add(board)
+        db.flush()
+        result = promote.promote_job(
+            db, engagement=board, findings=dtos, actor_username="op", job_engagement_id=anchor
+        )
+        assert result["parents"] == 1
+        db.commit()
+        board_id = board.id
+    with session_factory() as db:
+        html = render_report_html(build_report_context(db.get(fm.ReportBoard, board_id)))
+
+    assert "see Affected Assets below" in html, "the parent's prose carries the count text"
+    commands = re.findall(r"<code[^>]*>(.*?)</code>", html, re.DOTALL)
+    assert any("wafw00f" in c for c in commands), "the write-up was rendered"
+    assert [c for c in commands if "see Affected Assets" in c] == []
+
+
+def test_other_nuclei_finding_does_not_adopt_the_waf_writeup(session_factory):
+    """The WAF row matches one template id, not every nuclei finding that shares its source or tags."""
+    dto = _nuclei_dto("tech-detect", "Wappalyzer Technology Detection", ["tech", "discovery"], "nginx")
+    with session_factory() as db:
+        assert promote._matched_template(db, dto) is None
 
 
 def test_seed_is_idempotent_across_reseed_runs(session_factory):
