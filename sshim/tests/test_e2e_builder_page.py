@@ -223,3 +223,57 @@ def test_the_controls_of_a_session_leg_stay_together_on_a_phone(site):
         for left, right in zip(boxes, boxes[1:], strict=False):
             if right["x"] > left["x"]:  # on the same line
                 assert right["x"] - left["x"] - left["width"] <= 11, "only the gap of the row"
+
+
+LONG_HOST = "bastion01.prod.internal.northwindtraders.example"
+
+
+def _fits(page) -> None:
+    wide = page.evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth]")
+    assert wide[0] <= wide[1], f"{page.url} scrolls sideways: {wide}"
+
+
+@pytest.mark.parametrize("transport", ["direct", "reverse"])
+@pytest.mark.parametrize("host,client", [
+    (LONG_HOST, ""), ("2001:db8:85a3::8a2e:370:7334", ""), ("dmz.example", "NorthwindTradersInternational")])
+def test_long_names_break_on_a_phone(site, transport, host, client):
+    page = site.page
+    page.set_viewport_size({"width": 390, "height": 800})
+    page.goto(f"{site.url}/build/{transport}")
+    if transport == "reverse":
+        page.get_by_label("Server host").fill(host)
+    page.get_by_label("Anchor host").fill(host)
+    page.get_by_label("Client").fill(client)
+    assert _commands(page)
+    _fits(page)
+    page.locator("#builder-save").click()
+    page.wait_for_url("**/sshim/commands/*")
+    assert page.locator("h1").inner_text() == (client or host)
+    _fits(page)
+    page.get_by_role("link", name="Edit").click()
+    assert _commands(page)
+    _fits(page)
+    page.get_by_label("Note").fill("edited")
+    page.get_by_role("button", name="Save edit").click()
+    page.wait_for_url("**/sshim/commands/*")
+    page.locator("details summary").click()
+    _fits(page)
+    page.goto(f"{site.url}/commands")
+    _fits(page)
+
+
+def test_the_list_shows_the_link_to_a_record_with_long_names(site):
+    page = site.page
+    page.set_viewport_size({"width": 1008, "height": 800})  # a box of 960, as inside lotek at 1280
+    page.goto(f"{site.url}/build/direct")
+    page.get_by_label("Anchor host").fill(LONG_HOST)
+    page.get_by_label("Client").fill("NorthwindTradersInternational")
+    page.get_by_label("Engagement").fill("ExternalPerimeterAssessment2027")
+    page.get_by_label("Note").fill("pivot for the DMZ bastion, " + "x" * 40)
+    page.locator("#builder-save").click()
+    page.wait_for_url("**/sshim/commands/*")
+    page.goto(f"{site.url}/commands")
+    box = page.locator(".table-scroll").bounding_box()
+    link = page.get_by_role("link", name="open →").bounding_box()
+    assert box["width"] == 960
+    assert link["x"] + link["width"] <= box["x"] + box["width"]

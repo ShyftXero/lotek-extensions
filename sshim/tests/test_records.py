@@ -35,7 +35,7 @@ def env(tmp_path):
 
     def acquire(name, **kw):
         acquired.append(name)
-        return {"host": "relay.example", "port": 30022, "ssh_user": "u", "ssh_password": "p",
+        return {"host": "relay.example", "port": 30022, "ssh_user": "u", "ssh_private_key": "KEY",
                 "handle_id": "h"}
 
     actor = SimpleNamespace(id=uuid.uuid7(), role="operator", can_write=True)
@@ -122,7 +122,7 @@ def test_records_are_found_by_client_engagement_and_host(env):
         ("host=10.0", "100% Co", "ABC Corp"), ("client=%25", "100% Co", "ABC Corp"),
     ]:
         page = env.client.get(f"/sshim/commands?{query}").text
-        assert f"<td>{found}</td>" in page and f"<td>{hidden}</td>" not in page, query
+        assert f">{found}</td>" in page and f">{hidden}</td>" not in page, query
     assert "No saved command matches" in env.client.get("/sshim/commands?client=abc&host=10.0").text
 
 

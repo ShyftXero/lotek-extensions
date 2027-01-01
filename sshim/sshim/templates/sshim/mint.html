@@ -48,8 +48,8 @@
       </div>
       <p class="note">No default host ships — name your own. The loopback port each session forwards to is random.
         Leave <b>User</b> blank and every pivot gets its <b>own</b> random low-privilege identity (and password):
-        an account must already exist on the box (a relay container provisions one from
-        <code>USER_NAME</code>/<code>USER_PASSWORD</code>; an external sshd only if you pin a real user here).</p>
+        an account must already exist on the box (a core-hosted relay
+        container brings its own, with a one-use private key; an external sshd only if you pin a real user here).</p>
     </div>
 
     {# sshuttle is an option of Relay, not a mode. Off: no `topology` is sent and the server takes the
@@ -92,8 +92,9 @@
       <button class="btn btn-lime" type="submit">Mint →</button>
       <a class="btn btn-ghost" href="{{ url_for('sshim.index') }}">Cancel</a>
     </div>
-    <p class="note">A pivot dies on TTL, its kill date, or disconnect. Each session gets its own random
-      user + password, shown on the next page and stored <b>sealed</b> so you can re-fetch them from another box.</p>
+    <p class="note">A pivot dies on TTL, its kill date, or disconnect. Each session gets its own
+      login (user + password, or a private key for a core-hosted relay), shown on the next page and stored
+      <b>sealed</b> so you can re-fetch it from another box.</p>
   </form>
 </div>
 <script>

@@ -18,6 +18,9 @@
   .sshim a:hover{color:var(--lime)}
   .sshim h1{font-size:44px;font-weight:400;letter-spacing:-.5px;margin:0 0 4px}
   .sshim h2{font-size:22px;font-weight:400;margin:24px 0 8px}
+  /* Host and client names can be one long word. Let them break, or the page outgrows a phone. */
+  .sshim h1,.sshim h2,.sshim h3,.sshim p,.sshim .err{overflow-wrap:anywhere}
+  .sshim td.name{overflow-wrap:anywhere;min-width:9em}
   .sshim .sub{color:var(--dim);font-size:14px;margin:0 0 20px}
   .sshim .mono{font-family:var(--mono)}
   .sshim .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px}

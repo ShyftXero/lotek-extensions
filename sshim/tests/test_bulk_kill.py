@@ -42,7 +42,7 @@ def _handle(n: int) -> dict:
         "host": "relay.internal",
         "port": 22022,
         "ssh_user": f"p-core{n}",
-        "ssh_password": f"core-generated-secret-{n}",
+        "ssh_private_key": f"fake-relay-key-{n}",
     }
 
 

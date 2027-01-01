@@ -8,8 +8,8 @@ one implementation and cannot drift between them:
   not see is returned as ``None`` and rendered 404, never 403 (INV-TENANCY-01, no existence oracle).
 * **Liveness** lives in :mod:`sshim.plan` (``effective_status`` / ``is_listable`` / ``dies_at``) — the
   single place that decides whether a pivot is live; ``expired`` is derived, never stored.
-* **The stored credential** (:func:`reveal_password`): the one place that opens a session's sealed
-  ``ssh_password``, and the one place that decides "no key -> no secret" (fail closed, never garbage).
+* **The stored credential** (:func:`reveal_secret`): the one place that
+  opens a session's sealed password or relay key, and decides "no sealing key -> no secret" (fail closed).
 * **Regeneration** (:func:`plan_for`): a stored session re-renders to byte-identical commands via
   ``plan.rebuild_session``; a session whose status is terminal ``killed`` refuses the plan outright.
 * **Reaping** (:func:`sweep_expired` / :func:`maybe_sweep`): there is no core reaper in Phase 1, so
@@ -442,9 +442,9 @@ def mint_session(
 ) -> tuple[models.Session, str]:
     """Mint a pivot: validate, generate this session's OWN identity + random ports, store both.
 
-    Returns ``(session_row, ssh_password)``. The password IS persisted now — sealed with
-    ``secretbox`` under ``secret_key_path`` — because the owner needs to re-fetch it from a different
-    borrowed box (:func:`reveal_password`). Nothing cleartext ever reaches the row.
+    Returns ``(session_row, secret)``: the private key of a core-hosted relay, else the password. It IS
+    persisted, sealed with ``secretbox`` under ``secret_key_path``, because the owner needs to
+    re-fetch it from a different borrowed box (:func:`plan_for`). Nothing cleartext ever reaches the row.
 
     ``kill_at`` is the OPT-IN extra bound; the TTL is still applied underneath it and is never removed.
     Both are clamped/reduced by :func:`plan.dies_at` at read time, so this function stores what it was
@@ -460,14 +460,14 @@ def mint_session(
     sess = plan.mint(prof, ttl_minutes=ttl)
 
     # ── Phase 2: ask the host for a core-hosted single-use relay ────────────────────────────────────
-    # The container is what makes this session's random ssh_user/ssh_password REAL: the relay image
-    # provisions the account from USER_NAME/USER_PASSWORD. An external rendezvous cannot — the account
-    # must already exist there — so the mode is recorded and surfaced rather than implied away.
+    # The container brings its own account and accepts only the one-use key core made for it. An external
+    # rendezvous cannot do that (the account must already exist there), so the mode is recorded and
+    # surfaced rather than implied away.
     relay_state = RELAY_EXTERNAL
     handle: str | None = None
     if acquire is not None:
-        # Core owns the relay credential: it creates the container, so it must set USER_NAME/
-        # USER_PASSWORD on it. We ADOPT what it returns — a second identity minted here would be
+        # Core owns the relay credential: it creates the container, so it installs the user and the
+        # public key. We ADOPT what it returns: a second identity minted here would be
         # provisioned nowhere, which is exactly how this shipped broken the first time.
         try:
             got = acquire(name=RELAY_CONTAINER_NAME, ttl_minutes=ttl)
@@ -480,7 +480,11 @@ def mint_session(
             if not host or not port:
                 raise Invalid("the relay container returned no usable address")
             core_user = str(got.get("ssh_user") or "").strip()
-            core_password = str(got.get("ssh_password") or "")
+            private_key = str(got.get("ssh_private_key") or "").strip()
+            if not private_key:
+                # The relay refuses passwords, so a pivot without the key could never log in. Core's TTL
+                # sweep reaps the container, as it does for an answer without an address.
+                raise Invalid("the relay container returned no private key")
             # The profile may pin a rendezvous_user (the external-rendezvous case). On the container
             # path CORE's user is authoritative — it is the account that exists inside the container —
             # so it must override the pinned one, not merely sit behind it.
@@ -494,7 +498,9 @@ def mint_session(
                 sess,
                 profile=prof,
                 ssh_user=core_user or sess.ssh_user,
-                ssh_password=core_password or sess.ssh_password,
+                ssh_password="",  # the generated one is provisioned nowhere: never show or store it
+                key_auth=True,
+                ssh_private_key=private_key + "\n",  # ssh rejects a key file without the last newline
             )
             relay_state = RELAY_CONTAINER
             raw = got.get("handle_id") or got.get("session_id") or got.get("container")
@@ -518,7 +524,10 @@ def mint_session(
         ttl_minutes=ttl,
         expires_at=now + timedelta(minutes=ttl),
         ssh_user=sess.ssh_user,
-        ssh_password=secretbox.seal(sess.ssh_password, key_path=secret_key_path),
+        ssh_password=None if sess.key_auth else secretbox.seal(sess.ssh_password, key_path=secret_key_path),
+        ssh_private_key=(
+            secretbox.seal(sess.ssh_private_key, key_path=secret_key_path) if sess.key_auth else None
+        ),
         kill_at=kill_at,
         status=plan.STATUS_ACTIVE,
         params=_params_with_relay(plan.profile_params(prof), relay_state, handle),
@@ -526,7 +535,7 @@ def mint_session(
     db.add(row)
     db.flush()  # assign row.id before auditing
     if host_audit is not None:
-        # `ssh_user` is audited (it is on argv, it is not a secret); the PASSWORD never is.
+        # `ssh_user` is audited (it is on argv, it is not a secret); the password or key never is.
         host_audit(
             db, "ext:sshim:mint_session",
             subject_type="sshim_session", subject_id=str(row.id),
@@ -534,7 +543,7 @@ def mint_session(
             after={"topology": row.topology, "ttl_minutes": ttl, "ssh_user": row.ssh_user},
         )
     db.commit()
-    return row, sess.ssh_password
+    return row, sess.ssh_private_key or sess.ssh_password
 
 
 def give_back_relay(row, release) -> bool:
@@ -653,17 +662,19 @@ def kill_many(db, session_ids, *, owner_id, is_admin, host_audit=None, release=N
     return results
 
 
-def reveal_password(row: models.Session, *, secret_key_path: Path) -> str | None:
-    """The session's password, unsealed — or ``None`` when the key can't open it (FAIL CLOSED).
+def reveal_secret(row: models.Session, *, secret_key_path: Path) -> str | None:
+    """The session's relay key or password, unsealed — or ``None`` when it can't be opened (FAIL CLOSED).
 
     The one home for "may this secret be shown": a missing/corrupt instance key or a tampered token is
     reported as "no secret", never as an empty or garbled string, so a surface can offer a re-mint
     instead of pasting nonsense at a password prompt. Callers are already past the tenancy check
     (``load_visible``), i.e. the owner or an admin.
     """
-    if not row.ssh_password:
-        return None
     try:
+        if row.ssh_private_key:
+            return secretbox.unseal(row.ssh_private_key, key_path=secret_key_path)
+        if not row.ssh_password:
+            return None
         return secretbox.unseal(row.ssh_password, key_path=secret_key_path)
     except secretbox.SecretUnavailable:
         return None
@@ -672,9 +683,9 @@ def reveal_password(row: models.Session, *, secret_key_path: Path) -> str | None
 def plan_for(row: models.Session, *, secret_key_path: Path, now: datetime | None = None) -> plan.Plan:
     """Regenerate the full plan (both legs, every applicable renderer) from the stored session.
 
-    The identity flows back from the row: ``ssh_user`` as stored, and the password UNSEALED into the
+    The identity flows back from the row: ``ssh_user`` as stored, and the password or key UNSEALED into the
     returned plan's session (``""`` if the key can't read it) so the owner's re-fetch can show it again.
-    ``render_plan`` never puts the password on a command, so the commands stay byte-identical to mint.
+    ``render_plan`` never puts the secret on a command, so the commands stay byte-identical to mint.
 
     A TERMINALLY KILLED session (stored ``killed`` or a reached ``kill_at``) raises
     :class:`SessionDead` — its commands stop being served as live. A merely TTL-EXPIRED session still
@@ -682,13 +693,17 @@ def plan_for(row: models.Session, *, secret_key_path: Path, now: datetime | None
     now = now or now_utc()
     if plan.effective_status(row.status, row.expires_at, now=now, kill_at=row.kill_at) == plan.STATUS_KILLED:
         raise SessionDead("this pivot is killed — its commands are no longer served. Mint a new session.")
+    key_auth = row.ssh_private_key is not None
+    secret = reveal_secret(row, secret_key_path=secret_key_path) or ""
     sess = plan.rebuild_session(
         row.params,
         socks_port=row.socks_port,
         jump_port=row.jump_port,
         ttl_minutes=row.ttl_minutes,
         ssh_user=row.ssh_user or "",
-        ssh_password=reveal_password(row, secret_key_path=secret_key_path) or "",
+        ssh_password="" if key_auth else secret,
+        key_auth=key_auth,
+        ssh_private_key=secret if key_auth else "",
     )
     return plan.render_plan(sess)
 
@@ -748,7 +763,7 @@ def maybe_sweep(db, *, now: datetime | None = None, interval: float = SWEEP_INTE
 # ── serialisation for the machine API ─────────────────────────────────────────
 
 def session_to_dict(row: models.Session, *, now: datetime | None = None) -> dict:
-    """One session, for LIST responses. ⚠️ Never carries ``ssh_password``.
+    """One session, for LIST responses. ⚠️ Never carries ``ssh_password`` or ``ssh_private_key``.
 
     The list is the wide surface (every running pivot); the credential belongs only to the
     single-session detail its owner opens, so it is deliberately absent here — a caller cannot leak
@@ -774,23 +789,29 @@ def session_to_dict(row: models.Session, *, now: datetime | None = None) -> dict
 def plan_to_dict(p: plan.Plan) -> dict:
     """The full re-fetchable plan payload: both legs, every renderer, the notes, the pivot's identity.
 
-    The password is included ONLY when the plan carries a successfully unsealed one (owner/admin detail
-    and the mint response); ``secret_available`` is false when the instance key could not read it, and
-    then no value at all is sent — never an empty or stale string dressed up as a real secret."""
+    The password, or the key of a core-hosted relay, is included ONLY when the plan carries a successfully
+    unsealed one (owner/admin detail and the mint response). ``key_file`` is the path the commands read
+    that key from, ``null`` for a password pivot. ``secret_available`` is false when the instance
+    key could not read it, and then no value at all is sent: never an empty or stale string
+    dressed up as a real secret."""
     sess = p.session
     password = sess.ssh_password or None
+    private_key = sess.ssh_private_key or None
+    available = bool(password or private_key)
     return {
         "anchor": dict(p.anchor),
         "operator": dict(p.operator),
         "notes": list(p.notes),
         "ssh_user": sess.ssh_user,
-        "secret_available": password is not None,
+        "secret_available": available,
         "ssh_password": password,
+        "ssh_private_key": private_key,
+        "key_file": plan.key_file(sess) or None,
         "secret_note": (
-            "The pivot password is stored sealed for this instance and re-shown to its owner here. If "
+            "The pivot secret is stored sealed for this instance and re-shown to its owner here. If "
             "it reads as unavailable the instance key is missing/corrupt: re-mint for a fresh identity."
-            if password is not None
-            else "The pivot's stored password could not be unsealed on this instance (its key is "
+            if available
+            else "The pivot's stored secret could not be unsealed on this instance (its key is "
             "missing or corrupt). Re-mint for a fresh identity — do not paste an empty secret."
         ),
     }

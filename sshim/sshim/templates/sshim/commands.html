@@ -26,11 +26,11 @@
     <tbody>
       {% for c in commands %}
       <tr>
-        <td>{{ c.client or '—' }}</td>
-        <td>{{ c.engagement or '—' }}</td>
+        <td class="name">{{ c.client or '—' }}</td>
+        <td class="name">{{ c.engagement or '—' }}</td>
         <td>{{ c.transport }}</td>
-        <td>{{ c.target_host }}</td>
-        <td>{{ c.note|truncate(60) }}</td>
+        <td class="name">{{ c.target_host }}</td>
+        <td class="name">{{ c.note|truncate(60) }}</td>
         <td data-sort-value="{{ c.revisions|length }}">{% if c.revisions %}edited {{ c.revisions|length }} time{{ 's' if c.revisions|length != 1 }}{% else %}—{% endif %}</td>
         <td data-sort-value="{{ c.updated_at.isoformat() }}">{{ c.updated_at.strftime('%Y-%m-%d %H:%M') }}</td>
         <td><a href="{{ url_for('sshim.command_detail', command_id=c.id) }}">open →</a></td>

@@ -40,9 +40,10 @@ Residue honesty
 `ssh` writes a known_hosts line. Every emitted command carries
 `-o UserKnownHostsFile=/dev/null` (POSIX) or the NUL equivalent (Windows) and
 `-o StrictHostKeyChecking=accept-new -o LogLevel=ERROR`. Shell history on a
-borrowed box is the one residue left; the UI says so, does not pretend otherwise.
-The credential is NEVER placed on argv (visible in `ps`); the operator pastes it
-at the prompt.
+borrowed box stays behind; the UI says so, does not pretend otherwise.
+The credential is NEVER placed on argv (visible in `ps`): a password is pasted at
+the prompt, and a relay key is read from a file that only its PATH names. That key
+file stays behind too, so the UI tells the operator to delete it.
 
 Credential model (this reverses the old "shown once, never stored" rule)
 -----------------------------------------------------------------------
@@ -66,8 +67,9 @@ What this does NOT do — read this before promising anyone a login
 A generated ``ssh_user``/``ssh_password`` only works if something PROVISIONS that
 account on the rendezvous host. sshim does not create accounts:
 
-* an sshim-managed relay **container** provisions it from the ``USER_NAME`` /
-  ``USER_PASSWORD`` env vars (the ``lotek-pivot-sshd`` image already supports it);
+* a core-hosted relay **container** provisions its own user, and accepts ONLY the
+  one-use private key core returns with it (:attr:`Session.key_auth`). The
+  generated user and password are not used there;
 * an **externally-owned** rendezvous (a VPS, the lotek host's own sshd) gets
   nothing — sshim cannot mint an account there, so the operator must pin a real
   user in the profile (or accept that the pasted credential must already exist).
@@ -131,6 +133,10 @@ class Session:
     ssh_user: str              # this pivot's low-privilege username (see gen_user)
     ssh_password: str          # pasted at the prompt, never on argv; sealed at rest by service
     ttl_minutes: int = 30
+    # True = the rendezvous is a core-hosted relay that accepts only a key. A flag of its own, because
+    # the commands must keep `-i` even when the stored key cannot be unsealed (ssh_private_key == "").
+    key_auth: bool = False
+    ssh_private_key: str = field(default="", repr=False)  # never in a command; sealed at rest by service
 
 
 def random_port() -> int:
@@ -150,9 +156,10 @@ def mint(profile: Profile, *, ttl_minutes: int = 30) -> Session:
     )
 
 
-#: The credential model: ONE random password per pivot, pasted at the ssh prompt, valid for a single
-#: session. There is deliberately no key generation — `ssh -i` needs a key FILE on the borrowed box,
-#: which is exactly the residue a throwaway pivot must not leave.
+#: The credential model for a rendezvous sshim does not host: ONE random password per pivot, pasted at
+#: the ssh prompt, valid for a single session. sshim generates no key, because `ssh -i` needs a key FILE
+#: on the borrowed box. A core-hosted relay accepts only a key, so there sshim uses the one core made
+#: (see :func:`key_file`).
 MIN_PASSWORD_LENGTH = 18
 _PASSWORD_ENTROPY_BYTES = 18
 
@@ -219,6 +226,25 @@ _WIN_OPTS = (
 )
 
 
+def key_file(sess: Session) -> str:
+    """Where both legs expect this pivot's private key, or ``""`` when it uses a password.
+
+    Named after the relay's public port: no two live relays on one host share it, and it comes from the
+    stored snapshot, so a re-fetch renders the same path. ``ssh`` and ``ssh.exe`` both expand ``~``."""
+    return f"~/.sshim-{sess.profile.rendezvous_port}.key" if sess.key_auth else ""
+
+
+def _rendezvous_opts(sess: Session) -> str:
+    """The port, and for a relay the key, that every dial to the RENDEZVOUS needs.
+
+    ``publickey`` only: with a missing key file ssh then fails at once, instead of asking for a password
+    that the relay never accepts."""
+    port = f"-p {sess.profile.rendezvous_port}"
+    if not sess.key_auth:
+        return port
+    return f"-i {key_file(sess)} -o IdentitiesOnly=yes -o PreferredAuthentications=publickey {port}"
+
+
 def _validate(profile: Profile) -> None:
     if profile.topology not in (*TOPOLOGIES, RETIRED_DIRECT):
         raise ValueError(f"topology must be one of {TOPOLOGIES}, got {profile.topology!r}")
@@ -248,7 +274,7 @@ def _validate(profile: Profile) -> None:
 def _anchor_cmd_a(sess: Session, renderer: str) -> str:
     p = sess.profile
     target = f"{rendezvous_identity(p, sess)}@{p.rendezvous_host}"
-    port = f"-p {p.rendezvous_port}"
+    port = _rendezvous_opts(sess)
     fwd = f"-R 127.0.0.1:{sess.socks_port}"
     if renderer == "posix":
         return f"ssh {fwd} {_POSIX_OPTS} {port} -- {target}"
@@ -263,7 +289,7 @@ def _operator_cmd_a(sess: Session, renderer: str) -> str:
     p = sess.profile
     local = sess.socks_port  # operator reuses the same loopback number for clarity
     target = f"{rendezvous_identity(p, sess)}@{p.rendezvous_host}"
-    port = f"-p {p.rendezvous_port}"
+    port = _rendezvous_opts(sess)
     fwd = f"-L {local}:127.0.0.1:{sess.socks_port}"
     hint = (
         f"  # then point your browser/CLI at socks5h://127.0.0.1:{local} "
@@ -306,7 +332,7 @@ def _anchor_cmd_c(sess: Session, renderer: str) -> str:
     p = sess.profile
     # expose the anchor's OWN sshd on the rendezvous loopback at jump_port
     target = f"{rendezvous_identity(p, sess)}@{p.rendezvous_host}"
-    port = f"-p {p.rendezvous_port}"
+    port = _rendezvous_opts(sess)
     fwd = f"-R 127.0.0.1:{sess.jump_port}:127.0.0.1:22"
     if renderer == "posix":
         return f"ssh {fwd} {_POSIX_OPTS} {port} -- {target}"
@@ -322,7 +348,13 @@ def _operator_cmd_c(sess: Session, renderer: str) -> str:
     if renderer != "sshuttle":
         raise ValueError("topology C operator is sshuttle-only (needs sudo + Python on anchor)")
     cidr = p.cidr or "-N"  # -N = auto-detect all private subnets on the anchor
-    jump = f"{rendezvous_identity(p, sess)}@{p.rendezvous_host}:{p.rendezvous_port}"
+    target = f"{rendezvous_identity(p, sess)}@{p.rendezvous_host}"
+    if sess.key_auth:
+        # `-J` cannot carry a key: ssh applies `-i` to the last hop only. So spell the jump out.
+        proxy = f"ssh {_POSIX_OPTS} {_rendezvous_opts(sess)} -W %h:%p -- {target}"
+        via = f'ssh -o ProxyCommand="{proxy}"'
+    else:
+        via = f"ssh -J {target}:{p.rendezvous_port}"
     remote = f"{anchor_identity(p, sess)}@127.0.0.1:{sess.jump_port}"
     # -x the operator-side gateway when the operator's LAN overlaps the target subnet (the
     # operator fills it in) — otherwise sshuttle would route the network you are sitting on.
@@ -330,7 +362,7 @@ def _operator_cmd_c(sess: Session, renderer: str) -> str:
         f"  # add -x <local_gateway>/32 if your own LAN overlaps {p.cidr or 'the target subnet'}; "
         f"needs sudo on the operator + Python on the anchor"
     )
-    return f"sshuttle --dns -e 'ssh -J {jump}' -r {remote} {cidr}{hint}"
+    return f"sshuttle --dns -e '{via}' -r {remote} {cidr}{hint}"
 
 
 # ── powershell -EncodedCommand rendering ─────────────────────────────────────
@@ -387,10 +419,10 @@ _SSH_RENDERERS = ("posix", "ssh_exe", "powershell_encoded")
 def render_plan(sess: Session) -> Plan:
     """Build every applicable rendering of both legs for the session's topology.
 
-    The password is deliberately NOT in any command — the operator pastes it at
-    the ssh prompt. A command with the password on argv would leak it to every
-    `ps` viewer on the borrowed box. The USERNAME is on argv (it has to be), which
-    is why a per-pivot one is generated: the login is worthless without the secret.
+    No secret is in any command: the operator pastes a password at the ssh prompt,
+    and a relay key is named by its file path only. A command with the password on
+    argv would leak it to every `ps` viewer on the borrowed box. The USERNAME is on
+    argv (it has to be), which is why a per-pivot one is generated: the login is worthless without the secret.
     """
     _validate(sess.profile)
     t = sess.profile.topology
@@ -413,11 +445,11 @@ def render_plan(sess: Session) -> Plan:
         operator["sshuttle"] = _operator_cmd_c(sess, "sshuttle")
         notes.append("sshuttle: sudo here, Python 3 on the anchor.")
 
-
-
+    if sess.key_auth:
+        notes.append(f"Key login only: save this pivot's private key as {key_file(sess)} (mode 0600) first.")
     notes.append(
         f"This pivot dials as {rendezvous_identity(sess.profile, sess)} — that account must exist on "
-        "the rendezvous (an sshim relay container provisions it, an external box needs a pinned user)."
+        "the rendezvous (a core-hosted relay container provisions it, an external box needs a pinned user)."
     )
     return Plan(session=sess, anchor=anchor, operator=operator, notes=tuple(notes))
 
@@ -448,14 +480,16 @@ def rebuild_session(
     ttl_minutes: int,
     ssh_user: str = "",
     ssh_password: str = "",
+    key_auth: bool = False,
+    ssh_private_key: str = "",
 ) -> Session:
     """Rebuild a :class:`Session` from a stored profile-snapshot + the stored identity and ports.
 
     `params` is the JSON snapshot of the minting :class:`Profile` (``Profile`` field names). The
-    identity comes off the session row: ``ssh_user`` as stored, and ``ssh_password`` already UNSEALED by
+    identity comes off the session row: ``ssh_user`` as stored, and the password or key already UNSEALED by
     the caller (:func:`sshim.service.plan_for`) — ``""`` means "the key could not read it", and every
     surface must then say so instead of presenting an empty secret as a real one. The rendered commands
-    never contain the password either way, so the regenerated plan stays byte-identical to the mint one.
+    never contain the secret either way, so the regenerated plan stays byte-identical to the mint one.
     """
     profile = profile_from_params(params)
     return Session(
@@ -465,6 +499,8 @@ def rebuild_session(
         ssh_user=ssh_user,
         ssh_password=ssh_password,
         ttl_minutes=ttl_minutes,
+        key_auth=key_auth,
+        ssh_private_key=ssh_private_key,
     )
 
 
@@ -489,7 +525,7 @@ def profile_params(profile: Profile) -> dict:
 #: (:data:`CREDENTIAL_EPHEMERAL`); the other two are named so this predicate is TOTAL today and a later
 #: slice that introduces a saved password or key has one place it MUST declare itself (an unknown value
 #: raises — never a silent pass).
-CREDENTIAL_EPHEMERAL = "ephemeral"  # one-use random password, shown once — the secure default
+CREDENTIAL_EPHEMERAL = "ephemeral"  # one-use random password or relay key: the secure default
 CREDENTIAL_PASSWORD = "password"    # a reusable password, still valid after this pivot dies
 CREDENTIAL_KEY = "key"              # a saved, non-ephemeral key (needs a file on the borrowed box)
 CREDENTIAL_KINDS = (CREDENTIAL_EPHEMERAL, CREDENTIAL_PASSWORD, CREDENTIAL_KEY)
