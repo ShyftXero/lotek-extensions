@@ -162,7 +162,8 @@ def _events(cfg: WaiterConfig, session_id: uuid.UUID, cursor: int) -> Iterator[s
         if time.monotonic() >= deadline:
             return
         if not batch:
-            yield ": waiting\n\n"  # a write is how the server notices that the browser left
+            # How the server notices that the browser left, and the page that the connection is alive.
+            yield "event: waiting\ndata: {}\n\n"
         time.sleep(STREAM_POLL_SECONDS)
 
 

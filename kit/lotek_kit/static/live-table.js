@@ -118,31 +118,66 @@
       return state.order.filter(function (key) { return state.hidden.indexOf(key) < 0; }).map(column);
     }
 
+    /** What a cell shows: its text, and its link when the row has a same-origin path for it. */
+    function content(item, data) {
+      var value = data[item.key];
+      var href = item.hrefKey ? data[item.hrefKey] : null;
+      return {
+        text: value === null || value === undefined ? "" : String(value),
+        href: typeof href === "string" && /^\/(?![\/\\])/.test(href) ? href : null
+      };
+    }
+
+    function write(cell, want) {
+      var focused = cell.contains(global.document.activeElement);
+      cell.textContent = want.href ? "" : want.text;
+      if (want.href) cell.appendChild(el("a", "", want.text || "Open")).href = want.href;
+      if (!focused) return;
+      if (!want.href) cell.tabIndex = -1; // the host had put something focusable here: stay at this place
+      (cell.firstElementChild || cell).focus({ preventScroll: true });
+    }
+
     function fill(entry) {
       entry.tr.textContent = "";
       visible().forEach(function (item) {
         var cell = entry.tr.insertCell();
-        var value = entry.data[item.key];
-        var text = value === null || value === undefined ? "" : String(value);
-        var href = item.hrefKey ? entry.data[item.hrefKey] : null;
         cell.className = item.nowrap ? "lk-nowrap" : item.wide ? "lk-wide" : "";
-        if (typeof href === "string" && /^\/(?![\/\\])/.test(href)) {
-          cell.appendChild(el("a", "", text || "Open")).href = href;
-        } else {
-          cell.textContent = text;
-        }
+        write(cell, content(item, entry.data));
       });
     }
 
-    /** Put the rows in order and move only those that are out of place, so focus and selection stay. */
+    /** Write only the cells that differ, so the rest of the row keeps its nodes, focus and selection. */
+    function update(entry, data) {
+      visible().forEach(function (item, i) {
+        var was = content(item, entry.data);
+        var want = content(item, data);
+        if (was.text !== want.text || was.href !== want.href) write(entry.tr.cells[i], want);
+      });
+      entry.data = data;
+    }
+
+    /** The place of the row that holds the focus, or else the selection. -1 if none does. */
+    function readersRow(trs) {
+      var selection = global.getSelection();
+      var nodes = [global.document.activeElement, selection.isCollapsed ? null : selection.anchorNode];
+      var at = nodes.map(function (node) {
+        return trs.findIndex(function (tr) { return tr.contains(node); });
+      });
+      return at[0] >= 0 ? at[0] : at[1];
+    }
+
+    /** Put the rows in order. A moved row loses focus and selection, so the others move around the reader's. */
     function draw() {
       var sorted = Array.from(rows.values()).sort(function (a, b) {
         return compare(a.data[state.sort.key], b.data[state.sort.key], state.sort.dir) || a.arrival - b.arrival;
       });
-      sorted.slice(0, shown).forEach(function (entry, i) {
-        if (body.rows[i] !== entry.tr) body.insertBefore(entry.tr, body.rows[i] || null);
-      });
-      while (body.rows.length > Math.min(shown, sorted.length)) body.deleteRow(-1);
+      var trs = sorted.slice(0, shown).map(function (entry) { return entry.tr; });
+      var wanted = new Set(trs);
+      Array.from(body.rows).forEach(function (tr) { if (!wanted.has(tr)) tr.remove(); });
+      var still = readersRow(trs);
+      for (var i = trs.length - 1, next = null; i >= 0; next = trs[i--]) {
+        if (i !== still && (!trs[i].parentNode || trs[i].nextSibling !== next)) body.insertBefore(trs[i], next);
+      }
       count.textContent = sorted.length + (sorted.length === 1 ? " row" : " rows");
       message.hidden = sorted.length > 0;
       more.hidden = sorted.length <= shown;
@@ -229,13 +264,9 @@
     function upsert(incoming) {
       incoming.forEach(function (data) {
         var entry = rows.get(data.id);
-        if (!entry) {
-          entry = { arrival: arrivals++, tr: el("tr") };
-          rows.set(data.id, entry);
-        } else if (JSON.stringify(entry.data) === JSON.stringify(data)) {
-          return; // an unchanged row keeps its nodes, and the reader's selection in them
-        }
-        entry.data = data;
+        if (entry) return update(entry, data);
+        entry = { arrival: arrivals++, tr: el("tr"), data: data };
+        rows.set(data.id, entry);
         fill(entry);
       });
       draw();

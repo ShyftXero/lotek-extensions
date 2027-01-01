@@ -91,6 +91,48 @@ def test_an_update_keeps_the_focus_and_the_row_node(page):
     assert page.evaluate("document.activeElement.getAttribute('href')") == "/c"
 
 
+SELECT = "node => getSelection().selectAllChildren(node)"
+SELECTED = "getSelection().toString()"
+FOCUSED = "document.activeElement.textContent"
+
+
+def test_a_changed_cell_leaves_the_focus_and_the_selection_in_its_row(page):
+    _add(page, _row(1, url="/a"), _row(2, url="/b"))
+    page.focus("tbody tr:nth-child(2) a")
+    page.locator("tbody tr:nth-child(2) a").evaluate(SELECT)
+    _add(page, _row(2, url="/b", name="changed"))
+    assert page.locator("tbody tr").nth(1).inner_text().split() == ["2", "changed"]
+    assert page.evaluate("document.activeElement.getAttribute('href')") == "/b"
+    assert page.evaluate(SELECTED) == "2"
+
+
+def test_a_changed_cell_keeps_the_focus_that_is_in_it(page):
+    _add(page, _row(1, url="/a"))
+    page.focus("tbody a")
+    _add(page, _row(1, url="/other"))
+    assert page.evaluate("document.activeElement.getAttribute('href')") == "/other"
+    # A host may put something focusable into a cell, as lotek does with each time.
+    page.evaluate("document.querySelector('tbody tr').cells[1].innerHTML = '<time tabindex=0>name 1</time>'")
+    page.focus("tbody time")
+    for name in ("later", "later still"):
+        _add(page, _row(1, url="/other", name=name))
+        assert page.evaluate(FOCUSED) == name
+
+
+@pytest.mark.parametrize("reader", [1, 2, 3])
+@pytest.mark.parametrize("moved, to", [(1, 9), (3, 0), (2, 9), (2, 0)])
+def test_a_row_that_changes_its_place_leaves_the_focus_and_the_selection(page, reader, moved, to):
+    _add(page, *[{"id": f"r{n}", "n": n, "name": f"name {n}", "url": f"/{n}"} for n in (1, 2, 3)])
+    link = page.locator(f"tbody a[href='/{reader}']")
+    link.focus()
+    link.locator("xpath=../../td[2]").evaluate(SELECT)
+    _add(page, {"id": f"r{moved}", "n": to, "name": f"name {moved}", "url": f"/{moved}"})
+    numbers = [int(n) for n in page.evaluate(NUMBERS)]
+    assert numbers == sorted(numbers) and to in numbers and len(numbers) == 3
+    assert page.evaluate("document.activeElement.getAttribute('href')") == f"/{reader}"
+    assert page.evaluate(SELECTED) == f"name {reader}"
+
+
 def test_replace_removes_what_is_gone_and_keeps_the_rest(page):
     _add(page, _row(1, url="/a"), _row(2, url="/b"), _row(3, url="/c"))
     page.focus("tbody tr:nth-child(3) a")

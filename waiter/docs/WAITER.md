@@ -72,6 +72,7 @@ public server in its place.
 | `The collector container did not start` | Run `lotek services ensure` on the host and read its error |
 | `this collector belongs to another token` | Another local process claimed the collector, or the file `waiter-collector.token` was lost. Restart the collector container. Its sessions end |
 | `certificate verify failed` | The server's certificate is not valid, or something between lotek and the server intercepts TLS. Waiter sends nothing through such a connection |
+| `This page is not up to date` | Your browser has no contact with lotek. Collection goes on. The page shows what it missed when the contact is back |
 | `/poll: HTTP status 502`, or another status | The interaction server refuses polls. Waiter goes on trying. Nothing new arrives until it recovers |
 
 ## Security

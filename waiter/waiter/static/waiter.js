@@ -74,9 +74,22 @@
     table.message("Nothing received yet.");
 
     function field(name) { return page.querySelector('[data-field="' + name + '"]'); }
+    var said = {};
+    /** Write only what differs: a new text node would end the reader's focus and selection. The host may
+     * have rewritten a time since, so compare with what was said, not with what is shown. */
     function say(name, text) {
-      field(name).textContent = text || "";
-      field(name).hidden = !text;
+      var node = field(name);
+      text = text || "";
+      if ((name in said ? said[name] : node.textContent) !== text) {
+        var focused = node.contains(document.activeElement);
+        node.textContent = text;
+        if (focused) {
+          node.tabIndex = -1;
+          node.focus({ preventScroll: true });
+        }
+      }
+      said[name] = text;
+      node.hidden = !text;
     }
 
     function show(status) {
@@ -107,7 +120,20 @@
 
     var problem = document.getElementById("wt-live-error");
     var stream = new EventSource(page.dataset.stream);
-    stream.addEventListener("open", function () { problem.hidden = true; });
+    var silence;
+    /** The server says something every second, and a reconnect takes two. Ten without a word are a lost
+     * connection, which the browser may not notice for minutes. */
+    function heard() {
+      problem.hidden = true;
+      clearTimeout(silence);
+      silence = setTimeout(function () {
+        problem.textContent = "This page is not up to date. There is no contact with lotek, so new interactions "
+          + "may be missing here. The page goes on when the contact is back.";
+        problem.hidden = false;
+      }, 10000);
+    }
+    heard();
+    ["open", "waiting", "status", "interactions"].forEach(function (name) { stream.addEventListener(name, heard); });
     stream.addEventListener("status", function (event) { show(JSON.parse(event.data)); });
     stream.addEventListener("interactions", function (event) {
       var rows = JSON.parse(event.data);
@@ -116,11 +142,13 @@
     });
     stream.addEventListener("end", function () {
       stream.close();
+      clearTimeout(silence);
       table.message("This session received nothing.");
     });
     stream.addEventListener("error", function () {
-      // The server ends a stream every minute and the browser reconnects at once. Only CLOSED is a failure.
+      // The server ends a stream every minute and the browser reconnects by itself. Only CLOSED is final.
       if (stream.readyState !== EventSource.CLOSED) return;
+      clearTimeout(silence);
       problem.textContent = "Live updates stopped. Collection goes on. Reload the page to see new interactions.";
       problem.hidden = false;
     });

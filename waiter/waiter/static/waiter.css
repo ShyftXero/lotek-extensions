@@ -21,7 +21,8 @@
 .wt-page .wt-danger { color: var(--danger); border-color: var(--danger); }
 .wt-address { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .wt-address code { font-size: 16px; overflow-wrap: anywhere; }
-.wt-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px 20px; margin: 16px 0; }
+/* 240px: the longest time that the host writes, such as 2027-12-28 20:48:28 UTC+12:45, stays on one line. */
+.wt-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 12px 20px; margin: 16px 0; }
 .wt-facts dt { color: var(--muted); font-size: 12px; }
 .wt-facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .wt-alert, .wt-warn { margin: 10px 0; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 4px;
