@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from bugreport.render_html import body_to_doc, render_body, text_to_doc
 
 
@@ -57,17 +59,42 @@ def test_link_scheme_is_enforced():
     assert ">evil<" in html or "evil" in html  # ...but the text is kept
 
 
-def test_images_only_from_artifacts_or_same_origin():
-    doc = {"type": "doc", "content": [
-        {"type": "paragraph", "content": [{"type": "inlineImage", "attrs": {"artifactId": "abc", "alt": "shot"}}]},
-        {"type": "paragraph", "content": [{"type": "image", "attrs": {"src": "https://evil.example/track.gif"}}]},
-        {"type": "paragraph", "content": [{"type": "image", "attrs": {"src": "//evil.example/track.gif"}}]},
-        {"type": "paragraph", "content": [{"type": "image", "attrs": {"src": "/bugreport/api/artifacts/z/raw"}}]},
-    ]}
-    html = str(render_body(doc, artifact_url=_art))
-    assert 'src="/bugreport/api/artifacts/abc/raw"' in html  # inline image -> our artifact url
-    assert "evil.example" not in html                        # external AND protocol-relative dropped
-    assert 'src="/bugreport/api/artifacts/z/raw"' in html    # same-origin relative image kept
+AID = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+
+
+def _inline(node):
+    return {"type": "doc", "content": [{"type": "paragraph", "content": [node]}]}
+
+
+def test_inline_image_resolves_to_the_reports_own_artifact():
+    node = {"type": "inlineImage", "attrs": {"artifactId": AID, "alt": "shot"}}
+    html = str(render_body(_inline(node), _art))
+    assert html == f'<p><img class="br-inline-image" src="/bugreport/api/artifacts/{AID}/raw" alt="shot"></p>'
+
+
+@pytest.mark.parametrize("src", [
+    "/admin/some-get-endpoint?x=1",
+    f"/bugreport/api/artifacts/{AID}/raw",  # no exception for a path that only looks like ours
+    "https://evil.example/track.gif",
+    "//evil.example/track.gif",
+    "",
+])
+def test_image_src_from_the_body_is_never_fetched(src):
+    html = str(render_body(_inline({"type": "image", "attrs": {"src": src, "alt": "a <b> shot"}}), _art))
+    assert html == "<p>[image: a &lt;b&gt; shot]</p>"
+
+
+def test_image_without_alt_or_attrs_is_a_plain_placeholder():
+    assert str(render_body(_inline({"type": "image"}), _art)) == "<p>[image]</p>"
+
+
+@pytest.mark.parametrize("aid", [
+    "../../../../admin/go?x=1#", f"{AID}/../../../x", "abc", "", None, 7, {"a": 1},
+])
+def test_inline_image_with_a_non_uuid_artifact_id_is_dropped(aid):
+    # url_for does not escape the id, and a browser resolves `..`, so this would reach any GET endpoint.
+    html = str(render_body(_inline({"type": "inlineImage", "attrs": {"artifactId": aid}}), _art))
+    assert html == "<p></p>"
 
 
 def test_deeply_nested_document_is_bounded_not_a_stack_overflow():
