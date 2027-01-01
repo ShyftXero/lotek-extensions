@@ -1,8 +1,8 @@
 # bugreport — bug report capture
 
-A text-only place for **users and agents** to file "here is an aspect of a bug". It captures reports; it
-does not forward them to GitHub, Jira, email or anywhere else. Tracks
-[ShyftXero/lotek-extensions#112](https://github.com/ShyftXero/lotek-extensions/issues/112).
+A place for **users and agents** to file "here is an aspect of a bug". Saved reports can carry
+attachments. It captures reports; it does not forward them to GitHub, Jira, email or anywhere else.
+Tracks [ShyftXero/lotek-extensions#112](https://github.com/ShyftXero/lotek-extensions/issues/112).
 
 Mounts into lotek at `/bugreport` (or into any Flask app via `bugreport.register`).
 
@@ -25,8 +25,9 @@ and telling them is the whole point of the issue. The reporter sees *"An admin m
 
 ## Surfaces
 
-* **`GET /bugreport/`** — the page. Plain HTML forms, no JavaScript: your reports (with any admin
-  response) and, for an admin, everyone's with a status/note form per row.
+* **`GET /bugreport/`** — the page: your reports (with any admin response) and, for an admin,
+  everyone's with a status/note form per row. The browser editor supports rich text; a plain-text
+  form still works without JavaScript.
 * **`/bugreport/machine/*`** — the PAT/Bearer machine API, which is how an **agent** files a report:
 
   | route | scope | who |
@@ -42,22 +43,25 @@ body runs to 20 KB, so an uncapped admin list is a lever any authenticated user 
 
 ## Data
 
-One table, `bugreport_reports`. UUIDv7 PK; `reporter_id` is a **`sqlalchemy.Uuid` soft reference** to a
-core `User` (never `Integer`/`String` — INV-INTEGRITY-03), with no FK, because the core table is unknown
-until mount time. `reporter_name` is denormalised so a report stays attributable after the account is
-gone. Schema is `create_all` + an additive ADD-COLUMN pass, as in `cream`/`registrar`/`vector`.
+Two tables, `bugreport_reports` and `bugreport_attachments`. Attachment rows hold metadata only; the
+file bytes live in the host object store (see the guide's *Attaching files*). UUIDv7 PK; `reporter_id`
+is a **`sqlalchemy.Uuid` soft reference** to a core `User` (never `Integer`/`String` — INV-INTEGRITY-03),
+with no FK, because the core table is unknown until mount time. `reporter_name` is denormalised so a
+report stays attributable after the account is gone. Schema is `create_all` + an additive ADD-COLUMN
+pass, as in `cream`/`registrar`/`vector`.
 
 **No Alembic tree, deliberately** — but note the repo has both conventions: `scribble` owns a real one
-here (`scribble/alembic.ini`, four revisions), the other three do not. A single table whose first schema
-version is its creation has nothing to migrate. **When it needs a non-additive change — a rename, a drop,
+here (`scribble/alembic.ini`, 31 revisions), the other three do not. A table whose first schema version
+is its creation has nothing to migrate. **When it needs a non-additive change — a rename, a drop,
 a retype — it owes an Alembic tree**, because the additive pass cannot do those; copy scribble's setup
 then rather than extending `create_all`.
 
 ## Deliberately not built
 
-No outward filing, attachments, comment threads, severity/priority/labels, assignment, search,
-pagination, notifications or unread badges, and no admin hard-purge. None is named in #112; see the PR
-for when each would be worth adding.
+No outward filing, comment threads, severity/priority/labels, assignment, search, pagination,
+notifications or unread badges, and no admin hard-purge. None is named in #112; see the PR for when
+each would be worth adding. Attachments **are** built — see
+[*Attaching files*](docs/BUGREPORT.md#attaching-files) in the guide.
 
 ## Develop
 
