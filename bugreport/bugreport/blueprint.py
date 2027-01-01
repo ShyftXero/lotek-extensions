@@ -13,6 +13,7 @@ import logging
 import uuid
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, url_for
+from werkzeug.exceptions import HTTPException
 
 from bugreport._version import __version__
 from bugreport.deps import (
@@ -28,7 +29,7 @@ from bugreport.deps import (
     share_ttl_days,
 )
 from bugreport.downloads import send_attachment
-from bugreport.models import MAX_BODY, MAX_TITLE, ReportStatus
+from bugreport.models import MAX_ATTACHMENTS_PER_REPORT, MAX_BODY, MAX_TITLE, ReportStatus
 from bugreport.render_html import body_to_doc, render_body
 from bugreport.service import (
     LIST_LIMIT,
@@ -51,7 +52,7 @@ from bugreport.service import visible_reports as _visible_reports
 
 _log = logging.getLogger(__name__)
 
-bp = Blueprint("bugreport", __name__, template_folder="templates")
+bp = Blueprint("bugreport", __name__, template_folder="templates", static_folder="static")
 
 
 def _editor_api_base(report_id) -> str:
@@ -81,11 +82,31 @@ def _inject_base():
         "bugreport_max_title": MAX_TITLE,
         "bugreport_max_body": MAX_BODY,
         "bugreport_list_limit": LIST_LIMIT,
+        "bugreport_max_attachment_bytes": max_attachment_bytes(),
+        "bugreport_max_attachments": MAX_ATTACHMENTS_PER_REPORT,
         # Kit reporting-editor wiring for the templates.
         "bugreport_render_body": _render_report_body,
         "bugreport_body_doc": body_to_doc,
         "bugreport_editor_api_base": _editor_api_base,
     }
+
+
+_FORM_ERRORS = {
+    "invalid": "Check the title and body limits. Your draft is unchanged.",
+    "no_file": "Select a file to attach.",
+    "upload": "File exceeds the upload size or attachment count limit. Your draft is unchanged.",
+}
+
+
+def _wants_json():
+    return request.accept_mimetypes.best == "application/json"
+
+
+@bp.errorhandler(HTTPException)
+def _http_error(exc):
+    if _wants_json() or request.endpoint == "bugreport.upload_artifact":
+        return jsonify(error=exc.description), exc.code
+    return exc
 
 
 def _require_write():
@@ -99,7 +120,12 @@ def _back(*, notice: str | None = None, error: str | None = None):
     `?error=<anything>` link can't reflect attacker-chosen text into the page's banner chrome. `url_for`
     drops a None arg (a plain success carries no query string). Validation failures (`Invalid`) land here
     as an error code; an authorization refusal (`Denied`) stays a hard 403, never a banner."""
-    return redirect(url_for("bugreport.index", notice=notice, error=error))
+    location = url_for("bugreport.index", notice=notice, error=error)
+    if _wants_json():
+        if error:
+            return jsonify(error=_FORM_ERRORS[error]), 400
+        return jsonify(ok=True, location=location)
+    return redirect(location)
 
 
 def _load_or_404(db, report_id: uuid.UUID):
@@ -114,6 +140,10 @@ def _load_or_404(db, report_id: uuid.UUID):
 @bp.get("/")
 def index():
     """Your reports; plus, for an admin, everyone's."""
+    return _render_index()
+
+
+def _render_index(*, draft=None, form_error=None):
     actor_id, is_admin = current_actor_id(), current_actor_is_admin()
     standalone = is_standalone()
     with get_config().session_factory() as db:
@@ -126,7 +156,22 @@ def index():
         )
         show_all = is_admin and not standalone
         every = _visible_reports(db, actor_id=actor_id, is_admin=True) if show_all else []
-        return render_template("bugreport/list.html", mine=mine, every=every, standalone=standalone)
+        return render_template(
+            "bugreport/list.html", mine=mine, every=every, standalone=standalone,
+            draft=draft or {}, form_error=form_error,
+        )
+
+
+def _invalid_form(report_id=None):
+    if _wants_json():
+        return _back(error="invalid")
+    # Render the rejected values in this response. Do not store draft text in cookies or query strings.
+    draft = {
+        "report_id": str(report_id) if report_id else "",
+        "title": request.form.get("title", ""),
+        "body": request.form.get("body", ""),
+    }
+    return _render_index(draft=draft, form_error=_FORM_ERRORS["invalid"]), 400
 
 
 @bp.post("/")
@@ -145,12 +190,12 @@ def file_report():
         except Denied as exc:
             abort(403, str(exc))
         except Invalid:
-            return _back(error="invalid")
+            return _invalid_form()
         except ValueError:
             # Not ours: a uuid/int parse, SQLAlchemy, the JSON decoder. The message describes
             # internals, so it is logged and never rendered (CodeQL: information exposure).
             _log.warning("bugreport: unexpected ValueError on %s", request.path, exc_info=True)
-            return _back(error="invalid")
+            return _invalid_form()
     return _back(notice="filed")
 
 
@@ -172,12 +217,12 @@ def update(report_id: uuid.UUID):
         except Denied as exc:
             abort(403, str(exc))
         except Invalid:
-            return _back(error="invalid")
+            return _invalid_form(report_id)
         except ValueError:
             # Not ours: a uuid/int parse, SQLAlchemy, the JSON decoder. The message describes
             # internals, so it is logged and never rendered (CodeQL: information exposure).
             _log.warning("bugreport: unexpected ValueError on %s", request.path, exc_info=True)
-            return _back(error="invalid")
+            return _invalid_form(report_id)
     return _back(notice="updated")
 
 
@@ -233,21 +278,35 @@ def _blobs_or_503():
     return blobs
 
 
+def _upload_id():
+    raw = request.form.get("upload_id")
+    if not raw:
+        return None
+    try:
+        value = uuid.UUID(raw)
+    except ValueError:
+        abort(400, "invalid upload identifier")
+    if value.version != 7:
+        abort(400, "invalid upload identifier")
+    return value
+
+
 @bp.post("/<uuid:report_id>/attachments")
 def upload_attachment(report_id: uuid.UUID):
     """Attach a file to a report the caller may see."""
     _require_write()
-    blobs = _blobs_or_503()
-    upload = request.files.get("file")
-    if upload is None or not upload.filename:
-        return _back(error="no_file")
     with get_config().session_factory() as db:
+        _load_or_404(db, report_id)
+        blobs = _blobs_or_503()
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            return _back(error="no_file")
         try:
             attach(
                 db, blobs, report_id,
                 actor_id=current_actor_id(), is_admin=current_actor_is_admin(),
                 filename=upload.filename, claimed_type=upload.mimetype, stream=upload.stream,
-                max_bytes=max_attachment_bytes(),
+                max_bytes=max_attachment_bytes(), attachment_id=_upload_id(),
             )
         except Denied as exc:
             abort(403, str(exc))
@@ -298,17 +357,18 @@ def download_attachment(attachment_id: uuid.UUID):
 def upload_artifact(report_id: uuid.UUID):
     """The editor's inline-image sink: attach the pasted file to the report and return {id, url}."""
     _require_write()
-    blobs = _blobs_or_503()
-    upload = request.files.get("file")
-    if upload is None or not upload.filename:
-        abort(400, "no file")
     with get_config().session_factory() as db:
+        _load_or_404(db, report_id)
+        blobs = _blobs_or_503()
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            abort(400, "Select a PNG, JPEG, GIF, or WebP image.")
         try:
             row = attach(
                 db, blobs, report_id,
                 actor_id=current_actor_id(), is_admin=current_actor_is_admin(),
                 filename=upload.filename, claimed_type=upload.mimetype, stream=upload.stream,
-                max_bytes=max_attachment_bytes(),
+                max_bytes=max_attachment_bytes(), inline_only=True, attachment_id=_upload_id(),
             )
         except Denied as exc:
             abort(403, str(exc))

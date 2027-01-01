@@ -115,3 +115,16 @@ def test_intro_phase_n_zero_preserved():
     })
     intro = next(p for p in m["phases"] if p.get("intro"))
     assert intro["n"] == 0
+
+
+def test_dataflow_mode_roundtrip_and_unknown_default():
+    model = {"meta": {"diagramType": "dataflow"}, "zones": [{"id": "source"}],
+             "nodes": [{"id": "a", "zone": "source"}],
+             "edges": [{"id": "flow", "from": "a", "to": "a", "label": "events", "at": 7}]}
+    doc = normalize(model)
+    assert doc["meta"]["mode"] == "dataflow"
+    assert "diagramType" not in doc["meta"]
+    assert normalize(doc) == doc
+    assert doc["edges"][0]["at"] == 7  # rendering must not erase authored timing
+    for value in (None, "attackpath", "unknown", {}, []):
+        assert "diagramType" not in normalize({"meta": {"diagramType": value}})["meta"]

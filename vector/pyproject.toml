@@ -5,6 +5,7 @@ description = "Attack-path visualization: author interactive kill-chain diagrams
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "lotek-kit",
     "flask>=3.0.0",
     "flask-wtf>=1.2.0",
     "sqlalchemy>=2.0.0",
@@ -51,6 +52,9 @@ packages = ["vector"]
 # installed package (importlib.resources.files("vector").joinpath("docs/VECTOR.md")). Source lives at the
 # project root docs/; force-include copies it under the package dir without moving/duplicating the source.
 "docs/VECTOR.md" = "vector/docs/VECTOR.md"
+
+[tool.uv.sources]
+lotek-kit = { path = "../kit" }
 
 [tool.uv]
 package = true

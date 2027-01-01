@@ -42,9 +42,15 @@ from vector.deps import (
 )
 from vector.models import Diagram
 from vector.render import render_deliverable
-from vector.schema import normalize
+from vector.schema import DiagramConflictError, normalize
 
 machine_bp = Blueprint("vector_machine", __name__)
+
+
+@machine_bp.errorhandler(DiagramConflictError)
+def conflicting_document(error):
+    return {"error": "conflicting_document", "detail": str(error)}, 400
+
 machine_bp.before_request(host.authenticate)
 
 _NAME_CAP = 200

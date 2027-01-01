@@ -233,8 +233,11 @@ def _render_html(ctx: ReportContext, opts: ExportOptions) -> bytes:
 
 def _render_docx(ctx: ReportContext, opts: ExportOptions) -> bytes:
     from scribble.reporting.render_docx import render_report_docx
+    from scribble.reporting.theme_registry import resolve_theme
 
-    return render_report_docx(ctx, artifact_bytes=opts.artifact_bytes)
+    theme = opts.resolved_theme or resolve_theme(opts.theme, override_lookup=opts.override_lookup)
+    return render_report_docx(ctx, artifact_bytes=opts.artifact_bytes, theme=theme,
+                              layout=opts.layout, template=opts.template)
 
 
 def _render_csv(ctx: ReportContext, opts: ExportOptions) -> bytes:
