@@ -12,7 +12,7 @@ impact = """
 """
 
 replication = """
-<ul><li>Fingerprint the filtering layer: <code>wafw00f {{TARGET_URL}}</code>, and compare a benign request against a request carrying a known-malicious pattern (e.g. a reflected <code>&lt;script&gt;</code> or a <code>' OR 1=1--</code> parameter) to confirm one is blocked, challenged, or answered differently.</li><li>Corroborate with passive signals: a vendor-specific block/challenge page, interstitial CAPTCHA or JavaScript challenge, edge headers (<code>Server</code>, <code>cf-ray</code>, <code>x-amz-cf-*</code>, <code>x-sucuri-*</code>), and HTTP 403/406/429/503 responses returned only for attack-shaped input while normal browsing succeeds.</li></ul>
+<ul><li>Fingerprint the filtering layer: run <code>wafw00f</code> against each affected URL, and compare a benign request against a request carrying a known-malicious pattern (e.g. a reflected <code>&lt;script&gt;</code> or a <code>' OR 1=1--</code> parameter) to confirm one is blocked, challenged, or answered differently.</li><li>Corroborate with passive signals: a vendor-specific block/challenge page, interstitial CAPTCHA or JavaScript challenge, edge headers (<code>Server</code>, <code>cf-ray</code>, <code>x-amz-cf-*</code>, <code>x-sucuri-*</code>), and HTTP 403/406/429/503 responses returned only for attack-shaped input while normal browsing succeeds.</li></ul>
 <p>Observed at: {{AFFECTED}}</p>
 """
 

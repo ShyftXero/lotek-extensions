@@ -11,6 +11,7 @@ warning; re-running is idempotent across "restarts" (no duplicate rows).
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 import pytest
@@ -19,6 +20,8 @@ from sqlalchemy import select
 import scribble.models as fm
 from scribble import promote
 from scribble.enums import Severity
+from scribble.reporting import build_report_context
+from scribble.reporting.render_html import render_report_html
 from scribble.seed.loader import seed_vuln_map
 from tests.conftest import FakeFindingDTO
 
@@ -70,10 +73,11 @@ def test_seed_maps_every_shipped_entry_to_a_real_active_template(session_factory
         )
 
 
-def _nuclei_dto(template_id: str, name: str, tags: list[str], description: str) -> FakeFindingDTO:
+def _nuclei_dto(
+    template_id: str, name: str, tags: list[str], description: str, host: str = "app.example.test"
+) -> FakeFindingDTO:
     """A finding as lotek's nuclei parser emits it: source `nuclei`, title `name [template-id]`, and
     dedupe_key `nuclei:<template-id>:<host>:<matched-at>`."""
-    host = "app.example.test"
     return FakeFindingDTO(
         id=uuid.uuid7(),
         title=f"{name} [{template_id}]",
@@ -107,6 +111,37 @@ def test_waf_detect_finding_auto_adopts_the_informational_writeup(session_factor
     )
     assert len(blob) > 500
     assert "defense-in-depth" in blob.lower()
+
+
+@pytest.mark.parametrize("hosts", [["a.example.test"], ["a.example.test", "b.example.test"]])
+def test_waf_writeup_promoted_as_a_job_keeps_the_count_text_out_of_commands(session_factory, hosts):
+    """Whole-job promotion makes a parent, where `{{TARGET_URL}}` and `{{AFFECTED}}` become count text
+    (`2 hosts (see Affected Assets below)`). That reads well in a sentence, never inside a command."""
+    dtos = [
+        _nuclei_dto("waf-detect", "waf detection", ["waf"], "A WAF was detected.", host=host)
+        for host in hosts
+    ]
+    anchor = uuid.uuid7()
+    with session_factory() as db:
+        client = fm.Client(name="Acme Co")
+        db.add(client)
+        db.flush()
+        board = fm.ReportBoard(name="E", client_id=client.id, core_engagement_id=anchor)
+        db.add(board)
+        db.flush()
+        result = promote.promote_job(
+            db, engagement=board, findings=dtos, actor_username="op", job_engagement_id=anchor
+        )
+        assert result["parents"] == 1
+        db.commit()
+        board_id = board.id
+    with session_factory() as db:
+        html = render_report_html(build_report_context(db.get(fm.ReportBoard, board_id)))
+
+    assert "see Affected Assets below" in html, "the parent's prose carries the count text"
+    commands = re.findall(r"<code[^>]*>(.*?)</code>", html, re.DOTALL)
+    assert any("wafw00f" in c for c in commands), "the write-up was rendered"
+    assert [c for c in commands if "see Affected Assets" in c] == []
 
 
 def test_other_nuclei_finding_does_not_adopt_the_waf_writeup(session_factory):
