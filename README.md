@@ -5,7 +5,7 @@ top of the [lotek](https://github.com/ShyftXero/lotek-core) framework. One repo,
 
 | Extension | `/prefix` | What |
 |---|---|---|
-| **booking** | `/booking` | Date-range engagement bookings + per-operator capacity heatmap (staff only; mounts once lotek pins it) |
+| **booking** | `/booking` | Date-range engagement bookings in a month calendar, with the load per operator and day (staff only; mounts once lotek pins it) |
 | **cream** | `/cream` | Client quoting + invoicing (SOW/quotes + invoices; no payment processing) |
 | **registrar** | `/registrar` | Offensive-infra inventory + control (servers/domains/DNS, provider-agnostic) |
 | **scribble** | `/scribble` | Pentest reporting + the vuln-enrichment proposal seam |

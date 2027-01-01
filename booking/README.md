@@ -1,6 +1,6 @@
 # booking
 
-Date-range engagement bookings for lotek, with a load heatmap against each operator's own capacity. A staff
+Date-range engagement bookings for lotek, with a month calendar that shows the load against each operator's own capacity. A staff
 tool. `docs/BOOKING.md` is the operator doc.
 
 - `booking/service.py` holds the rules: validation, who may handle a booking, the status machine and the one

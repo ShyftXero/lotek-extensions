@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -67,3 +67,37 @@ def test_overload_names_the_days_the_first_and_the_peak():
     rows = [new, _booking(op, "2030-03-12", "2030-03-20"), _booking(op, "2030-03-13", "2030-03-13"),
             _booking(_op(1), "2030-03-10", "2030-03-14")]
     assert service.overload(new, rows) == service.Overload(days=3, first=D("2030-03-12"), peak=3)
+
+
+def _lanes(rows, first="2030-03-10"):
+    """A week's bars as (client, column, span, starts, ends), lane by lane."""
+    week = [D(first) + timedelta(days=i) for i in range(7)]
+    days = service.week_bars(week, rows)
+    assert len(days) == 7 and len({len(slots) for slots in days}) == 1
+    return [[(bar.booking.client_name, column, bar.span, bar.starts, bar.ends)
+             for column, bar in enumerate(lane) if bar] for lane in zip(*days, strict=True)]
+
+
+def _named(name, start, end):
+    row = _booking(_op(), start, end)
+    row.client_name = name
+    return row
+
+
+def test_a_bar_is_cut_at_the_edges_of_the_week():
+    long = _named("long", "2030-03-08", "2030-03-20")
+    assert _lanes([long]) == [[("long", 0, 7, False, False)]]
+    assert _lanes([long], "2030-03-03") == [[("long", 5, 2, True, False)]]
+    assert _lanes([long], "2030-03-17") == [[("long", 0, 4, False, True)]]
+    assert _lanes([long], "2030-03-24") == []
+
+
+def test_bars_share_a_lane_only_when_no_day_overlaps():
+    rows = [_named("a", "2030-03-10", "2030-03-12"), _named("b", "2030-03-12", "2030-03-13"),
+            _named("c", "2030-03-13", "2030-03-16")]
+    assert _lanes(rows) == [[("a", 0, 3, True, True), ("c", 3, 4, True, True)], [("b", 2, 2, True, True)]]
+
+
+def test_the_longer_of_two_bars_that_start_together_is_on_top():
+    rows = [_named("short", "2030-03-10", "2030-03-10"), _named("long", "2030-03-10", "2030-03-14")]
+    assert [lane[0][0] for lane in _lanes(rows)] == ["long", "short"]

@@ -13,12 +13,27 @@ import booking
 from booking.models import Booking, Operator
 
 
-def _cells(html: str) -> list[tuple[str, str]]:
-    return re.findall(r'<td class="(green|yellow|red|gray)"[^>]*>([^<]+)</td>', html)
+def _days(html: str) -> dict[str, str]:
+    """The calendar's cells by day."""
+    html = html.split('<table class="cal">')[1].split("</table>")[0]
+    return dict(re.findall(r'<td[^>]*><time datetime="([^"]+)"(.*?)</td>', html, re.S))
+
+
+def _loads(html: str) -> dict[str, list[tuple[str, str]]]:
+    """Per day, the color and the text of each load in the calendar."""
+    load = re.compile(r'<div class="load"[^>]*>(?:<span>([^<]+)</span> )?<b class="(\w+)">([^<]+)</b></div>')
+    return {day: [(color, f"{name} {number}".strip()) for name, color, number in load.findall(cell)]
+            for day, cell in _days(html).items()}
+
+
+def _bars(html: str) -> list[tuple[str, str, str]]:
+    """Each bar in the calendar: the day it starts in, its classes and its text."""
+    return [(day, classes, text) for day, cell in _days(html).items()
+            for classes, text in re.findall(r'<a class="([^"]+)"[^>]*>([^<]+)</a>', cell)]
 
 
 def _flying(html: str) -> str:
-    return html.split("In flight today")[1].split("Load per day")[0]
+    return html.split("In flight today")[1].split('id="calendar"')[0]
 
 
 # ── the board ─────────────────────────────────────────────────────────────────
@@ -30,20 +45,86 @@ def test_an_empty_board_points_an_admin_to_the_roster(host):
     assert "An admin has to add operators" in html and "/booking/operators" not in html
 
 
-def test_the_heatmap_shows_color_and_number_for_each_of_28_days(host):
+def test_the_calendar_shows_whole_weeks_of_the_month(host):
+    host.operator()
+    html = host.page()
+    days = list(_days(html))
+    assert (days[0], days[-1], len(days)) == ("2030-02-24", "2030-04-06", 42)
+    assert "March 2030" in html and html.count('aria-current="date"') == 1
+    assert list(_days(host.page("/booking/?from=2030-06-30")))[0] == "2030-05-26"
+
+
+def test_earlier_and_later_move_by_a_month_and_keep_the_operator(host):
+    op = host.operator()
+    html = host.page(f"/booking/?from=2030-01-31&operator={op.id}")
+    for day in ("2029-12-31", "2030-02-01"):
+        assert f"from={day}&amp;operator={op.id}#calendar" in html
+
+
+def test_one_operators_calendar_shows_color_and_number_on_each_day(host):
     op = host.operator(capacity=2)
+    other = host.operator("Zoe")
     host.book(op, "2030-03-16", "2030-03-17")
     host.book(op, "2030-03-17", "2030-03-18")
-    cells = _cells(host.page())
-    assert len(cells) == 28
+    host.book(other, "2030-03-16", "2030-03-16", client_name="Elsewhere")
+    html = host.page(f"/booking/?operator={op.id}")
+    loads = _loads(html)
+    assert len(loads) == 42 and all(len(day) == 1 for day in loads.values())
     free, half, full = ("green", "0/2"), ("yellow", "1/2"), ("red", "2/2")
-    assert cells[:5] == [free, half, full, half, free]
+    assert [loads[f"2030-03-{d}"][0] for d in range(15, 20)] == [free, half, full, half, free]
+    assert "Elsewhere" not in str(_bars(html))
+
+
+def test_the_calendar_of_all_operators_names_who_is_loaded(host):
+    ana, zoe = host.operator("Ana", 1), host.operator("Zoe", 4)
+    host.book(ana, "2030-03-16", "2030-03-16")
+    host.book(zoe, "2030-03-16", "2030-03-17")
+    for path in ("/booking/", "/booking/?operator=nonsense", f"/booking/?operator={uuid.uuid7()}"):
+        loads = _loads(host.page(path))
+        assert loads["2030-03-16"] == [("red", "Ana 1/1"), ("green", "Zoe 1/4")]
+        assert loads["2030-03-17"] == [("green", "Zoe 1/4")] and loads["2030-03-18"] == []
+
+
+def test_a_booking_is_one_bar_per_week_that_leads_to_its_entry(host):
+    op = host.operator()
+    host.book(op, "2030-03-14", "2030-03-25", client_name="Flying")
+    host.book(op, "2030-03-20", "2030-03-20", "requested", client_name="Asked")
+    html = host.page()
+    assert [(day, text) for day, _, text in _bars(html)] == [
+        ("2030-03-14", "Flying, Ana"), ("2030-03-17", "Flying, Ana"), ("2030-03-20", "Asked, Ana"),
+        ("2030-03-24", "Flying, Ana")]
+    spans = [next(c for c in classes.split() if re.fullmatch(r"s\d", c)) for _, classes, _ in _bars(html)]
+    assert spans == ["s3", "s7", "s1", "s2"]
+    assert ["requested" in classes for _, classes, _ in _bars(html)] == [False, False, True, False]
+    for row in host.bookings():
+        assert f'href="#b-{row.id}"' in html and html.count(f'id="b-{row.id}"') == 1
+
+
+def test_the_lines_between_days_take_no_width_from_a_bar(host):
+    """A bar is n times its first cell. Side borders on cells make it miss its end and the box scroll."""
+    css = host.page().split("<style>")[2].split("</style>")[0]
+    cells = re.findall(r"\.cal (?:th|td|:is\(th,td\))[^{]*\{([^}]*)\}", css)
+    assert cells and not re.search(r"border-(left|right|inline)", " ".join(cells))
+    assert "--w:calc(var(--n)*100%)" in css
+
+
+def test_what_a_link_jumps_to_stays_clear_of_the_hosts_fixed_top_bar(host):
+    """The host's bar is up to 61 pixels high, and a target's outline takes 6. It hid month and client."""
+    op = host.operator()
+    host.book(op, "2030-03-14", "2030-03-16")
+    host.book(op, "2030-03-20", "2030-03-20", "requested")
+    html = host.page()
+    targets = set(re.findall(r'href="[^"]*#([^"]+)"', html))
+    assert targets == {"calendar"} | {f"b-{row.id}" for row in host.bookings()}
+    assert all(f'id="{target}"' in html for target in targets)
+    margin = re.search(r"\.bk \[id\]\{scroll-margin-top:(\d+)px\}", html)
+    assert margin and int(margin[1]) >= 67
 
 
 def test_an_inactive_operator_is_gray_and_cannot_be_picked(host):
     op = host.operator(active=False)
-    html = host.page()
-    assert set(_cells(html)) == {("gray", "off")}
+    html = host.page(f"/booking/?operator={op.id}")
+    assert {load for day in _loads(html).values() for load in day} == {("gray", "off")}
     assert f'<option value="{op.id}"' not in html
     assert host.book(op, "2030-03-16", "2030-03-17").status_code == 400
     assert host.bookings() == []
@@ -302,7 +383,8 @@ def test_other_operators_see_the_load_but_no_client_and_no_button(host):
         html = host.page(path)
         assert "Secret" not in html and "/status" not in html
         assert "1 of 2" in _flying(html) and "1 not shown to you" in _flying(html)
-        assert _cells(html)[:2] == [("yellow", "1/2")] * 2
+        assert _loads(html)["2030-03-15"] == _loads(html)["2030-03-16"] == [("yellow", "Ana 1/2")]
+        assert _bars(html) == []
 
 
 @pytest.mark.parametrize("target", sorted(ALL))

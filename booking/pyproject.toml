@@ -1,7 +1,7 @@
 [project]
 name = "booking"
 version = "0.1.0.dev0"
-description = "Booking: date-range engagement bookings for lotek, with a per-operator capacity heatmap."
+description = "Booking: date-range engagement bookings for lotek, with a calendar of the load per operator."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

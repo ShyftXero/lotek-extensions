@@ -23,6 +23,16 @@ whole days. There are no meeting times.
 
 The link is the ID and not the username, because a username can be given to somebody else later.
 
+## The calendar
+
+- The calendar shows one month in whole weeks, Sunday first. **Earlier** and **Later** move by a month.
+- A bar is a booking, from its first to its last day. A dashed bar is only requested. Select a bar to go to its
+  entry, where the buttons are.
+- You see bars only for the bookings you can handle. The numbers count all confirmed bookings.
+- With all operators shown, a day names only the operators who have a load. Pick one operator to see his number
+  on every day.
+- Closed bookings (declined, cancelled, completed) are not in the calendar.
+
 ## How load is counted
 
 - The load of a day is the number of **confirmed** bookings that cover it. The first and the last day count.
@@ -35,7 +45,7 @@ The link is the ID and not the username, because a username can be given to some
 | red | full or over |
 | gray | the operator is not bookable |
 
-Every cell also shows the numbers, for example `1/2`.
+The numbers are always next to the color, for example `1/2`.
 
 Capacity warns and never blocks. A request that would overload the operator says so before you confirm it. A
 booking that overloads him says so after you save it.

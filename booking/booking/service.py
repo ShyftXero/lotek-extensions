@@ -5,8 +5,9 @@ Load on a day = the operator's CONFIRMED bookings that cover it. Every view read
 
 from __future__ import annotations
 
+import calendar
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -61,7 +62,7 @@ def load(bookings: Iterable[Booking], operator_id: uuid.UUID, day: date) -> int:
 
 
 def level(operator: Operator, count: int) -> str:
-    """The heatmap color: yellow from half the capacity, red from all of it, gray when inactive."""
+    """The color of a load: yellow from half the capacity, red from all of it, gray when inactive."""
     if not operator.active:
         return "gray"
     if count >= operator.capacity:
@@ -92,6 +93,44 @@ def overload(booking: Booking, bookings: Iterable[Booking]) -> Overload | None:
     if not over:
         return None
     return Overload(days=len(over), first=over[0][0], peak=max(count for _, count in over))
+
+
+# ── the month calendar ────────────────────────────────────────────────────────
+
+def month_weeks(day: date) -> list[list[date]]:
+    """The whole weeks, from Sunday, that show the month of ``day``."""
+    return calendar.Calendar(calendar.SUNDAY).monthdatescalendar(day.year, day.month)
+
+
+@dataclass(frozen=True)
+class Bar:
+    """The part of a booking that lies in one week. ``starts``, ``ends``: its real ends are in it."""
+
+    booking: Booking
+    span: int
+    starts: bool
+    ends: bool
+
+
+def week_bars(week: Sequence[date], bookings: Iterable[Booking]) -> list[list[Bar | None]]:
+    """For each day of ``week`` one slot per lane, with the bar that begins there or ``None``.
+
+    Every day has the same number of slots, so a bar keeps its height across the days it spans.
+    """
+    parts = [(max(b.start_date, week[0]), min(b.end_date, week[-1]), b) for b in bookings]
+    parts = [part for part in parts if part[0] <= part[1]]
+    parts.sort(key=lambda part: (part[0], part[0] - part[1]))  # stable: by first day, then the longer one
+    lanes: list[list[Bar | None]] = []
+    taken: list[date] = []  # the last day that is taken in each lane
+    for first, last, b in parts:
+        lane = next((i for i, day in enumerate(taken) if day < first), len(lanes))
+        if lane == len(lanes):
+            lanes.append([None] * len(week))
+            taken.append(last)
+        taken[lane] = last
+        lanes[lane][(first - week[0]).days] = Bar(
+            b, (last - first).days + 1, first == b.start_date, last == b.end_date)
+    return [[lane[column] for lane in lanes] for column in range(len(week))]
 
 
 # ── reads ─────────────────────────────────────────────────────────────────────
