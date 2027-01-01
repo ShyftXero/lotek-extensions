@@ -12,7 +12,7 @@ tiny encrypt-then-MAC box with no new dependency:
 * a random 16-byte nonce per seal, so sealing the same password twice yields different ciphertext.
 
 FAIL CLOSED. A missing, truncated or tampered key/token raises :class:`SecretUnavailable` — this module
-never returns garbage, and the surfaces that call it (``service.reveal_password``) refuse the secret and
+never returns garbage, and the surfaces that call it (``service.reveal_secret``) refuse the secret and
 tell the operator to pin a key or re-mint, rather than printing nonsense into a terminal.
 """
 
