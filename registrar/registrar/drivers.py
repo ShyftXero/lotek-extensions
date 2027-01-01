@@ -23,10 +23,12 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from urllib.parse import quote, urlsplit
 
 from registrar.enums import Tier
 
@@ -286,6 +288,31 @@ class NullSms(SmsDriver):
 
 # ── Incus backend (Unix-socket REST, no extra deps) ──────────────────────────────────────────────────
 
+# An Incus instance name, which is also its ``provider_ref``: 1 to 63 letters, digits and hyphens, with no
+# hyphen at either end. These are the rules of Incus itself. Nothing in this set can be percent-encoded, so
+# the name that the tenancy gate compares is the name that Incus acts on.
+_INCUS_NAME_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _instance_path(name: str) -> str:
+    """The API path of one instance. Every instance path comes from here, so no name skips the check."""
+    if not _INCUS_NAME_RE.fullmatch(name):
+        raise ValueError("an Incus instance name must be 1 to 63 letters, digits or hyphens, "
+                         "with no hyphen at either end")
+    return f"/1.0/instances/{quote(name, safe='')}"
+
+
+class IncusError(RuntimeError):
+    """Incus refused a request, or the background operation behind it did not succeed.
+
+    ``status`` is the HTTP status of a refused request, and ``None`` for a failed operation.
+    """
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 class IncusCompute(ComputeDriver):
     """Incus VMs via the Incus REST API over a Unix socket.
 
@@ -301,65 +328,100 @@ class IncusCompute(ComputeDriver):
         self._project = os.environ.get("REGISTRAR_INCUS_PROJECT", "default")
 
     def _req(self, method: str, path: str, body: dict | None = None) -> dict:
+        """Send one request. Raise :class:`IncusError` unless Incus reports success.
+
+        An ``async`` response means only that Incus accepted the work. Use :meth:`_run` to wait for it.
+        """
         conn = http.client.HTTPConnection("localhost")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(self._socket)
         conn.sock = sock
         headers = {"Content-Type": "application/json"} if body is not None else {}
-        qs = f"?project={self._project}" if "?" not in path else f"&project={self._project}"
+        project = quote(self._project, safe="")
+        qs = f"?project={project}" if "?" not in path else f"&project={project}"
         conn.request(method, path + qs, json.dumps(body) if body is not None else None, headers)
         resp = conn.getresponse()
-        return json.loads(resp.read())
+        data = json.loads(resp.read())
+        # Check the body too: ``/wait`` sends its 200 before it knows the outcome.
+        if resp.status >= 400 or data.get("type") not in ("sync", "async"):
+            raise IncusError(f"Incus {method} {path} failed: {data.get('error') or resp.status}", resp.status)
+        return data
 
-    def _wait_op(self, op_url: str) -> dict:
-        return self._req("GET", f"{op_url}/wait")
+    def _wait_op(self, op_url: str) -> None:
+        """Wait for a background operation. Raise :class:`IncusError` unless it ends in success (200)."""
+        op_id = quote(urlsplit(op_url).path.rsplit("/", 1)[-1], safe="")
+        op = self._req("GET", f"/1.0/operations/{op_id}/wait").get("metadata") or {}
+        if op.get("status_code") != 200:
+            raise IncusError(f"Incus operation failed: {op.get('err') or op.get('status') or 'no status'}")
+
+    def _run(self, method: str, path: str, body: dict | None = None) -> None:
+        """Send one request and wait until its work is done."""
+        self._finish(self._req(method, path, body))
+
+    def _finish(self, resp: dict) -> None:
+        """Wait for the work behind a response, if it has any."""
+        if resp["type"] == "async":
+            self._wait_op(resp["operation"])
 
     def list_nodes(self) -> list[NodeInfo]:
-        data = self._req("GET", "/1.0/instances")
-        refs = data.get("metadata", [])
         nodes = []
-        for ref in refs:
-            name = ref.rstrip("/").split("/")[-1]
-            detail = self._req("GET", f"/1.0/instances/{name}").get("metadata", {})
-            ip = None
-            for iface in detail.get("state", {}).get("network", {}).values():
-                for addr in iface.get("addresses", []):
-                    if addr.get("family") == "inet" and addr.get("scope") == "global":
-                        ip = addr["address"]
-                        break
-                if ip:
-                    break
-            state = detail.get("state", {}).get("status", "unknown").lower()
-            nodes.append(NodeInfo(provider_ref=name, name=name, ip=ip, state=state))
+        # recursion=2 returns each instance with its state, so no name goes back into a path here.
+        for inst in self._req("GET", "/1.0/instances?recursion=2").get("metadata") or []:
+            state = inst.get("state") or {}
+            ip = next((addr["address"] for iface in (state.get("network") or {}).values()
+                       for addr in iface.get("addresses") or []
+                       if addr.get("family") == "inet" and addr.get("scope") == "global"), None)
+            nodes.append(NodeInfo(provider_ref=inst["name"], name=inst["name"], ip=ip,
+                                  state=(state.get("status") or "unknown").lower()))
         return nodes
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
                     ssh_key_ids: list[str] | None = None, image: str | None = None,
                     user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
-        body = {"name": name, "source": {"type": "image", "alias": image or "ubuntu/22.04"}}
+        path = _instance_path(name)
+        body: dict = {"name": name, "source": {"type": "image", "alias": image or "ubuntu/22.04"}}
         if user_data:
             body["config"] = {"user.user-data": user_data}
-        resp = self._req("POST", "/1.0/instances", body)
-        if resp.get("type") == "async":
-            self._wait_op(resp["operation"])
-        self._req("PUT", f"/1.0/instances/{name}/state", {"action": "start", "force": False})
+        self._run("POST", "/1.0/instances", body)
+        try:
+            self._run("PUT", f"{path}/state", {"action": "start", "force": False})
+        except IncusError as start_error:
+            # No inventory row follows from an error, so an instance left here would be invisible and would
+            # block its name. It is safe to delete: the create above succeeded, so the instance is ours.
+            try:
+                self.destroy_node(name)
+            except IncusError as e:
+                raise IncusError(f"{start_error}. Instance {name} is left on the host: {e}") from e
+            raise
         return NodeInfo(provider_ref=name, name=name, state="active")
 
     def destroy_node(self, provider_ref: str) -> bool:
-        self._req("PUT", f"/1.0/instances/{provider_ref}/state", {"action": "stop", "force": True})
-        resp = self._req("DELETE", f"/1.0/instances/{provider_ref}")
-        return resp.get("status_code", 500) < 400
+        path = _instance_path(provider_ref)
+        try:
+            self._run("PUT", f"{path}/state", {"action": "stop", "force": True})
+        except IncusError:
+            pass  # A stopped instance cannot be stopped. Incus refuses to delete one that still runs.
+        try:
+            resp = self._req("DELETE", path)
+        except IncusError as e:
+            if e.status == 404:
+                return True  # Already gone. An error here would keep its inventory row active for good.
+            raise
+        self._finish(resp)
+        return True
 
     def start_node(self, provider_ref: str) -> NodeInfo:
-        self._req("PUT", f"/1.0/instances/{provider_ref}/state", {"action": "start", "force": False})
+        self._run("PUT", f"{_instance_path(provider_ref)}/state", {"action": "start", "force": False})
         return NodeInfo(provider_ref=provider_ref, name=provider_ref, state="active")
 
+    # A clean stop or restart waits for the guest, for up to ten minutes. These two return as soon as Incus
+    # accepts the request, so that a guest that hangs does not hold the web request.
     def stop_node(self, provider_ref: str) -> NodeInfo:
-        self._req("PUT", f"/1.0/instances/{provider_ref}/state", {"action": "stop", "force": False})
+        self._req("PUT", f"{_instance_path(provider_ref)}/state", {"action": "stop", "force": False})
         return NodeInfo(provider_ref=provider_ref, name=provider_ref, state="off")
 
     def restart_node(self, provider_ref: str) -> NodeInfo:
-        self._req("PUT", f"/1.0/instances/{provider_ref}/state", {"action": "restart", "force": False})
+        self._req("PUT", f"{_instance_path(provider_ref)}/state", {"action": "restart", "force": False})
         return NodeInfo(provider_ref=provider_ref, name=provider_ref, state="active")
 
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict:
