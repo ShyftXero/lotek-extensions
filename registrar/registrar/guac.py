@@ -13,6 +13,9 @@ import socket
 # The protocol version this handshake speaks: 1.1.0 introduced free handshake order and ``timezone``.
 _VERSION = "VERSION_1_1_0"
 
+# guacd reads no longer length than this.
+_MAX_LENGTH_DIGITS = 5
+
 
 class GuacdError(Exception):
     """guacd did not answer the handshake the way the protocol says."""
@@ -32,7 +35,7 @@ def decode(text: str) -> tuple[list[tuple[str, ...]], str]:
         dot = text.find(".", i)
         if dot < 0:
             return out, text[done:]
-        if not text[i:dot].isdecimal():
+        if dot - i > _MAX_LENGTH_DIGITS or not text[i:dot].isdecimal():
             raise GuacdError("malformed instruction")
         end = dot + 1 + int(text[i:dot])
         if end >= len(text):

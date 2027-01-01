@@ -489,7 +489,6 @@ def host(app, hooks, monkeypatch, session_factory, server_id):
         engagement = db.get(Server, server_id).engagement_id
     hooks["can_operate_on"] = lambda eid: g.rights["operates"]
     hooks["visible_engagement_ids"] = lambda: {engagement} if g.rights["sees"] else set()
-    monkeypatch.setattr(tunnel, "_ACCESS_INTERVAL", 0)
 
     def change(what):
         if what == "destroyed":
@@ -532,6 +531,7 @@ def test_a_running_session_takes_no_more_input_once_access_ends(app, monkeypatch
 
 @pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES.keys())
 def test_a_running_session_shows_nothing_more_once_access_ends(app, monkeypatch, host, server_id, change):
+    monkeypatch.setattr(tunnel, "_ACCESS_INTERVAL", 0)
     guacd = FakeGuacd([])
 
     def picture_after_the_change():
@@ -546,6 +546,7 @@ def test_a_running_session_shows_nothing_more_once_access_ends(app, monkeypatch,
 
 
 def test_an_idle_session_ends_when_access_does(app, monkeypatch, session_factory, host, server_id):
+    monkeypatch.setattr(tunnel, "_ACCESS_INTERVAL", 0)
     guacd = FakeGuacd([])
     _use(monkeypatch, guacd)
     waited = []
@@ -559,7 +560,66 @@ def test_an_idle_session_ends_when_access_does(app, monkeypatch, session_factory
     assert [r.result for r in rows] == ["open", "close"]
 
 
-def test_access_is_asked_at_most_once_per_interval(app, monkeypatch, host, server_id):
+@pytest.mark.parametrize("message", [
+    encode("mouse", "5", "5", "1"), encode("size", "800", "600"), encode("clipboard", "0", "text/plain"),
+    encode("blob", "0", "cm0="), encode("sync", "1") + encode("key", "98", "1"),
+], ids=["mouse", "size", "clipboard", "stream", "key behind a sync"])
+def test_nothing_that_drives_the_box_passes_on_an_old_answer(app, monkeypatch, host, server_id, message):
+    guacd = FakeGuacd([])
+    _use(monkeypatch, guacd)
+
+    def after_the_change():
+        host("operates")
+        return message
+
+    browser = FakeBrowser(OPENING, encode("key", "97", "1"), after_the_change, until="never")
+    _open(app, monkeypatch, browser, server_id)
+    guacd.thread.join(5)
+    assert not guacd.thread.is_alive() and browser.closed
+    assert guacd.got[-1] == ("key", "97", "1")
+
+
+def test_messages_that_drive_nothing_do_not_ask_each_time(app, monkeypatch, host, server_id):
+    monkeypatch.setattr(tunnel, "_ACCESS_INTERVAL", 60)
+    guacd = FakeGuacd([])
+    _use(monkeypatch, guacd)
+    asked = []
+    monkeypatch.setattr(tunnel._LiveAccess, "_ask", lambda self: asked.append(1) or True)
+    browser = FakeBrowser(OPENING, encode("sync", "1"), encode("nop"), encode("sync", "2"))
+    _open(app, monkeypatch, browser, server_id)
+    guacd.thread.join(5)
+    assert guacd.got[-3:] == [("sync", "1"), ("nop",), ("sync", "2")] and len(asked) == 1
+
+
+@pytest.mark.parametrize("message", ["3.key,2.98,1.1", "3.key,2.98,1.1,10.", "key", "9" * 5000 + ".x;"],
+                         ids=["no end", "open element", "no length", "endless length"])
+def test_a_message_that_is_not_whole_instructions_ends_the_session(app, monkeypatch, server_id, message):
+    """The rest could come in a message that looks harmless, and complete a key on an old answer."""
+    guacd = FakeGuacd([])
+    _use(monkeypatch, guacd)
+    browser = FakeBrowser(OPENING, encode("key", "97", "1"), message, encode("sync", "1"), until="never")
+    _open(app, monkeypatch, browser, server_id)
+    guacd.thread.join(5)
+    assert not guacd.thread.is_alive() and browser.closed
+    assert guacd.got[-1] == ("key", "97", "1")
+
+
+def test_no_session_opens_when_access_ends_before_the_credentials_come(
+        app, monkeypatch, session_factory, host, server_id):
+    monkeypatch.setattr(tunnel, "GuacdSocket", _no_guacd)
+
+    def opening_after_the_change():
+        host("operates")
+        return OPENING
+
+    browser = FakeBrowser(opening_after_the_change)
+    _open(app, monkeypatch, browser, server_id)
+    assert browser.closed and browser.sent == ""
+    with session_factory() as db:
+        assert db.scalars(select(AuditRecord)).all() == []
+
+
+def test_an_idle_session_asks_at_most_once_per_interval(app, monkeypatch, host, server_id):
     monkeypatch.setattr(tunnel, "_ACCESS_INTERVAL", 60)
     asked = []
     with app.test_request_context("/"):

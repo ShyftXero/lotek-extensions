@@ -164,8 +164,10 @@ This is the one genuinely new surface and the one real integration risk. The dec
   3. opens a TCP socket to guacd, performs the guacamole protocol handshake for the requested
      protocol (`ssh` / `rdp` / `vnc`), passing viewport width/height/dpi from the client;
   4. bridges bytes both ways between the browser WebSocket and the guacd socket until either closes, and
-     repeats the check of step 1 every two seconds: the upgrade request passes the host's gates again in a
-     context of its own, and anything but a yes ends the session.
+     repeats the check of step 1 before it forwards any message that drives the box (all but `sync` and
+     `nop`), and every two seconds for the rest. Access that ended stops the next key (core's
+     INV-AUTHN-02), and the picture within two seconds. For the check, the upgrade request passes the
+     host's gates again in a context of its own, and anything but a yes ends the session.
 - **Transport decision: `flask-sock`, matching the existing runner terminal.** Core already ships a
   long-lived `flask_sock.Sock` bridge at `src/app/terminal_ws.py` (`/ws/runner-terminal/<id>`), the
   exact shape this needs. Reuse the pattern; do not introduce SocketIO for this (SocketIO is for the

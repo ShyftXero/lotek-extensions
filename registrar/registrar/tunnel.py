@@ -35,7 +35,7 @@ from registrar.deps import (
     provision_defaults,
 )
 from registrar.enums import ServerState, Tier
-from registrar.guac import GuacdError, GuacdSocket, encode
+from registrar.guac import GuacdError, GuacdSocket, decode, encode
 from registrar.models import Server
 from registrar.service import fill_missing_ip, record_audit
 
@@ -52,8 +52,12 @@ _BAD_REQUEST = 768
 _OPENING_TIMEOUT = 15
 _OPENING_MAX = 64 * 1024
 
-# Seconds for which a running session relies on the last answer about its access.
+# Seconds for which a running session relies on the last answer about its access: while it waits, for the
+# picture, and for the messages below. Whatever drives the box is asked about each time (INV-AUTHN-02).
 _ACCESS_INTERVAL = 2.0
+
+# What the browser sends by itself to keep the connection going. Everything else drives the box.
+_PASSIVE = frozenset({"sync", "nop"})
 
 
 @tunnel_bp.context_processor
@@ -174,7 +178,7 @@ class _WholeSends:
 
 
 class _LiveAccess:
-    """Whether the principal may go on with a running session, asked again every few seconds.
+    """Whether the principal may go on with a session, asked again for each input and every few seconds.
 
     The host resolves the principal once per request, and a session is one long request. So the upgrade
     request passes the host's own gates once more, in a context of its own, and then the same check that
@@ -189,9 +193,10 @@ class _LiveAccess:
         self._allowed = True
         self._asked: float | None = None
 
-    def holds(self) -> bool:
+    def holds(self, *, now: bool = False) -> bool:
+        """The last answer while it is recent enough, else a new one. ``now`` always asks."""
         with self._lock:  # both directions ask; while one waits for the answer, neither copies
-            due = self._asked is None or time.monotonic() - self._asked >= _ACCESS_INTERVAL
+            due = now or self._asked is None or time.monotonic() - self._asked >= _ACCESS_INTERVAL
             if self._allowed and due:
                 # A copy, so that what the gates set and clear stays out of the session's own context.
                 self._allowed = contextvars.copy_context().run(self._ask)
@@ -212,6 +217,18 @@ class _LiveAccess:
         except Exception as e:  # noqa: BLE001 - a check that fails is no permission
             logging.getLogger("registrar").warning("session access check failed: %s", type(e).__name__)
             return False
+
+
+def _drives(message: str) -> bool:
+    """Whether a browser message does anything on the box.
+
+    Each message has to be whole instructions, as the page sends them. Otherwise a key could be left open
+    and completed by a message that looks passive.
+    """
+    instructions, rest = decode(message)
+    if rest:
+        raise GuacdError("incomplete instruction")
+    return any(opcode not in _PASSIVE for opcode, *_ in instructions)
 
 
 def _bridge(ws, link: GuacdSocket, access: _LiveAccess) -> None:
@@ -235,12 +252,15 @@ def _bridge(ws, link: GuacdSocket, access: _LiveAccess) -> None:
         while True:
             # The timeout lets the loop notice that the other thread closed the socket, or the access ended.
             incoming = ws.receive(timeout=1)
-            if not access.holds():
+            text = incoming if isinstance(incoming, str) else ""
+            if not access.holds(now=_drives(text)):
                 break
-            if isinstance(incoming, str):
-                link.send(incoming)
+            if text:
+                link.send(text)
     except (OSError, ConnectionClosed):
         pass
+    except GuacdError as e:
+        logging.getLogger("registrar").warning("session ended, the browser sent a broken message: %s", e)
     finally:
         link.close()
         reader.join(timeout=5)
@@ -269,6 +289,10 @@ def _serve(ws, protocol: str, server_id: uuid.UUID) -> None:
     if opening is None:
         refuse("the first message must carry the credentials", _BAD_REQUEST)
         return
+    access = _LiveAccess(server_id)
+    if not access.holds():  # the browser may have taken its time over the credentials
+        ws.close()
+        return
     params = connect_params(
         protocol, hostname=hostname,
         **{key: str(opening.get(key) or "") for key in ("username", "password", "private_key")},
@@ -286,7 +310,7 @@ def _serve(ws, protocol: str, server_id: uuid.UUID) -> None:
             dpi=_pixels(opening.get("dpi"), low=48, high=480, default=96),
         )
         ws.sock = _WholeSends(ws.sock)
-        _bridge(ws, link, _LiveAccess(server_id))
+        _bridge(ws, link, access)
     except (OSError, GuacdError) as e:
         # Neither carries a credential: an OSError names the endpoint, a GuacdError the opcode.
         logging.getLogger("registrar").warning("guacd connection failed: %s", e)
