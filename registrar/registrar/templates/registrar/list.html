@@ -98,7 +98,10 @@
           <td>{{ s.provider }}</td>
           <td>{{ s.ip }}</td>
           <td>{{ s.role }}</td>
-          <td><a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH</a></td>
+          <td style="white-space:nowrap">
+            {% for p in s.sessions %}<a href="{{ url_for('registrar_tunnel.session_page', server_id=s.id, protocol=p) }}"
+               style="margin-right:10px">{{ p|upper }}</a>{% endfor %}
+          </td>
         </tr>
       {% endfor %}
       </tbody>

@@ -12,6 +12,7 @@ from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
+from registrar.access import PORTS
 from registrar.cloudinit import _safe_public_key
 from registrar.deps import (
     current_actor_id,
@@ -32,6 +33,8 @@ from registrar.deps import (
     provision_defaults,
     resolve_staged_engagement,
 )
+from registrar.enums import ServerState
+from registrar.images import OS_IMAGES, is_windows, match_os_image
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
     ApprovalDenied,
@@ -61,7 +64,7 @@ _NAME_NOUN = ("raven", "harbor", "relay", "beacon", "cedar", "falcon", "willow",
 # The form fields carried back verbatim on a validation re-render, so a reject never wipes the operator's
 # work (closes the P0 form-wipe loop).
 _STICKY_FIELDS = ("name", "provider", "size", "region", "image", "engagement_id", "username",
-                  "ssh_public_key", "role", "fw_add_current_ip")
+                  "ssh_public_key", "role", "desktop", "fw_add_current_ip")
 
 
 def _suggest_name() -> str:
@@ -100,6 +103,12 @@ def _visible_engagement_choices() -> list[dict]:
     return choices
 
 
+def _picks_windows(image: str, catalog: dict) -> bool:
+    """Whether the picked image is Windows. A provider's own id may be a bare number, so its label counts."""
+    label = next((o["label"] for o in catalog["images"] if o["id"] == image), "")
+    return is_windows({"image": f"{image} {label}"})
+
+
 def _provision_context(*, provider: str, form: dict | None = None, errors: dict | None = None) -> dict:
     """Everything the provision form needs, shared by the GET render and a POST validation re-render so the
     two can never drift. Probes the selected provider's catalog (fail-soft to the null static catalog) and
@@ -109,17 +118,23 @@ def _provision_context(*, provider: str, form: dict | None = None, errors: dict 
     fw = firewall_defaults()
     opt_ip = _truthy(form.get("fw_add_current_ip")) if form else fw["allow_current_ip"]
     current_ip = _client_ip()
-    image = form.get("image") if form else defaults["image"]
-    is_windows = "windows" in (image or "").lower()
+    image = (form.get("image") if form else defaults["image"]) or ""
+    catalog = provider_catalog(provider, secrets=provider_secrets())
     preview = build_engagement_firewall(
         relay_host=fw["relay_host"],
         operator_ip=current_ip if (opt_ip and current_ip) else None,
-        is_windows=is_windows, outbound_open=fw["outbound_open"],
+        is_windows=_picks_windows(image, catalog), desktop=_truthy(form.get("desktop")),
+        outbound_open=fw["outbound_open"],
     )
     return {
         "providers": _PROVISION_PROVIDERS,
         "selected_provider": provider,
-        "catalog": provider_catalog(provider, secrets=provider_secrets()),
+        "catalog": catalog,
+        "os_images": [
+            {"id": slug, "label": label,
+             "offered": match_os_image(slug, [o["label"] for o in catalog["images"]]) is not None}
+            for slug, (label, _) in OS_IMAGES.items()
+        ],
         "defaults": defaults,
         "fw": fw,
         "fw_preview": preview,
@@ -228,7 +243,10 @@ def dashboard():
     with cfg.session_factory() as db:
         servers = [
             {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
-             "provider": s.provider, "ip": s.ip or "-", "role": s.role or "-"}
+             "provider": s.provider, "ip": s.ip or "-", "role": s.role or "-",
+             # the session pages refuse everyone else, so do not offer them a link
+             "sessions": list(PORTS) if s.state is not ServerState.destroyed and (
+                 s.engagement_id is None or host_can_operate_on(s.engagement_id)) else []}
             for s in visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
         ]
         domains = [
@@ -347,6 +365,10 @@ def provision_submit():
         image = (f.get("image") or "").strip()
         if image:
             args["image"] = image
+            if _picks_windows(image, provider_catalog(provider, secrets=provider_secrets())):
+                args["is_windows"] = True
+        if _truthy(f.get("desktop")) and not is_windows(args):  # Windows brings its own
+            args["desktop"] = True
         # Firewall source stays AUTHORITATIVE to the admin's configured guacd source (fail-closed if unset),
         # so the guacd SSH bridge keeps reach and we never override it with a hardcoded host. The engagement's
         # lotek-relay-default inbound posture (plus the operator's opt-in IP / outbound / Windows RDP) is

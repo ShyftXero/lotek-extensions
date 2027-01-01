@@ -61,7 +61,7 @@ label = "guacd host"
 type = "str"
 default = "127.0.0.1"
 group = "Access"
-help = """Host the Flask SSH tunnel dials for guacd. Run only the guacd daemon (Docker) on the
+help = """Host that Registrar dials for SSH, RDP and VNC sessions. Run only the guacd daemon (Docker) on the
 relay host. Do not run the Tomcat web app."""
 
 [[settings]]

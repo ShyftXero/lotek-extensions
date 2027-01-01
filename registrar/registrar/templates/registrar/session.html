@@ -1,0 +1,98 @@
+{% extends registrar_base %}
+{% set title = {'ssh': 'SSH', 'rdp': 'RDP', 'vnc': 'VNC'}[protocol] %}
+{% block title %}{{ title }}: {{ server_name }}{% endblock %}
+{% block appbar_title %}{{ title }}: {{ server_name }}{% endblock %}
+{% block body_class %}{# the second is lotek's own: it takes sidebar and bar away #}{{ 'rs-popout terminal-popout-mode' if popout }}{% endblock %}
+{% block head_extra %}
+<style>
+  .rs-wrap{max-width:1400px;margin:0 auto;padding:16px 20px;box-sizing:border-box;width:100%}
+  .rs-bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:0 0 10px;font-size:13px;color:#dfe9f0}
+  .rs-bar .ip{color:#97abb9;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  .rs-tabs{display:flex;border:1px solid #27455c;border-radius:6px;overflow:hidden}
+  .rs-tabs a{padding:5px 12px;color:#9fb2c0;text-decoration:none;background:#0d1a26}
+  .rs-tabs a+a{border-left:1px solid #27455c}
+  .rs-tabs a[aria-current]{background:#12283a;color:#8fd0f0;font-weight:600}
+  .rs-status{margin-left:auto;color:#97abb9}
+  .rs-status[data-state=connected]{color:#8ff0b0}
+  .rs-btn{padding:6px 12px;border:1px solid #27455c;background:#0d1a26;color:#cfe0ec;border-radius:6px;cursor:pointer;font-size:13px}
+  .rs-btn.go{border-color:#2f6b3f;background:#12341f;color:#8ff0b0}
+  .rs-wrap :is(a,button,input,textarea):focus-visible{outline:2px solid #37c9d6;outline-offset:-2px}
+  .rs-stage{position:relative;height:calc(100vh - 210px);min-height:420px;background:#0a0f14;border:1px solid #1d3346;border-radius:8px;overflow:hidden}
+  .rs-screen{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;outline:none}
+  .rs-screen:focus-visible{box-shadow:inset 0 0 0 2px #37c9d6}
+  .rs-form{position:absolute;inset:0;overflow:auto;display:flex;padding:20px;box-sizing:border-box}
+  .rs-card{margin:auto;width:100%;max-width:420px}
+  .rs-field{display:block;margin:0 0 12px;font-size:12px;color:#9fb2c0}
+  .rs-field input,.rs-field textarea{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px}
+  .rs-field textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  .rs-help{font-size:12px;line-height:1.5;color:#97abb9;margin:12px 0 0}
+  .rs-help code{color:#cfe0ec;overflow-wrap:anywhere}
+  .rs-error{margin:0 0 14px;padding:9px 12px;border-radius:6px;background:#3a1720;color:#ff9db0;font-size:13px}
+  .rs-wrap [hidden]{display:none}
+  .rs-popout .rs-wrap{max-width:none;padding:8px}
+  .rs-popout .rs-stage{height:calc(100vh - 62px)}
+  .rs-popout .cr-appbar{display:none}
+  .rs-stage:fullscreen{height:100vh;border:0;border-radius:0}
+  @media(max-width:600px){.rs-wrap{padding:12px}.rs-status{margin-left:0;width:100%}}
+</style>
+{% endblock %}
+{% block content %}
+<div class="rs-wrap" id="rs" data-ws="{{ ws_path }}" data-protocol="{{ protocol }}" data-port="{{ port }}"
+     data-popout="{{ '1' if popout else '' }}" data-window="registrar-{{ protocol }}-{{ server_id }}">
+  <div class="rs-bar">
+    <strong>{{ server_name }}</strong>
+    <span class="ip">{{ server_ip or 'no address yet' }}</span>
+    <nav class="rs-tabs" aria-label="Protocol">
+      {% for p in protocols %}
+      <a href="{{ url_for('registrar_tunnel.session_page', server_id=server_id, protocol=p, popout='1' if popout else None) }}"
+         {{ 'aria-current=page' if p == protocol }}>{{ p|upper }}</a>
+      {% endfor %}
+    </nav>
+    <span class="rs-status" id="rs-status" role="status">Not connected</span>
+    <button type="button" class="rs-btn" id="rs-disconnect" hidden>Disconnect</button>
+    {% if not popout %}<button type="button" class="rs-btn" id="rs-popout">Pop out</button>{% endif %}
+    <button type="button" class="rs-btn" id="rs-full">Fullscreen</button>
+  </div>
+  <div class="rs-stage" id="rs-stage">
+    <div class="rs-screen" id="rs-screen" tabindex="0" role="application" hidden
+         aria-label="{{ title }} session on {{ server_name }}. Ctrl+Alt+Shift leaves it."></div>
+    <form class="rs-form" id="rs-form" autocomplete="off">
+      <div class="rs-card">
+        <div class="rs-error" id="rs-error" role="alert" hidden></div>
+        {% if not server_ip %}
+        <p class="rs-help" style="margin:0 0 12px">The provider has not given this server an address yet. It takes about a minute
+          after provisioning: reload this page then.</p>
+        {% endif %}
+        {% if protocol != 'vnc' %}
+        <label class="rs-field">Username
+          <input name="username" value="{{ username }}" autocapitalize="none" spellcheck="false" required></label>
+        {% endif %}
+        {% if protocol == 'ssh' %}
+        <label class="rs-field">Private key
+          <textarea name="private_key" rows="5" spellcheck="false"
+                    placeholder="Paste the whole key file, first and last line included"></textarea></label>
+        {% endif %}
+        <label class="rs-field">{{ 'Key passphrase, or password without a key' if protocol == 'ssh' else 'Password' }}
+          <input name="password" type="password" autocomplete="off"></label>
+        <button class="rs-btn go" {{ 'disabled' if not server_ip }}>Connect</button>
+        {% if protocol == 'ssh' %}
+        <p class="rs-help">Key and password go to guacd for this session and are not stored.</p>
+        {% else %}
+        <p class="rs-help">The server made its desktop password at first boot. Read it over
+          <a href="{{ url_for('registrar_tunnel.session_page', server_id=server_id, protocol='ssh') }}">SSH</a>:
+          <code>cat {{ linux_password_file }}</code>{% if protocol == 'rdp' %}, or on Windows
+          <code>type {{ windows_password_file }}</code>{% endif %}.</p>
+        {% if protocol == 'vnc' %}
+        <p class="rs-help">VNC sends the screen and your keys unencrypted from guacd to the server. Use RDP when that path is not private.</p>
+        {% endif %}
+        {% endif %}
+        <p class="rs-help">Ctrl+Alt+Shift moves the keyboard out of the session.</p>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+{% block body_extra %}
+<script src="{{ url_for('registrar_tunnel.static', filename='vendor/guacamole-common-1.6.0.min.js') }}"></script>
+<script src="{{ url_for('registrar_tunnel.static', filename='session.js') }}"></script>
+{% endblock %}

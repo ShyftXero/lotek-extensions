@@ -60,7 +60,7 @@ class _Driver:
 def _lc(monkeypatch):
     monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Driver)
-    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}))
+    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}))
     return LibcloudCompute("digitalocean")
 
 
