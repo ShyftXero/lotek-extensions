@@ -21,7 +21,7 @@ and to nobody else, on any surface.**
   dir. This column deliberately REVERSES the old "the password is shown once and never stored" rule:
   the borrowed-box re-fetch case needs the credential back, so an owner/admin re-opening the session
   sees it again. It is **never plaintext in the row** — if the key is missing/corrupt the surfaces
-  refuse the secret (``service.reveal_password`` returns ``None``) and say so; they never print garbage.
+  refuse the secret (``service.reveal_secret`` returns ``None``) and say so; they never print garbage.
   The password is still never on any command, so commands regenerate byte-identically.
 * ``ssh_private_key``: the one-use key of a core-hosted relay, CIPHERTEXT by the same rule. Exactly one of
   the two is set: a relay accepts no password, and every other rendezvous gets no key.

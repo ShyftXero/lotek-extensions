@@ -48,7 +48,7 @@ from sshim.service import (
     parse_kill_at,
     plan_for,
     profile_from_fields,
-    reveal_password,
+    reveal_secret,
     sweep_expired,
 )
 
@@ -156,7 +156,7 @@ def test_the_owner_recovers_the_password_on_refetch(db, key_path):
     # at rest it is CIPHERTEXT, not the cleartext secret
     assert row.ssh_password and row.ssh_password != secret and secret not in row.ssh_password
     # …and the owner gets it back, through the ONE reveal path the detail surfaces use
-    assert reveal_password(row, secret_key_path=key_path) == secret
+    assert reveal_secret(row, secret_key_path=key_path) == secret
     regenerated = plan_for(row, secret_key_path=key_path)
     assert regenerated.session.ssh_user == row.ssh_user
     assert regenerated.session.ssh_password == secret
@@ -164,10 +164,10 @@ def test_the_owner_recovers_the_password_on_refetch(db, key_path):
 
 def test_a_foreign_or_missing_key_fails_closed(tmp_path, key_path, db):
     row, secret = _mint(db, key_path)
-    assert reveal_password(row, secret_key_path=tmp_path / "other" / "k.key") is None
+    assert reveal_secret(row, secret_key_path=tmp_path / "other" / "k.key") is None
     tampered = row.ssh_password[:-4] + "AAAA"
     row.ssh_password = tampered
-    assert reveal_password(row, secret_key_path=key_path) is None
+    assert reveal_secret(row, secret_key_path=key_path) is None
     assert secret not in str(service.plan_to_dict(plan_for(row, secret_key_path=key_path)))
 
 

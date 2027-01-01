@@ -8,7 +8,7 @@ one implementation and cannot drift between them:
   not see is returned as ``None`` and rendered 404, never 403 (INV-TENANCY-01, no existence oracle).
 * **Liveness** lives in :mod:`sshim.plan` (``effective_status`` / ``is_listable`` / ``dies_at``) — the
   single place that decides whether a pivot is live; ``expired`` is derived, never stored.
-* **The stored credential** (:func:`reveal_password`, :func:`reveal_private_key`): the one place that
+* **The stored credential** (:func:`reveal_secret`): the one place that
   opens a session's sealed password or relay key, and decides "no sealing key -> no secret" (fail closed).
 * **Regeneration** (:func:`plan_for`): a stored session re-renders to byte-identical commands via
   ``plan.rebuild_session``; a session whose status is terminal ``killed`` refuses the plan outright.
@@ -660,27 +660,20 @@ def kill_many(db, session_ids, *, owner_id, is_admin, host_audit=None, release=N
     return results
 
 
-def reveal_password(row: models.Session, *, secret_key_path: Path) -> str | None:
-    """The session's password, unsealed — or ``None`` when the key can't open it (FAIL CLOSED).
+def reveal_secret(row: models.Session, *, secret_key_path: Path) -> str | None:
+    """The session's relay key or password, unsealed — or ``None`` when it can't be opened (FAIL CLOSED).
 
     The one home for "may this secret be shown": a missing/corrupt instance key or a tampered token is
     reported as "no secret", never as an empty or garbled string, so a surface can offer a re-mint
     instead of pasting nonsense at a password prompt. Callers are already past the tenancy check
     (``load_visible``), i.e. the owner or an admin.
     """
-    return _unseal(row.ssh_password, secret_key_path)
-
-
-def reveal_private_key(row: models.Session, *, secret_key_path: Path) -> str | None:
-    """The relay's private key, unsealed, or ``None``: :func:`reveal_password`'s rule for the key."""
-    return _unseal(row.ssh_private_key, secret_key_path)
-
-
-def _unseal(token: str | None, secret_key_path: Path) -> str | None:
-    if not token:
-        return None
     try:
-        return secretbox.unseal(token, key_path=secret_key_path)
+        if row.ssh_private_key:
+            return secretbox.unseal(row.ssh_private_key, key_path=secret_key_path)
+        if not row.ssh_password:
+            return None
+        return secretbox.unseal(row.ssh_password, key_path=secret_key_path)
     except secretbox.SecretUnavailable:
         return None
 
@@ -698,15 +691,17 @@ def plan_for(row: models.Session, *, secret_key_path: Path, now: datetime | None
     now = now or now_utc()
     if plan.effective_status(row.status, row.expires_at, now=now, kill_at=row.kill_at) == plan.STATUS_KILLED:
         raise SessionDead("this pivot is killed — its commands are no longer served. Mint a new session.")
+    key_auth = row.ssh_private_key is not None
+    secret = reveal_secret(row, secret_key_path=secret_key_path) or ""
     sess = plan.rebuild_session(
         row.params,
         socks_port=row.socks_port,
         jump_port=row.jump_port,
         ttl_minutes=row.ttl_minutes,
         ssh_user=row.ssh_user or "",
-        ssh_password=reveal_password(row, secret_key_path=secret_key_path) or "",
-        key_auth=row.ssh_private_key is not None,
-        ssh_private_key=reveal_private_key(row, secret_key_path=secret_key_path) or "",
+        ssh_password="" if key_auth else secret,
+        key_auth=key_auth,
+        ssh_private_key=secret if key_auth else "",
     )
     return plan.render_plan(sess)
 

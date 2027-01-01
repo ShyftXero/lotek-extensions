@@ -220,6 +220,12 @@ pip install .[providers]   # apache-libcloud (compute + DNS) + twilio (SMS)
 The provider is chosen per action (`"provider"` in the request body); `"null"` is the default no-op
 backend. An unknown provider slug falls back to the `null` backend.
 
+**Incus.** The `incus` backend uses the instance name as the `provider_ref`. A name has 1 to 63 letters,
+digits or hyphens, with no hyphen at either end. The driver refuses any other name before it contacts Incus.
+A create succeeds only after Incus creates and starts the instance. If the start fails, the driver deletes
+the new instance, and the inventory gets no row. A destroy of an instance that Incus no longer has succeeds,
+so its row is marked destroyed.
+
 ---
 
 ## Gotchas & security posture

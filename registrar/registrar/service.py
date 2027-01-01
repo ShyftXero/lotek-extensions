@@ -289,7 +289,7 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             row.destroyed_at = None
             db.add(row)
         else:
-            # A live row stays as it is, because Incus also reports success when the name is taken.
+            # A live row keeps its engagement: a create never takes a node from the engagement that owns it.
             existing.state = ServerState.active
             if node.get("ip"):
                 existing.ip = node.get("ip")
