@@ -330,6 +330,10 @@ returns it, and a Report Board collecting a job's findings belongs to that job's
 Promotion behaviour worth relying on:
 
 - **Explicit and operator-triggered.** There is no automatic post-scan hook. The job Details tab's **Add to report** button (`adopt_job_by_core`) resolves or creates a Report Board and pours the job's findings in one step — nothing floods a Report Board without operator action. A job page surfaces the assigned Report Board's name after a promotion.
+- **Inconclusive coverage needs a confirmation.** When a job's scan coverage was never measured, or no
+  module produced evidence, **Add all findings to report** and **Add selected findings to report** add
+  nothing at first. A page explains why and offers **Add anyway (coverage inconclusive)**. Confirming adds
+  the findings and writes a coverage note, attributed to the operator, into the report.
 - **Idempotent.** Every promoted finding stamps `source_finding_id`, so a re-run skips exactly what it
   already promoted regardless of title collisions across hosts, and re-POSTing a single
   `lotek_finding_id` returns the existing finding with `"deduped": true` instead of a duplicate.
