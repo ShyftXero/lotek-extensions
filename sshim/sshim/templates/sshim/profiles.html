@@ -25,7 +25,7 @@
       <tr>
         <td>{{ p.name }}</td>
         <td>{{ p.topology }}</td>
-        <td>{{ (p.rendezvous_host or '—') }}{% if p.rendezvous_host %}:{{ p.rendezvous_port }}{% endif %}</td>
+        <td>{{ (p.rendezvous_host or '—') }}{% if p.rendezvous_host %}{% if p.rendezvous_port %}:{{ p.rendezvous_port }}{% else %} · no fixed port{% endif %}{% endif %}</td>
         <td>{{ (p.anchor_host or '—') }}{% if p.anchor_host %}:{{ p.anchor_port }}{% endif %}</td>
         <td>
           <form method="post" action="{{ url_for('sshim.delete_profile_route', profile_id=p.id) }}" style="display:inline">
@@ -52,7 +52,7 @@
     </div>
     <div class="row">
       <label>Rendezvous host <input type="text" name="rendezvous_host" placeholder="vps.example"></label>
-      <label>Port <input type="number" name="rendezvous_port" value="22" min="1" max="65535"></label>
+      <label>Port <input type="number" name="rendezvous_port" class="wide-hint" min="1" max="65535" placeholder="blank = not fixed"></label>
       <label>User <input type="text" name="rendezvous_user" value="sshim"></label>
     </div>
     <div class="row">
