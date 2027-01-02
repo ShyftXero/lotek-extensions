@@ -73,16 +73,17 @@ def test_operator_denied_false_standalone_without_settings_hook(app):
 def test_provision_defaults_builtins(app):
     with app.app_context():
         assert provision_defaults() == {
-            "size": "s-1vcpu-1gb", "region": "nyc1", "image": "", "username": "operator",
+            "provider": "digitalocean", "size": "s-1vcpu-1gb", "region": "nyc1",
+            "image": "", "username": "operator",
         }
 
 
 def test_provision_defaults_from_settings(app):
-    _set_settings(app, default_size="s-2vcpu-4gb", digitalocean_region="sfo3",
+    _set_settings(app, default_provider="null", default_size="s-2vcpu-4gb", digitalocean_region="sfo3",
                   default_image="ubuntu-24-04-x64", default_username="redop")
     with app.app_context():
         assert provision_defaults() == {
-            "size": "s-2vcpu-4gb", "region": "sfo3",
+            "provider": "null", "size": "s-2vcpu-4gb", "region": "sfo3",
             "image": "ubuntu-24-04-x64", "username": "redop",
         }
 
@@ -95,6 +96,7 @@ def test_firewall_defaults_builtins(app):
         assert d["relay_host"] == "lotek-pentest.com"
         assert d["allow_current_ip"] is False
         assert d["outbound_open"] is True
+        assert d["inbound_rules"] == d["outbound_rules"] == ""
 
 
 def test_firewall_defaults_from_settings_with_bool_coercion(app):

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 from flask import current_app
 
+from registrar.cloudinit import split_public_keys
 from registrar.config import RegistrarConfig
 
 
@@ -245,6 +246,19 @@ def host_setting(key: str, default=None):
     return default if value is None else value
 
 
+def operator_ssh_keys() -> list[str]:
+    """The signed-in operator's own saved SSH public keys, from the ``[[user_settings]]`` entry on their
+    Account page. The HOST owns the form, the identity and the storage. Standalone, with no signed-in user,
+    or on any error there are none: a lookup must not break the form it fills."""
+    hook = _extras().get("extension_user_setting")
+    if hook is None:
+        return []
+    try:
+        return split_public_keys(str(hook("ssh_public_keys", "") or ""))
+    except Exception:  # noqa: BLE001 - a throwing host hook must not break the request it configures
+        return []
+
+
 # Verbs whose default inbound firewall source is filled from settings when the caller omits it.
 _FIREWALL_DEFAULT_VERBS = ("create_node", "set_firewall_rules")
 
@@ -321,11 +335,12 @@ def operator_denied(username: str | None = None) -> bool:
 
 
 def provision_defaults() -> dict:
-    """Operator-set provision-form defaults, from settings: size / region / image / username.
+    """Operator-set provision-form defaults, from settings: provider / size / region / image / username.
 
     Blank/absent settings fall back to sane built-ins. The FORM populates its pickers from the provider;
     these are only the pre-selected values."""
     return {
+        "provider": str(host_setting("default_provider", "digitalocean") or "digitalocean"),
         "size": str(host_setting("default_size", "s-1vcpu-1gb") or "s-1vcpu-1gb"),
         "region": str(host_setting("digitalocean_region", "nyc1") or "nyc1"),
         "image": str(host_setting("default_image", "") or ""),
@@ -336,15 +351,20 @@ def provision_defaults() -> dict:
 def firewall_defaults() -> dict:
     """Default firewall posture from settings.
 
-    - ``relay_host``: hostname resolved at create time; its IP is the ONLY default inbound SSH source,
-      so lotek always keeps reach (``fw_relay_host``, default ``lotek-pentest.com``).
+    - ``relay_host``: hostname resolved at create time; its IP is the ONLY default inbound SSH source
+      (besides a configured non-loopback guacd source), so lotek always keeps reach (``fw_relay_host``,
+      default ``lotek-pentest.com``).
     - ``allow_current_ip``: whether to offer/pre-check the operator's current IP for inbound SSH.
     - ``outbound_open``: whether egress is unrestricted by default.
+    - ``inbound_rules`` / ``outbound_rules``: further default rules as text, in the syntax of
+      ``cloudinit.parse_firewall_rules``. The outbound ones count only while egress is restricted.
     """
     return {
         "relay_host": str(host_setting("fw_relay_host", "lotek-pentest.com") or "lotek-pentest.com").strip(),
         "allow_current_ip": _as_bool(host_setting("fw_allow_current_ip", False)),
         "outbound_open": _as_bool(host_setting("fw_outbound_open", True), default=True),
+        "inbound_rules": str(host_setting("fw_inbound_rules", "") or ""),
+        "outbound_rules": str(host_setting("fw_outbound_rules", "") or ""),
     }
 
 

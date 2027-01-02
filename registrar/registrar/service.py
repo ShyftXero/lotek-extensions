@@ -21,7 +21,7 @@ import re
 import socket
 import time
 import uuid  # noqa: F401  (used in type hints / callers)
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
@@ -31,9 +31,11 @@ from registrar.cloudinit import (
     compose_firewall_rules,
     default_firewall_rules,
     ensure_relay_reach,
+    is_windows_image,
+    normalize_rules,
     render_cloud_init,
 )
-from registrar.drivers import get_compute, get_dns, get_sms, tier_of
+from registrar.drivers import BOX_TAG_PREFIX, get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
 from registrar.models import AuditRecord, Domain, Server, ServerEngagement, StagedAction
 
@@ -101,10 +103,10 @@ def _node_tags(args: dict) -> list:
 def provision_args(args: dict) -> dict:
     """Fill the cloud-init and tag a ``create_node`` needs, without persisting any secret.
 
-    When the caller passes an engagement user and an SSH public key, render the operator-baseline
-    cloud-init and tag the node ``eng-<engagement_id>`` so the engagement firewall covers it. A
-    caller that passes ``user_data`` directly keeps it. The public key is the only key material that
-    reaches the render; it is not copied into the audit projection.
+    When the caller passes an engagement user, render the operator-baseline cloud-init and tag the node
+    ``eng-<engagement_id>`` so the engagement firewall covers it. A caller that passes ``user_data``
+    directly keeps it. No key is needed for the render, so a keyless box still gets its ufw baseline.
+    Public keys are the only key material that reaches it; they are not copied into the audit projection.
     """
     out = dict(args)
     tags = _node_tags(args)
@@ -113,13 +115,24 @@ def provision_args(args: dict) -> dict:
     if out.get("user_data"):
         return out
     username = args.get("username")
-    public_key = args.get("ssh_public_key")
-    if username and public_key:
+    if username:
         out["user_data"] = render_cloud_init(
-            username=str(username), ssh_public_key=str(public_key),
+            username=str(username), ssh_public_key=str(args.get("ssh_public_key") or ""),
+            ssh_public_keys=[str(k) for k in args.get("ssh_public_keys") or []],
             guacd_source=args.get("guacd_source") or None,
+            firewall_rules=args.get("firewall_rules"),
         )
     return out
+
+
+def _with_explicit_rules(verb: str, args: dict) -> dict:
+    """A ``set_firewall_rules`` that names only a ``source``, with the rules this opens written out.
+
+    Done before the gate and the approval summary, so those and the provider all work on one rule set. No
+    source gives no rule (fail closed). A bad source gives rules that the gate refuses."""
+    if verb != "set_firewall_rules" or args.get("rules") not in (None, []):
+        return args
+    return {**args, "rules": default_firewall_rules(source=args.get("source"))}
 
 
 # Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
@@ -217,9 +230,24 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
     * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``), and needs an
       operator on EVERY engagement of every server under that tag.
     * ``create_node`` names must be a valid hostname label (bound and unbound).
+    * The firewall rules of a create or an edit must each be valid (bound and unbound).
     """
     if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
         raise ApprovalDenied("create_node name must be a valid hostname label")
+    if verb == "create_node":
+        # Before the claim and the provider call, for every caller: a PAT can stage any rule or tag.
+        # DigitalOcean treats tag names as equal whatever their case, so the check does too.
+        if any(str(tag).strip().lower().startswith(BOX_TAG_PREFIX) for tag in args.get("tags") or []):
+            raise ApprovalDenied(f"tags that start with {BOX_TAG_PREFIX!r} are reserved")
+    rules_arg = {"create_node": "firewall_rules", "set_firewall_rules": "rules"}.get(verb)
+    if rules_arg and args.get(rules_arg) is not None:
+        try:
+            normalize_rules(args[rules_arg])
+        except ValueError as e:
+            raise ApprovalDenied(f"{rules_arg}: {e}") from None
+    if verb == "set_firewall_rules" and args.get("source") and not args.get("rules"):
+        # Staged before the rules were written out: its summary does not show what the source opens.
+        raise ApprovalDenied("this request does not show the rules it opens; send the request again")
     # Path-segment hygiene for EVERY caller (bound AND unbound/admin), ahead of the unbound return and the
     # engagement checks below — a DNS domain/record_id or a node provider_ref must never reach a driver's
     # path builder malformed. (execute_direct runs the same check for direct-tier reads.)
@@ -242,7 +270,7 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         if arg_eng is not None and str(arg_eng) != str(engagement_id):
             raise ApprovalDenied("create_node engagement does not match the staged engagement")
         for tag in (args.get("tags") or []):
-            if str(tag).startswith("eng-") and str(tag) != f"eng-{engagement_id}":
+            if str(tag).strip().lower().startswith("eng-") and str(tag) != f"eng-{engagement_id}":
                 raise ApprovalDenied("create_node carries a foreign engagement tag")
         return
     if verb in _NODE_REF_VERBS:
@@ -299,6 +327,7 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
         ref = node.get("provider_ref")
         if not ref:
             return
+        # The engagement tag, also when the driver made an own firewall: the node then carries both tags.
         firewall_tag = next((str(t)[:255] for t in _node_tags(args) if str(t).startswith("eng-")), None)
         existing = db.scalar(
             select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
@@ -317,6 +346,7 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             row.ip = node.get("ip")
             row.role = str(args.get("role"))[:120] if args.get("role") else None
             row.firewall_tag = firewall_tag
+            row.own_firewall_tag = node.get("own_firewall_tag")
             row.notes = None
             # Keep a link that stays: a second one for the same engagement would break the unique pair.
             row.engagement_links = [
@@ -362,7 +392,7 @@ _catalog_cache: dict[str, tuple[float, dict[str, list[dict]]]] = {}
 
 def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
                      force: bool = False) -> dict[str, list[dict]]:
-    """Return ``{"sizes": [...], "images": [...], "regions": [...]}`` as ``{id, label}`` dicts for the
+    """Return ``{"sizes": [...], "images": [...], "regions": [...]}`` as ``{id, label, group}`` dicts for the
     provision form's dropdowns, cached per provider for ``_CATALOG_TTL_SECONDS``.
 
     Fail-soft: if a real-provider probe raises (bad credentials, network, rate limit), fall back to the
@@ -377,9 +407,9 @@ def provider_catalog(provider: str = "null", *, secrets: dict | None = None,
     try:
         driver = get_compute(provider, secrets=secrets)
         catalog = {
-            "sizes": [{"id": o.id, "label": o.label} for o in driver.list_sizes()],
-            "images": [{"id": o.id, "label": o.label} for o in driver.list_images()],
-            "regions": [{"id": o.id, "label": o.label} for o in driver.list_regions()],
+            "sizes": [asdict(o) for o in driver.list_sizes()],
+            "images": [asdict(o) for o in driver.list_images()],
+            "regions": [asdict(o) for o in driver.list_regions()],
         }
         # An empty axis (a backend that cannot enumerate, like Incus) falls back so the picker is usable.
         if not all(catalog.values()):
@@ -402,9 +432,9 @@ def _null_catalog() -> dict[str, list[dict]]:
     from registrar.drivers import NullCompute
     n = NullCompute()
     return {
-        "sizes": [{"id": o.id, "label": o.label} for o in n.list_sizes()],
-        "images": [{"id": o.id, "label": o.label} for o in n.list_images()],
-        "regions": [{"id": o.id, "label": o.label} for o in n.list_regions()],
+        "sizes": [asdict(o) for o in n.list_sizes()],
+        "images": [asdict(o) for o in n.list_images()],
+        "regions": [asdict(o) for o in n.list_regions()],
     }
 
 
@@ -429,10 +459,21 @@ def resolve_relay_ip(host: str) -> str | None:
         return None
 
 
+def resolve_bridge_source(source: str | None) -> str | None:
+    """The configured guacd source as an address a NEW box can see, or None. The bridge often runs beside
+    lotek on loopback, which no rule on a remote box can match; the relay rule covers that case."""
+    source = (source or "").strip()
+    address = source if "/" in source else resolve_relay_ip(source)
+    try:
+        network = ipaddress.ip_network(address or "", strict=False)
+    except ValueError:
+        return None
+    return None if network.is_loopback else address
+
+
 def _configured_relay_ip() -> str | None:
-    """The resolved relay IP from the configured ``fw_relay_host``, or None. Fail-soft: outside a Flask app
-    context (a pure service-level unit test), or with no network, this returns None and the caller simply
-    skips the relay re-assert — it never raises."""
+    """The resolved relay IP from the configured ``fw_relay_host``, or None. With no network, or on any
+    error, this returns None and never raises. The caller must then refuse (:func:`_with_relay_reach`)."""
     try:
         from registrar.deps import firewall_defaults
         relay_host = (firewall_defaults().get("relay_host") or "").strip()
@@ -441,9 +482,21 @@ def _configured_relay_ip() -> str | None:
     return resolve_relay_ip(relay_host) if relay_host else None
 
 
+def _with_relay_reach(rules: list[dict], args: dict, *, is_windows: bool) -> list[dict]:
+    """``rules`` with lotek's own rule in them, or ``ValueError``: no rule set reaches a provider without it.
+
+    The relay is resolved now. If that fails, the address that :func:`stage` stored counts."""
+    relay_ip = _configured_relay_ip() or args.get("relay_ip")
+    if not relay_ip:
+        raise ValueError("the relay host does not resolve, so lotek could lose its access. Nothing was "
+                         "changed. Check the relay host setting, then send the request again")
+    return ensure_relay_reach(rules, relay_ip=relay_ip, is_windows=is_windows)
+
+
 def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
                               extra_sources: list[str] | None = None, is_windows: bool = False,
-                              outbound_open: bool = True, resolve=None) -> dict:
+                              outbound_open: bool = True, extra_rules: list[dict] | None = None,
+                              resolve=None) -> dict:
     """Resolve the relay host and compose the engagement firewall.
 
     Returns ``{"relay_ip": <ip|None>, "rules": [...]}``. When the relay cannot be resolved, ``relay_ip`` is
@@ -454,7 +507,7 @@ def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None
     relay_ip = resolve(relay_host)
     rules = compose_firewall_rules(relay_ip=relay_ip, operator_ip=operator_ip,
                                    extra_sources=extra_sources, is_windows=is_windows,
-                                   outbound_open=outbound_open)
+                                   outbound_open=outbound_open, extra_rules=extra_rules)
     return {"relay_ip": relay_ip, "rules": rules}
 
 
@@ -466,7 +519,23 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
         if verb == "list_nodes":
             return {"nodes": [n.__dict__ for n in d.list_nodes()]}
         if verb == "create_node":
-            filled = provision_args(args)
+            filled = dict(args)
+            extra: dict = {}
+            if args.get("firewall_rules") is not None:
+                # Same guarantee as set_firewall_rules below, for the same reason: lotek's own rule is
+                # re-asserted here and never depends on the caller having sent it.
+                extra["firewall_rules"] = filled["firewall_rules"] = _with_relay_reach(
+                    normalize_rules(args["firewall_rules"]), args,
+                    is_windows=is_windows_image(args.get("image")))
+            filled = provision_args(filled)
+            if extra and not d.has_provider_firewall:
+                # Only the ufw can carry the rules here. It does when the cloud-init was rendered from them,
+                # not when the caller sent its own or no username, and never on Windows.
+                rendered = filled.get("user_data") and not args.get("user_data")
+                if not rendered or is_windows_image(args.get("image")):
+                    raise ValueError(f"{provider} has no firewall that Registrar can set, and the server's "
+                                     "own ufw would not get firewall_rules. Nothing was created. Use a Linux "
+                                     "image, send a username and leave out user_data")
             return {"node": d.create_node(
                 name=filled.get("name", "node"),
                 size=filled.get("size", "s-1vcpu-1gb"),
@@ -475,6 +544,7 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
                 image=filled.get("image"),
                 user_data=filled.get("user_data"),
                 tags=filled.get("tags"),
+                **extra,
             ).__dict__}
         if verb == "destroy_node":
             return {"destroyed": d.destroy_node(args.get("provider_ref", ""))}
@@ -487,22 +557,14 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
         if verb == "upload_ssh_key":
             return {"key": d.upload_ssh_key(name=args.get("name", ""), public_key=args.get("public_key", ""))}
         if verb == "set_firewall_rules":
-            rules = args.get("rules")
-            if not rules:
-                # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
-                # fills `source` from the configured guacd_source; an explicit caller value is honored.
-                rules = default_firewall_rules(source=args.get("source"))
+            # Only what the approver saw: a `source` became rules in _with_explicit_rules, or opens nothing.
+            rules = normalize_rules([] if args.get("rules") is None else args["rules"])
             # Re-assert lotek reach UNCONDITIONALLY on every edit, from EVERY surface: the relay SSH:22
             # (+ RDP:3389 on Windows) rule is non-removable, so a firewall edit can never lock lotek out of a
-            # box it provisioned. The relay IP is the caller's threaded `relay_ip` when present, else is
-            # resolved HERE from the configured `fw_relay_host` — so the guarantee does not depend on a caller
-            # remembering to thread it (an invariant that relied on a caller-supplied arg was no invariant).
-            relay_ip = args.get("relay_ip")
-            if not relay_ip:
-                relay_ip = _configured_relay_ip()
-            if relay_ip:
-                rules = ensure_relay_reach(rules, relay_ip=relay_ip,
-                                           is_windows=bool(args.get("is_windows")))
+            # box it provisioned. The relay IP is resolved HERE from the configured `fw_relay_host`, so the
+            # guarantee does not depend on a caller remembering to thread it (an invariant that relied on a
+            # caller-supplied arg was no invariant). Unresolved -> refused: an update replaces every rule.
+            rules = _with_relay_reach(rules, args, is_windows=bool(args.get("is_windows")))
             return {"firewall": d.set_firewall_rules(args.get("provider_ref", ""), rules=rules)}
     if verb in ("list_records", "upsert_record", "register_domain", "delete_record"):
         d = get_dns(provider)
@@ -570,7 +632,7 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     No staged row is written: the action is direct. It is auditable as a single-actor confirm-tier
     ``executing`` → ``executed`` pair with no preceding ``staged`` event.
     """
-    args = args or {}
+    args = _with_explicit_rules(verb, args or {})
     if tier_of(verb) is not Tier.confirm:
         raise ValueError(f"verb '{verb}' is not confirm-tier; use execute_direct for direct-tier verbs")
     if not is_interactive:
@@ -615,9 +677,15 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
           initiator_id: uuid.UUID | None, engagement_id=None, actor: str | None = None,
           host_audit=None) -> StagedAction:
     """Record a confirm-tier action as PENDING. It does NOT execute — approval is a separate, gated step."""
-    args = args or {}
+    args = _with_explicit_rules(verb, args or {})
     if tier_of(verb) is Tier.direct:
         raise ValueError(f"verb '{verb}' is direct-tier; stage() is for confirm-tier verbs")
+    if verb == "set_firewall_rules" or args.get("firewall_rules") is not None:
+        # The relay's address of this day, for an approval on a day when it does not resolve. Always ours:
+        # a caller's own value would put lotek's rule on an address of their choice.
+        args = {k: v for k, v in args.items() if k != "relay_ip"}
+        if relay_ip := _configured_relay_ip():
+            args["relay_ip"] = relay_ip
     row = StagedAction(verb=verb, provider=provider, args_json=json.dumps(args), initiator_id=initiator_id,
                        engagement_id=engagement_id, status="pending", created_at=datetime.now(UTC))
     db.add(row)
@@ -870,7 +938,9 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
 
     Derived on every read, so it needs no scheduler, and it clears when a firewall lands. It only FLAGS:
     teardown is ``destroy_node``, which a human must approve (INV-EXT-02). The evidence is the executed
-    audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it.
+    audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it. A node with
+    its OWN firewall (``own_firewall_tag``) is never flagged: the driver reports that tag only after the
+    provider accepted the firewall, and no caller can set one (``_authorize_target``).
     """
     cutoff = (now or datetime.now(UTC)) - FIREWALL_GRACE
     fenced = {
@@ -885,6 +955,7 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
         if s.kind is ServerKind.transient and s.provider_ref
         and s.state not in (ServerState.missing, ServerState.destroyed)
         and s.created_at.replace(tzinfo=UTC) <= cutoff  # stored as naive UTC
+        and not s.own_firewall_tag
         and (s.firewall_tag is None or (s.provider, f"ref={s.firewall_tag}") not in fenced)
     }
 

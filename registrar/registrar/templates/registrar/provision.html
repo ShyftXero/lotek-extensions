@@ -12,6 +12,7 @@
   fieldset.pv-fs{border:1px solid #1d3346;border-radius:8px;margin:0 0 18px;padding:14px 16px 6px}
   fieldset.pv-fs legend{padding:0 8px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6ea8c4}
   .pv-field{display:block;margin:0 0 14px}
+  .pv-field[hidden],.pv-tag[hidden]{display:none}
   .pv-field>.lab{display:block;font-size:12px;color:#9fb2c0;margin:0 0 4px}
   .pv-input,.pv-select,.pv-area{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;
     background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px}
@@ -27,38 +28,47 @@
   .pv-btn.ghost{border-color:#27455c;background:#0d1a26;color:#9fb2c0;text-decoration:none;display:inline-block}
   .pv-mini{padding:5px 9px;font-size:11px;border:1px solid #27455c;background:#0d1a26;color:#9fb2c0;border-radius:5px;cursor:pointer}
   .pv-btn:focus-visible,.pv-mini:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
-  .pv-fw input[type=checkbox]{accent-color:#37c9d6}
+  .pv-hide{position:absolute;width:1px;height:1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%)}
+  .pv-check{display:flex;gap:8px;align-items:center;margin:0 0 12px;font-size:13px;color:#cfe0ec}
+  .pv-check input{accent-color:#37c9d6;margin:0;flex:none}
+  .pv-check input:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
   .pv-card{border:1px solid #1d3346;border-radius:8px;padding:14px 16px;background:#0b141d;align-self:start;position:sticky;top:16px}
   .pv-card h2{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6ea8c4;margin:0 0 10px}
   .pv-sum{list-style:none;margin:0;padding:0;font-size:12px}
   .pv-sum li{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px dashed #16293a}
   .pv-sum li .k{color:#97abb9}.pv-sum li .v{color:#dfe9f0;font-family:ui-monospace,Menlo,Consolas,monospace;text-align:right;word-break:break-all}
-  .pv-fw{font-size:12px;color:#a7bac8}
-  .pv-fw table{width:100%;border-collapse:collapse;margin:6px 0 2px;font-size:12px}
-  .pv-fw th{text-align:left;color:#6ea8c4;font-weight:600;padding:3px 6px;border-bottom:1px solid #16293a}
-  .pv-fw td{padding:3px 6px;border-bottom:1px solid #10202e;font-family:ui-monospace,Menlo,Consolas,monospace;color:#cfe0ec}
+  .pv-key{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
+  .pv-rules{border-top:1px solid #1d3346;padding:12px 0 8px;font-size:12px;color:#a7bac8}
+  .pv-rules .pv-row{justify-content:space-between}
+  .pv-rules table{width:100%;border-collapse:collapse;margin:8px 0 2px}
+  .pv-rules th{text-align:left;color:#6ea8c4;font-weight:600;padding:3px 6px;border-bottom:1px solid #16293a}
+  .pv-rules td{padding:4px 6px;border-bottom:1px solid #10202e;font-family:ui-monospace,Menlo,Consolas,monospace;color:#cfe0ec}
+  .pv-rules td:last-child{overflow-wrap:anywhere}
   .pv-tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;background:#0f2a1a;color:#8ff0b0;border:1px solid #2f6b3f}
   .pv-tag.warn{background:#2a220f;color:#f0d98f;border-color:#6b5a2f}
 </style>
 {% endblock %}
 
+{# A selected value that the provider's list lacks stays selected and is named. Otherwise the browser would
+   silently select the first entry of the list. #}
+{% macro missing_option(axis, show=true) %}{% if show and axis in not_offered %}<option value="{{ not_offered[axis] }}" selected>{{ not_offered[axis] }} (not offered)</option>{% endif %}{% endmacro %}
+{% macro missing_note(axis) %}{% if axis in not_offered %}<span class="pv-err"><code>{{ not_offered[axis] }}</code> is not in the list of this provider. Choose one that is.</span>{% endif %}{% endmacro %}
+
 {% block content %}
 <div class="pv-wrap">
-  {% if errors.get('form') %}<div class="pv-banner" role="alert">{{ errors['form'] }}</div>{% endif %}
+  {% if errors %}<div class="pv-banner" role="alert">{{ errors.get('form') or 'No server was created. Correct the marked fields below.' }}</div>
+  {% elif fw.error %}<div class="pv-banner" role="alert">This firewall cannot be used yet. Correct it below before you submit.</div>{% endif %}
 
   {% if self_serve %}
-  <div class="pv-mode">You provision <strong>directly</strong> — submitting creates the server now (self-serve). The box boots fail-closed: its host firewall (ufw) allows only the configured guacd source, so it is not world-exposed at first boot.</div>
+  <p class="pv-lead">This server is created as soon as you submit. Its firewall is in force before it boots.</p>
   {% else %}
-  <div class="pv-mode">You're staging because you're a PAT/agent or on the admin deny-list — submitting <strong>stages</strong> the request (two-person control), and a different operator approves it below.</div>
+  <div class="pv-mode">You cannot create a server directly. Submitting <strong>stages</strong> a request, and a different operator approves it.</div>
   {% endif %}
-
-  <p class="pv-lead">The provider token comes from the extension settings. The firewall below is a
-    <strong>preview</strong> of the target engagement posture — provider-firewall apply is not yet wired for
-    DigitalOcean. What the box actually gets at boot: its host
-    ufw, inbound locked to the configured guacd source (fail-closed if unset), outbound open.</p>
 
   <form method="post" action="{{ url_for('registrar.provision_submit') }}" id="pv-form" class="pv-grid">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">
+    {# Enter in a field presses the FIRST submit button, so that one must be the create button. #}
+    <button type="submit" class="pv-hide" tabindex="-1" aria-hidden="true"></button>
 
     <div>
       {# ---------- Target ---------- #}
@@ -67,11 +77,10 @@
 
         <label class="pv-field{{ ' bad' if errors.get('provider') }}">
           <span class="lab">Provider</span>
-          <select class="pv-select" name="provider" id="pv-provider"
-                  onchange="location='{{ url_for('registrar.provision_form') }}?provider='+this.value">
+          <select class="pv-select" name="provider" id="pv-provider">
             {% for p in providers %}<option value="{{ p }}" {{ 'selected' if p == selected_provider }}>{{ p }}</option>{% endfor %}
           </select>
-          <span class="pv-help"><code>digitalocean</code> provisions a real droplet. <code>null</code> is an in-memory dry run (no egress). Switching re-loads the size/image/region lists.</span>
+          <span class="pv-help"><code>digitalocean</code> provisions a real droplet. <code>null</code> is an in-memory dry run (no egress). Switching reloads the lists below and keeps what you entered.</span>
           {% if errors.get('provider') %}<span class="pv-err">{{ errors['provider'] }}</span>{% endif %}
         </label>
 
@@ -112,26 +121,36 @@
           <span class="lab">Size</span>
           <select class="pv-select" name="size" id="pv-size">
             {% set cur = form.get('size') or defaults.size %}
+            {{ missing_option('sizes') }}
             {% for o in catalog.sizes %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
           </select>
+          {{ missing_note('sizes') }}
         </label>
 
         <label class="pv-field">
           <span class="lab">Region</span>
           <select class="pv-select" name="region" id="pv-region">
             {% set cur = form.get('region') or defaults.region %}
+            {{ missing_option('regions') }}
             {% for o in catalog.regions %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
           </select>
+          {{ missing_note('regions') }}
         </label>
 
         <label class="pv-field">
           <span class="lab">Image</span>
           <select class="pv-select" name="image" id="pv-image">
-            {% set cur = form.get('image') or defaults.image %}
+            {% set cur = form.get('image', defaults.image) %}
             <option value="" {{ 'selected' if not cur }}>(default — Ubuntu 22.04)</option>
-            {% for o in catalog.images %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+            {{ missing_option('images', show=cur) }}
+            {% for distro, options in catalog.images|groupby('group') %}
+            <optgroup label="{{ distro or 'Other' }}">
+              {% for o in options %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+            </optgroup>
+            {% endfor %}
           </select>
-          <span class="pv-help">A Windows image closes RDP:3389 to the world — it is opened only to lotek (and your IP, if added).</span>
+          {{ missing_note('images') }}
+          <span class="pv-help">On a Windows image, RDP (3389) is open only to lotek, and to your IP if you add it.</span>
         </label>
       </fieldset>
 
@@ -145,11 +164,22 @@
           <span class="pv-help">The engagement user created on the box (cloud-init).</span>
         </label>
 
+        {% if saved_keys %}
+        <div class="pv-field" role="group" aria-labelledby="pv-saved-keys">
+          <span class="lab" id="pv-saved-keys">My saved SSH keys</span>
+          {% for k in saved_keys %}
+          <label class="pv-check">
+            <input type="checkbox" name="ssh_keys" value="{{ k.value }}" {{ 'checked' if k.checked }}>
+            <span class="pv-key">{{ k.label }}</span>
+          </label>
+          {% endfor %}
+        </div>
+        {% endif %}
         <label class="pv-field{{ ' bad' if errors.get('ssh_public_key') }}">
-          <span class="lab">SSH public key</span>
+          <span class="lab">{{ 'More SSH public keys' if saved_keys else 'SSH public keys' }}</span>
           <textarea class="pv-area" name="ssh_public_key" rows="3"
                     placeholder="ssh-ed25519 AAAA... you@host">{{ form.get('ssh_public_key', '') }}</textarea>
-          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Its private key stays on your machine. <em>(Picking from saved keys / adding 0-or-more needs a core hook — planned.)</em></span>
+          <span class="pv-help">One public key per line. With no key, nobody can log in over SSH. Save your own keys on your lotek Account page to pick them here.</span>
           {% if errors.get('ssh_public_key') %}<span class="pv-err">{{ errors['ssh_public_key'] }}</span>{% endif %}
         </label>
 
@@ -162,30 +192,46 @@
       {# ---------- Networking / firewall ---------- #}
       <fieldset class="pv-fs">
         <legend>Networking / firewall</legend>
-        {% if errors.get('firewall') %}<span class="pv-err" style="margin:0 0 8px">{{ errors['firewall'] }}</span>{% endif %}
-        <div class="pv-fw">
-          <div>Relay <code>{{ fw.relay_host }}</code> →
-            {% if fw_preview.relay_ip %}<span class="pv-tag">{{ fw_preview.relay_ip }}</span> — lotek's relay in the target firewall.{% else %}<span class="pv-tag warn">unresolved</span> — the relay rule is skipped until it resolves.{% endif %}
+        {% if fw.error %}<div class="pv-banner" role="alert">{{ fw.error }}</div>{% endif %}
+        <label class="pv-check">
+          <input type="checkbox" name="fw_add_current_ip" value="1" {{ 'checked' if fw.add_ip }} {{ 'disabled' if not fw.current_ip }}>
+          <span>Allow SSH from my current IP{% if fw.current_ip %} (<code>{{ fw.current_ip }}</code>){% endif %}</span>
+        </label>
+        <label class="pv-field">
+          <span class="lab">More inbound rules</span>
+          <textarea class="pv-area" name="fw_inbound_rules" rows="2" placeholder="tcp 443 0.0.0.0/0">{{ fw.inbound_text }}</textarea>
+          <span class="pv-help">One per line: protocol, port, source. Ports: <code>443</code>, <code>8000-9000</code> or <code>all</code>. <code>0.0.0.0/0</code> is the whole internet.</span>
+        </label>
+        <label class="pv-check">
+          <input type="checkbox" name="fw_outbound_open" id="pv-out-open" value="1" {{ 'checked' if fw.outbound_open }}>
+          <span>Allow all outbound traffic</span>
+        </label>
+        <label class="pv-field" id="pv-out-rules">
+          <span class="lab">Outbound rules</span>
+          <textarea class="pv-area" name="fw_outbound_rules" rows="2" placeholder="tcp 443 0.0.0.0/0">{{ fw.outbound_text }}</textarea>
+          <span class="pv-help">Used only when outbound traffic is restricted. Without DNS (<code>udp 53</code>) and web access, the first-boot packages cannot install.</span>
+        </label>
+
+        <div class="pv-rules">
+          <div class="pv-row">
+            <strong>Resulting firewall</strong>
+            <span role="status"><span class="pv-tag warn" id="pv-stale" hidden>out of date</span></span>
+            <button type="submit" name="reload" value="1" formnovalidate class="pv-mini" id="pv-reload">Update preview</button>
           </div>
-          <p class="pv-help" style="margin:2px 0 4px"><strong>Preview</strong> of the target engagement firewall (inbound allowed only from these sources). Not applied to DigitalOcean boxes yet — the live control is the box's cloud-init ufw at boot (inbound = guacd source).</p>
           <table>
-            <thead><tr><th>dir</th><th>proto</th><th>port</th><th>source / dest</th></tr></thead>
+            <thead><tr><th>Direction</th><th>Protocol</th><th>Port</th><th>Address</th></tr></thead>
             <tbody>
-              {% for r in fw_preview.rules %}
+              {% for r in fw.rows %}
               <tr>
                 <td>{{ r.direction }}</td><td>{{ r.protocol }}</td><td>{{ r.port }}</td>
-                <td>{{ r.source if r.direction == 'inbound' else r.destination }}</td>
+                <td>{{ r.address }}
+                  {% if r.direction == 'inbound' and r.address == fw.relay_ip and r.port in (22, 3389) %}<span class="pv-tag">lotek, always kept</span>{% endif %}
+                  {% if r.world_open %}<span class="pv-tag warn">whole internet</span>{% endif %}</td>
               </tr>
               {% endfor %}
             </tbody>
           </table>
-          <label class="pv-field" style="margin:8px 0 0">
-            <span class="pv-row" style="font-size:12px;color:#9fb2c0">
-              <input type="checkbox" name="fw_add_current_ip" value="1" {{ 'checked' if form.get('fw_add_current_ip') or fw.allow_current_ip }}>
-              Also allow my current IP{% if current_ip %} (<code>{{ current_ip }}</code>){% endif %} inbound
-            </span>
-            <span class="pv-help">Adds your IP to the target firewall preview. Updates on submit. (The box's live egress is open at boot regardless of the preview.)</span>
-          </label>
+          <p class="pv-help">{% if fw.relay_ip == fw.relay_host %}{% elif fw.relay_ip %}<code>{{ fw.relay_ip }}</code> is <code>{{ fw.relay_host }}</code> today.{% else %}<span class="pv-tag warn">unresolved</span> <code>{{ fw.relay_host }}</code> has no address right now, so no server can be created.{% endif %} All other inbound traffic is blocked.</p>
         </div>
       </fieldset>
 
@@ -205,8 +251,8 @@
         <li><span class="k">region</span><span class="v" id="sum-region">{{ form.get('region') or defaults.region }}</span></li>
         <li><span class="k">image</span><span class="v" id="sum-image">{{ form.get('image') or defaults.image or 'ubuntu 22.04' }}</span></li>
         <li><span class="k">user</span><span class="v" id="sum-user">{{ form.get('username') or defaults.username }}</span></li>
-        <li><span class="k">inbound (target)</span><span class="v">{{ fw_preview.relay_ip or fw.relay_host }} only</span></li>
-        <li><span class="k">outbound (target)</span><span class="v">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
+        <li><span class="k">inbound</span><span class="v" id="sum-inbound">{{ fw.rows|selectattr('direction', 'equalto', 'inbound')|list|length }} rule(s)</span></li>
+        <li><span class="k">outbound</span><span class="v" id="sum-outbound">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
       </ul>
     </aside>
   </form>
@@ -234,6 +280,27 @@
   ['pv-name','pv-size','pv-region','pv-image'].forEach(function(id){
     var e=document.getElementById(id); if(e) e.addEventListener('input',sync);
   });
+  var prov=document.getElementById('pv-provider'), reload=document.getElementById('pv-reload');
+  if(prov&&reload) prov.addEventListener('change',function(){prov.form.requestSubmit(reload);});
+  var open=document.getElementById('pv-out-open'), rules=document.getElementById('pv-out-rules');
+  function egress(){rules.hidden=open.checked;}
+  if(open&&rules){open.addEventListener('change',egress);egress();}
+  // The server works out the rule table. Once an entry differs from what it was rendered with, say so.
+  var form=document.getElementById('pv-form'), image=document.getElementById('pv-image');
+  var stale=document.getElementById('pv-stale'), inbound=document.getElementById('sum-inbound');
+  var shown=inbound.textContent, windows=/windows/i, wasWindows=false;
+  Array.prototype.forEach.call(image.options,function(o){if(o.defaultSelected)wasWindows=windows.test(o.value);});
+  function firewall(){
+    var old=windows.test(image.value)!==wasWindows;
+    form.querySelectorAll('[name^=fw_]').forEach(function(e){
+      if(e.type==='checkbox'?e.checked!==e.defaultChecked:e.value!==e.defaultValue) old=true;
+    });
+    stale.hidden=!old;
+    inbound.textContent=old?'update the preview':shown;
+    set('sum-outbound',open.checked?'open':'restricted');
+  }
+  form.addEventListener('input',firewall);
+  window.addEventListener('pageshow',firewall);
   var un=document.querySelector('[name=username]'); if(un) un.addEventListener('input',sync);
   sync();
 })();

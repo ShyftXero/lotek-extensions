@@ -256,16 +256,16 @@ def test_a_link_change_sent_as_an_action_is_only_staged(add, links, client, verb
 # ── acting on shared infra ───────────────────────────────────────────────────────────────────────────
 
 
-def _run(session_factory, path, *, operates_on, verb, args):
+def _run(session_factory, path, *, operates_on, verb, args, provider="null"):
     """Run a confirm-tier verb for engagement A, by approval or by self-serve."""
     def can(eid):
         return eid in operates_on
 
     with session_factory() as db:
         if path == "self_serve":
-            return service.execute_self_serve(db, verb=verb, args=args, engagement_id=A, is_interactive=True,
-                                              can_write=True, can_operate_on=can)
-        staged = StagedAction(verb=verb, provider="null", args_json=json.dumps(args),
+            return service.execute_self_serve(db, verb=verb, provider=provider, args=args, engagement_id=A,
+                                              is_interactive=True, can_write=True, can_operate_on=can)
+        staged = StagedAction(verb=verb, provider=provider, args_json=json.dumps(args),
                               engagement_id=A, initiator_id=uuid.uuid7(), status="pending")
         db.add(staged)
         db.commit()
@@ -301,6 +301,32 @@ def test_a_firewall_over_a_shared_server_needs_every_operator(add, session_facto
     with pytest.raises(ApprovalDenied, match="linked to an engagement you are not an operator on"):
         _run(session_factory, path, operates_on={A}, verb="set_firewall_rules", args=FIREWALL)
     done = _run(session_factory, path, operates_on={A, B}, verb="set_firewall_rules", args=FIREWALL)
+    assert done.status == "executed"
+
+
+@pytest.mark.parametrize("path", ["approve", "self_serve"])
+@pytest.mark.parametrize("provider", ["null", "digitalocean"])
+def test_a_server_with_its_own_firewall_is_still_under_that_of_its_engagement(
+        session_factory, client, hooks, links, do_api, monkeypatch, provider, path):
+    """The provider adds up both firewalls, so A's still opens ports on the server that B uses too."""
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "tok")
+    _run(session_factory, path, operates_on={A}, verb="create_node", provider=provider,
+         args={"name": "redirector", "engagement_id": str(A), "firewall_rules": FIREWALL["rules"]})
+    with session_factory() as db:
+        server = db.scalars(select(Server)).one()
+        sid = server.id
+        service.link_engagement(db, server, B, can_operate_on=lambda _e: True, is_admin=False, actor="x")
+
+    with pytest.raises(ApprovalDenied, match="linked to an engagement you are not an operator on"):
+        _run(session_factory, path, operates_on={A}, verb="set_firewall_rules", args=FIREWALL,
+             provider=provider)
+    _operator(hooks, A, B)
+    page = client.get(f"/registrar/servers/{sid}/engagements").get_data(as_text=True)
+    assert page.count("its firewall belongs to this engagement") == 1
+    assert "firewall" in _change(client, "servers", sid, "unlink", A).location
+    assert links(Server, sid) == [A, B]
+    done = _run(session_factory, path, operates_on={A, B}, verb="set_firewall_rules", args=FIREWALL,
+                provider=provider)
     assert done.status == "executed"
 
 

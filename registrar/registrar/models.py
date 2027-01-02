@@ -38,8 +38,11 @@ class Server(Base, UuidPk, TimestampMixin):
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     role: Mapped[str | None] = mapped_column(String(120), nullable=True)  # e.g. "redirector", "c2"
     # The engagement tag (``eng-<id>``) the node was CREATED with. A provider firewall attaches by tag, so
-    # a node without one is never covered, whatever its engagement_id says.
+    # a node without one is never covered by an engagement firewall, whatever its links say.
     firewall_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # The tag of the node's own firewall (``box-...``), if it has one. It comes on top of ``firewall_tag``
+    # and never in its place: the provider adds up the firewalls of both tags.
+    own_firewall_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     destroyed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 

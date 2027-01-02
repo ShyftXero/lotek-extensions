@@ -386,14 +386,9 @@ def test_provision_submit_requires_name(app, client, session_factory):
         assert db.scalars(select(Server)).all() == []
 
 
-def test_provision_submit_requires_valid_ssh_key(app, client, session_factory):
-    # missing key -> rejected (fail-open guard: no key means no cloud-init/ufw baseline)
+def test_provision_submit_refuses_a_malformed_ssh_key(app, client, session_factory):
     from tests.conftest import install_setting
     install_setting(app, fw_relay_host="203.0.113.1")
-    r = client.post("/registrar/provision", data={"name": "no-key", "provider": "null"})
-    assert r.status_code == 400
-    assert b"no-key" in r.data  # the name is preserved on re-render
-    # malformed key -> rejected
     r = client.post("/registrar/provision", data={
         "name": "bad-key", "provider": "null", "ssh_public_key": "not a key\nruncmd: evil"})
     assert r.status_code == 400

@@ -12,15 +12,21 @@ from flask import Blueprint, abort, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from registrar._version import __version__
-from registrar.cloudinit import _safe_public_key
+from registrar.cloudinit import (
+    _safe_public_key,
+    is_windows_image,
+    normalize_rule,
+    normalize_rules,
+    parse_firewall_rules,
+)
 from registrar.deps import (
     current_actor_id,
     current_actor_is_admin,
     current_actor_username,
     default_engagement_id,
-    firewall_default_args,
     firewall_defaults,
     get_config,
+    guacd_firewall_source,
     host_audit,
     host_can_operate_on,
     host_can_write,
@@ -28,10 +34,12 @@ from registrar.deps import (
     host_visible_engagement_ids,
     host_visible_engagements,
     operator_denied,
+    operator_ssh_keys,
     provider_secrets,
     provision_defaults,
     resolve_staged_engagement,
 )
+from registrar.drivers import DEFAULT_IMAGE
 from registrar.enums import ServerKind
 from registrar.models import AuditRecord, Domain, Server, StagedAction
 from registrar.service import (
@@ -48,6 +56,7 @@ from registrar.service import (
     link_engagement,
     provider_catalog,
     reject,
+    resolve_bridge_source,
     stage,
     unlink_engagement,
     visible_domains,
@@ -69,7 +78,8 @@ _NAME_NOUN = ("raven", "harbor", "relay", "beacon", "cedar", "falcon", "willow",
 # The form fields carried back verbatim on a validation re-render, so a reject never wipes the operator's
 # work (closes the P0 form-wipe loop).
 _STICKY_FIELDS = ("name", "provider", "size", "region", "image", "engagement_id", "username",
-                  "ssh_public_key", "role", "fw_add_current_ip")
+                  "ssh_public_key", "role", "fw_add_current_ip", "fw_inbound_rules", "fw_outbound_open",
+                  "fw_outbound_rules")
 
 
 def _suggest_name() -> str:
@@ -77,11 +87,14 @@ def _suggest_name() -> str:
 
 
 def _client_ip() -> str:
-    """The operator's apparent source IP, to offer as an inbound-SSH source. X-Forwarded-For first hop (a
-    proxied deploy), else the socket peer. It is only a SUGGESTION the operator opts into — never trusted
-    for authorization."""
-    xff = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return xff or (request.remote_addr or "")
+    """The operator's source IP, to offer as an inbound-SSH source, or "" if there is none.
+
+    ``remote_addr`` only. The host's ProxyFix has already put the address its trusted proxy saw there. The
+    raw X-Forwarded-For header is the client's own text, and this address now opens a real firewall."""
+    try:
+        return str(ipaddress.ip_address(request.remote_addr or ""))
+    except ValueError:
+        return ""
 
 
 def _engagement_labels() -> dict[uuid.UUID, str]:
@@ -111,30 +124,86 @@ def _visible_engagement_choices() -> list[dict]:
     return choices
 
 
-def _provision_context(*, provider: str, form: dict | None = None, errors: dict | None = None) -> dict:
+def _firewall_plan(form: dict, image: str) -> dict:
+    """The firewall of the box being provisioned: what the form shows AND what the create sends, so the
+    two cannot differ. ``form`` empty -> the defaults from settings seed it.
+
+    ``error`` is set when the box must not be created: a rule is malformed, or the relay does not resolve
+    and lotek could not reach the box. The relay's IP is resolved here and travels inside the rules, so the
+    staged action and the provider firewall both hold the address of that day."""
+    fw = firewall_defaults()
+    if form:
+        add_ip, outbound_open = _truthy(form["fw_add_current_ip"]), _truthy(form["fw_outbound_open"])
+        texts = {"inbound": form["fw_inbound_rules"], "outbound": form["fw_outbound_rules"]}
+    else:
+        add_ip, outbound_open = fw["allow_current_ip"], fw["outbound_open"]
+        texts = {d: "\n".join(r.strip() for r in fw[f"{d}_rules"].split(";") if r.strip())
+                 for d in ("inbound", "outbound")}
+    extra: list[dict] = []
+    problems = []
+    for direction, text in texts.items():
+        if direction == "outbound" and outbound_open:
+            continue  # everything is allowed out already
+        for entry in text.replace(";", "\n").split("\n"):  # one by one, so a bad rule hides no good one
+            try:
+                extra += parse_firewall_rules(entry, direction=direction)
+            except ValueError as e:
+                problems.append(f"{direction.capitalize()} rule {e}.")
+    current_ip = _client_ip()
+    bridge = resolve_bridge_source(guacd_firewall_source())
+    plan = build_engagement_firewall(
+        relay_host=fw["relay_host"], operator_ip=current_ip if add_ip else None,
+        extra_sources=[bridge] if bridge else None, is_windows=is_windows_image(image),
+        outbound_open=outbound_open, extra_rules=extra)
+    if not plan["relay_ip"]:
+        problems.append(f"The relay host {fw['relay_host']} does not resolve, so lotek could not reach the "
+                        "server. Check the relay host setting, or try again.")
+    rules = plan["rules"]
+    try:
+        rules = normalize_rules(rules)
+    except ValueError as e:  # each rule is fine, but the set is not: too many of them
+        problems.append(f"Firewall: {e}.")
+    rows = [{**r, "address": r.get("source") or r.get("destination"),
+             "world_open": r["direction"] == "inbound" and _is_world_open(r.get("source"))}
+            for r in rules]
+    return {"relay_host": fw["relay_host"], "relay_ip": plan["relay_ip"], "rules": rules,
+            "rows": rows, "current_ip": current_ip, "add_ip": add_ip, "outbound_open": outbound_open,
+            "inbound_text": texts["inbound"], "outbound_text": texts["outbound"],
+            "error": " ".join(problems)}
+
+
+def _saved_key_choices(form: dict) -> list[dict]:
+    """The operator's saved keys as checkboxes. All are ticked on a fresh form; after that, their choice."""
+    choices = []
+    for line in operator_ssh_keys():
+        value = _safe_public_key(line)
+        key_type, blob = value.split()
+        comment = line.split(None, 2)[2:]
+        choices.append({"value": value, "label": " ".join([key_type, f"…{blob[-8:]}", *comment]),
+                        "checked": not form or value in form["ssh_keys"]})
+    return choices
+
+
+def _provision_context(*, provider: str, form: dict | None = None, errors: dict | None = None,
+                       firewall: dict | None = None) -> dict:
     """Everything the provision form needs, shared by the GET render and a POST validation re-render so the
-    two can never drift. Probes the selected provider's catalog (fail-soft to the null static catalog) and
-    resolves the firewall PREVIEW for the current image + current-IP opt-in."""
+    two can never drift. Probes the selected provider's catalog (fail-soft to the null static catalog)."""
     form = form or {}
     defaults = provision_defaults()
-    fw = firewall_defaults()
-    opt_ip = _truthy(form.get("fw_add_current_ip")) if form else fw["allow_current_ip"]
-    current_ip = _client_ip()
-    image = form.get("image") if form else defaults["image"]
-    is_windows = "windows" in (image or "").lower()
-    preview = build_engagement_firewall(
-        relay_host=fw["relay_host"],
-        operator_ip=current_ip if (opt_ip and current_ip) else None,
-        is_windows=is_windows, outbound_open=fw["outbound_open"],
-    )
+    image = form["image"] if form else defaults["image"]
+    catalog = provider_catalog(provider, secrets=provider_secrets())
+    # What the form selects although the list lacks it. Without a word the browser would select another one.
+    selected = {"sizes": form.get("size") or defaults["size"],
+                "regions": form.get("region") or defaults["region"], "images": image or DEFAULT_IMAGE}
     return {
         "providers": _PROVISION_PROVIDERS,
         "selected_provider": provider,
-        "catalog": provider_catalog(provider, secrets=provider_secrets()),
+        "catalog": catalog,
+        "not_offered": {axis: value for axis, value in selected.items()
+                        if value not in [o["id"] for o in catalog[axis]]},
         "defaults": defaults,
-        "fw": fw,
-        "fw_preview": preview,
-        "current_ip": current_ip,
+        "fw": firewall or _firewall_plan(form, image),
+        "saved_keys": _saved_key_choices(form),
         "suggested_name": (form.get("name") if form else "") or _suggest_name(),
         "engagement_choices": _visible_engagement_choices(),
         "self_serve": host_is_interactive() and not operator_denied(),
@@ -149,7 +218,7 @@ def _truthy(value) -> bool:
 
 # Args shown as a presence marker instead of verbatim in the approve summary (key material — not a secret,
 # but long and not decision-relevant as raw text).
-_SUMMARY_REDACT = {"ssh_public_key": "key provided"}
+_SUMMARY_REDACT = {"ssh_public_key": "key provided", "ssh_public_keys": "keys provided"}
 
 # Bare tokens that mean "the whole internet" but do not parse as a /0 network.
 _WORLD_OPEN = {"0.0.0.0", "*", "any", ""}
@@ -169,12 +238,18 @@ def _is_world_open(src) -> bool:
 
 
 def _fmt_rules(rules) -> str:
-    """One readable line per firewall rule for the approve summary, flagging world-open sources."""
+    """One readable line per firewall rule for the approve summary, flagging world-open sources. Each rule is
+    shown in the canonical form the provider gets. One that has none is shown raw: its approval is refused."""
     out = []
     for r in rules:
         if not isinstance(r, dict):
             out.append(str(r))
             continue
+        refused = ""
+        try:
+            r = normalize_rule(r)
+        except ValueError as e:
+            refused = f" ⚠REFUSED: {e}"
         direction = r.get("direction", "inbound")
         proto = r.get("protocol", "tcp")
         port = r.get("port", "all")
@@ -184,7 +259,7 @@ def _fmt_rules(rules) -> str:
         # must still flag it loudly, never hide it behind a "?").
         addr = r.get("destination" if direction == "outbound" else "source")
         flag = " ⚠WORLD-OPEN" if (not addr or _is_world_open(addr)) else ""
-        out.append(f"{direction} {proto}/{port} {addr or '(none)'}{flag}")
+        out.append(f"{direction} {proto}/{port} {addr or '(none)'}{flag}{refused}")
     return "; ".join(out) or "(none)"
 
 
@@ -201,7 +276,7 @@ def _staged_summary(args_json: str) -> dict:
     out: dict = {}
     for k, v in a.items():
         if k in _SUMMARY_REDACT:
-            out[k] = _SUMMARY_REDACT[k]
+            out[k] = f"{len(v)} {_SUMMARY_REDACT[k]}" if isinstance(v, list) else _SUMMARY_REDACT[k]
         elif k == "user_data":
             # The warning rides on the ORIGINAL key, value-side — never a derived key like "⚠ user_data"
             # that a second attacker-supplied key of the same name could collide with and overwrite,
@@ -210,7 +285,7 @@ def _staged_summary(args_json: str) -> dict:
         elif isinstance(v, (list, tuple)):
             # Non-scalars must not render as "[object Object]" / a comma-mangled blob in the modal: format
             # them server-side into a readable string, flagging world-open sources prominently.
-            out[k] = _fmt_rules(v) if k == "rules" else ", ".join(str(x) for x in v)
+            out[k] = _fmt_rules(v) if k in ("rules", "firewall_rules") else ", ".join(str(x) for x in v)
         elif isinstance(v, dict):
             out[k] = json.dumps(v, separators=(",", ":"))
         else:
@@ -287,20 +362,21 @@ def provision_form():
     STAGES a confirm-tier ``create_node`` for a different operator to approve — "an agent may stage, never
     fire" still holds, and a denied operator also cannot be the approver.
 
-    ``?provider=`` re-probes a different provider's catalog (the provider <select> reloads the page)."""
+    ``?provider=`` opens the form on another provider than the default one."""
     if not host_can_write():
         abort(403)
-    provider = request.args.get("provider") or _PROVISION_PROVIDERS[0]
+    provider = request.args.get("provider") or provision_defaults()["provider"]
     if provider not in _PROVISION_PROVIDERS:
         provider = _PROVISION_PROVIDERS[0]
     return render_template("registrar/provision.html", **_provision_context(provider=provider))
 
 
-def _rerender_form(provider: str, form: dict, errors: dict):
+def _rerender_form(provider: str, form: dict, errors: dict, firewall: dict | None = None):
     """Re-render the form with the operator's values + per-field errors (HTTP 400). This is the sticky path:
     a validation failure never discards what was typed (closes the P0 form-wipe loop)."""
     return render_template("registrar/provision.html",
-                           **_provision_context(provider=provider, form=form, errors=errors)), 400
+                           **_provision_context(provider=provider, form=form, errors=errors,
+                                                firewall=firewall)), 400
 
 
 @bp.post("/provision")
@@ -309,15 +385,16 @@ def provision_submit():
     denied operator). On any error the form is RE-RENDERED with every value preserved and per-field errors —
     PRG (redirect) only on success.
 
-    Firewall: the box boots with its cloud-init ufw locked to the admin's authoritative guacd source
-    (``firewall_default_args`` — fail-closed if unset); outbound is open at boot. The engagement firewall
-    shown in the form (relay inbound, egress posture, the operator's opt-in current IP) is a PREVIEW of the
-    target posture — the provider-firewall apply is not yet wired for DigitalOcean (libcloud has no DO
-    firewall API), tracked in #451 — so this route does not resolve or require the relay at create time."""
+    ``reload`` renders the form again with the values as they are, for a switched provider or a fresh
+    firewall preview. It creates nothing.
+
+    Firewall: one rule set (``_firewall_plan``) goes to the provider firewall and to the box's own ufw. A
+    relay that does not resolve refuses the create: lotek must always be able to reach the box."""
     if not host_can_write():
         abort(403)
     f = request.form
-    form = {k: f.get(k, "") for k in _STICKY_FIELDS}
+    form: dict = {k: f.get(k, "") for k in _STICKY_FIELDS}
+    form["ssh_keys"] = f.getlist("ssh_keys")
     errors: dict[str, str] = {}
 
     name = (f.get("name") or "").strip()
@@ -327,17 +404,20 @@ def provision_submit():
     if provider not in _PROVISION_PROVIDERS:
         errors["provider"] = f"Unknown provider {provider!r}."
         provider = _PROVISION_PROVIDERS[0]
+    if f.get("reload"):
+        return render_template("registrar/provision.html", **_provision_context(provider=provider, form=form))
+
+    image = form["image"].strip()
+    firewall = _firewall_plan(form, image)
+    if firewall["error"]:
+        errors["firewall"] = firewall["error"]
 
     username = (f.get("username") or "operator").strip() or "operator"
-    # Username + a valid SSH key are REQUIRED: provision_args only renders the locked-down cloud-init
-    # (engagement user, injected key, ufw default-deny baseline) when BOTH are present, so a keyless box
-    # would boot with no host firewall (fail-open). Requiring them keeps every box fail-closed at first boot.
-    pubkey = (f.get("ssh_public_key") or "").strip()
-    if not pubkey:
-        errors["ssh_public_key"] = ("An SSH public key is required — it is how you reach the box and what "
-                                    "arms the locked-down cloud-init/ufw baseline.")
-    elif _safe_public_key(pubkey) == "":
-        errors["ssh_public_key"] = ("That is not a valid single-line SSH public key "
+    # Zero keys is fine: the username alone arms the locked-down cloud-init (ufw default-deny baseline).
+    pasted = [line.strip() for line in form["ssh_public_key"].splitlines() if line.strip()]
+    keys = [*form["ssh_keys"], *pasted]
+    if not all(_safe_public_key(key) for key in keys):
+        errors["ssh_public_key"] = ("Each line must be one valid SSH public key "
                                     "(expected: <type> <base64> [comment]).")
 
     cfg = get_config()
@@ -354,25 +434,18 @@ def provision_submit():
             engagement_id = None
 
         if errors:
-            return _rerender_form(provider, form, errors)
+            return _rerender_form(provider, form, errors, firewall)
 
-        args: dict = {"name": name, "username": username, "ssh_public_key": pubkey,
+        args: dict = {"name": name, "username": username, "ssh_public_keys": keys,
                       "size": (f.get("size") or "s-1vcpu-1gb").strip(),
                       "region": (f.get("region") or "nyc1").strip(),
                       "engagement_id": str(engagement_id)}
         role = (f.get("role") or "").strip()
         if role:
             args["role"] = role
-        image = (f.get("image") or "").strip()
         if image:
             args["image"] = image
-        # Firewall source stays AUTHORITATIVE to the admin's configured guacd source (fail-closed if unset),
-        # so the guacd SSH bridge keeps reach and we never override it with a hardcoded host. The engagement's
-        # lotek-relay-default inbound posture (plus the operator's opt-in IP / outbound / Windows RDP) is
-        # composed by the firewall ENGINE and shown in the form preview; it is applied to the PROVIDER
-        # firewall by set_firewall_rules (auto-apply-at-create is a tracked follow-up, #451), not by
-        # hijacking the cloud-init ufw source here.
-        args = firewall_default_args("create_node", args)
+        args["firewall_rules"] = firewall["rules"]
 
         # Self-serve: an interactive, non-denied operator provisions directly. A PAT/agent (not interactive)
         # or a denied operator (admin deny-list) falls back to the two-person staged path.
@@ -387,7 +460,7 @@ def provision_submit():
                     can_operate_on=host_can_operate_on, is_admin=current_actor_is_admin(),
                     denied=denied, host_audit=host_audit(), secrets=provider_secrets())
             except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
-                return _rerender_form(provider, form, {"form": str(e)})
+                return _rerender_form(provider, form, {"form": str(e)}, firewall)
             except Exception:  # noqa: BLE001 - a driver/provider failure must surface as a form error, not a 500
                 # Do not leak the driver exception (it can carry request bodies / token fragments) into the
                 # UI; log it server-side under a correlation ref and show only that ref.
@@ -395,7 +468,7 @@ def provision_submit():
                 logging.getLogger("registrar").exception("self-serve provision failed ref=%s", ref)
                 return _rerender_form(provider, form, {"form": (
                     f"Provision failed (ref {ref}). Check the registrar provider token/settings, or ask an "
-                    "admin to read the server log for this ref.")})
+                    "admin to read the server log for this ref.")}, firewall)
             return redirect(url_for("registrar.dashboard", notice="Server provisioned."))
         stage(db, verb="create_node", provider=provider, args=args, initiator_id=current_actor_id(),
               engagement_id=engagement_id, actor=current_actor_username(), host_audit=host_audit())
@@ -435,7 +508,7 @@ def approve_staged_ui(staged_id):
                     host_audit=host_audit(), secrets=provider_secrets())
             notice = "Staged action approved and executed."
             return redirect(url_for("registrar.dashboard", notice=notice))
-        except (ApprovalDenied, ConfirmationRequired) as e:
+        except (ApprovalDenied, ConfirmationRequired, ValueError) as e:
             return redirect(url_for("registrar.dashboard", error=str(e)))
 
 

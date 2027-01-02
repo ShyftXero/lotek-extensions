@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import re
 import socket
@@ -55,14 +56,16 @@ class NodeInfo:
     name: str
     ip: str | None = None
     state: str = "active"
+    own_firewall_tag: str | None = None  # set by a create that gave the box a provider firewall of its own
 
 
 @dataclass(frozen=True)
 class CatalogOption:
     """One selectable option for a provision dropdown: the provider slug the API wants (``id``) plus a
-    human label for the picker (``label``)."""
+    human label for the picker (``label``). ``group`` is the heading it is listed under, if any."""
     id: str
     label: str
+    group: str = ""
 
 
 def _size_label(s) -> str:
@@ -79,7 +82,36 @@ def _size_label(s) -> str:
     disk = getattr(s, "disk", None)
     if disk:
         bits.append(f"{disk} GB disk")
+    price = (getattr(s, "extra", {}) or {}).get("price_monthly")
+    if price:
+        bits.append(f"${price:g}/month")
     return f"{sid} — {' / '.join(bits)}" if bits else sid
+
+
+def _image_slug(i) -> str:
+    """The stable name of an image. DigitalOcean's numeric id changes with each rebuild; its slug does not,
+    and the slug is what the default-image setting holds. A snapshot has no slug, so it keeps its id."""
+    return str((getattr(i, "extra", {}) or {}).get("slug") or i.id)
+
+
+def _image_label(i) -> str:
+    """DigitalOcean names an image without its distribution (``22.04 (LTS) x64``), so put that in front."""
+    name = str(getattr(i, "name", None) or i.id)
+    distro = str((getattr(i, "extra", {}) or {}).get("distribution") or "")
+    return name if distro.lower() in name.lower() else f"{distro} {name}"
+
+
+# The image of a create that names none, as the provider's exact slug.
+DEFAULT_IMAGE = "ubuntu-22-04-x64"
+
+
+def _offered(kind: str, wanted: str, options, provider: str, ids=lambda o: (str(o.id),)):
+    """The option whose id is exactly ``wanted``, or ``ValueError``. Never the nearest or the first one:
+    that is another price, another country, or a snapshot with another engagement's data."""
+    for option in options:
+        if wanted in ids(option):
+            return option
+    raise ValueError(f"{kind} {wanted!r} is not offered by {provider}")
 
 
 def _region_label(loc) -> str:
@@ -103,13 +135,19 @@ class ComputeDriver(ABC):
         "start_node": Tier.confirm, "stop_node": Tier.confirm, "restart_node": Tier.confirm,
         "upload_ssh_key": Tier.confirm, "set_firewall_rules": Tier.confirm,
     }
+    # Whether ``create_node`` puts ``firewall_rules`` in force at the provider. False until a backend says so.
+    has_provider_firewall = False
 
     @abstractmethod
     def list_nodes(self) -> list[NodeInfo]: ...
     @abstractmethod
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
                     ssh_key_ids: list[str] | None = None, image: str | None = None,
-                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo: ...
+                    user_data: str | None = None, tags: list[str] | None = None,
+                    firewall_rules: list[dict] | None = None) -> NodeInfo:
+        """Create a host. A backend with ``has_provider_firewall`` puts ``firewall_rules`` in force before
+        the host exists. One without it ignores them, so its caller must refuse the create unless the ufw in
+        ``user_data`` carries the same rules (``service._dispatch`` does)."""
     @abstractmethod
     def destroy_node(self, provider_ref: str) -> bool: ...
     @abstractmethod
@@ -169,6 +207,7 @@ class SmsDriver(ABC):
 @dataclass
 class NullCompute(ComputeDriver):
     name: str = field(default="null")
+    has_provider_firewall = True
     _nodes: dict[str, NodeInfo] = field(default_factory=dict)
     _ssh_keys: dict[str, dict] = field(default_factory=dict)
 
@@ -183,12 +222,16 @@ class NullCompute(ComputeDriver):
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
                     ssh_key_ids: list[str] | None = None, image: str | None = None,
-                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
+                    user_data: str | None = None, tags: list[str] | None = None,
+                    firewall_rules: list[dict] | None = None) -> NodeInfo:
         ref = f"null-{uuid.uuid4().hex[:12]}"
         info = NodeInfo(provider_ref=ref, name=name, ip="203.0.113.10", state="active")
         self._nodes[ref] = info
         self.last_user_data = user_data
         self.last_tags = list(tags or [])
+        if firewall_rules is not None:
+            self.last_firewall = {"provider_ref": ref, "rules": list(firewall_rules)}
+            info.own_firewall_tag = f"{BOX_TAG_PREFIX}{ref}"
         return info
 
     def destroy_node(self, provider_ref: str) -> bool:
@@ -234,10 +277,10 @@ class NullCompute(ComputeDriver):
 
     def list_images(self) -> list[CatalogOption]:
         return [
-            CatalogOption("ubuntu-22-04-x64", "Ubuntu 22.04 (LTS) x64"),
-            CatalogOption("ubuntu-24-04-x64", "Ubuntu 24.04 (LTS) x64"),
-            CatalogOption("debian-12-x64", "Debian 12 x64"),
-            CatalogOption("kali", "Kali Linux (marketplace)"),
+            CatalogOption("ubuntu-22-04-x64", "Ubuntu 22.04 (LTS) x64", "Ubuntu"),
+            CatalogOption("ubuntu-24-04-x64", "Ubuntu 24.04 (LTS) x64", "Ubuntu"),
+            CatalogOption("debian-12-x64", "Debian 12 x64", "Debian"),
+            CatalogOption("kali", "Kali Linux (marketplace)", "Kali"),
         ]
 
     def list_regions(self) -> list[CatalogOption]:
@@ -377,7 +420,8 @@ class IncusCompute(ComputeDriver):
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
                     ssh_key_ids: list[str] | None = None, image: str | None = None,
-                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
+                    user_data: str | None = None, tags: list[str] | None = None,
+                    firewall_rules: list[dict] | None = None) -> NodeInfo:
         path = _instance_path(name)
         body: dict = {"name": name, "source": {"type": "image", "alias": image or "ubuntu/22.04"}}
         if user_data:
@@ -438,7 +482,7 @@ class IncusCompute(ComputeDriver):
 # ── libcloud-backed compute (DigitalOcean, Vultr, AWS, Azure) ────────────────────────────────────────
 
 _LC_PROVIDER_MAP = {
-    "digitalocean": "DIGITALOCEAN",
+    "digitalocean": "DIGITAL_OCEAN",
     "vultr": "VULTR",
     "aws": "EC2",
     "azure": "AZURE_ARM",
@@ -488,9 +532,11 @@ class LibcloudCompute(ComputeDriver):
         elif provider == "azure":
             kw["subscription_id"] = secret
             secret = os.environ.get("REGISTRAR_AZURE_APP_SECRET", "")
-        self._driver = cls(key, secret, **kw)
+        # libcloud's DigitalOcean v2 driver refuses ANY secret, the empty string included.
+        self._driver = cls(key) if provider == "digitalocean" else cls(key, secret, **kw)
         self.name = provider
         self._provider = provider
+        self.has_provider_firewall = provider == "digitalocean"
 
     def _by_ref(self, provider_ref: str):
         for n in self._driver.list_nodes():
@@ -508,20 +554,13 @@ class LibcloudCompute(ComputeDriver):
 
     def create_node(self, *, name: str, size: str = "s-1vcpu-1gb", region: str = "nyc1",
                     ssh_key_ids: list[str] | None = None, image: str | None = None,
-                    user_data: str | None = None, tags: list[str] | None = None) -> NodeInfo:
-        sizes = {s.id: s for s in self._driver.list_sizes()}
-        locations = {loc.id: loc for loc in self._driver.list_locations()}
-        sz = sizes.get(size) or next(iter(sizes.values()))
-        loc = locations.get(region) or next(iter(locations.values()))
-        images = self._driver.list_images()
-        if image:
-            img = next((i for i in images if i.id == image or image.lower() in i.name.lower()), None)
-        else:
-            img = None
-        # prefer ubuntu 22.04; fallback to first available
-        img = img or next(
-            (i for i in images if "ubuntu" in i.name.lower() and "22" in i.name), None
-        ) or images[0]
+                    user_data: str | None = None, tags: list[str] | None = None,
+                    firewall_rules: list[dict] | None = None) -> NodeInfo:
+        sz = _offered("size", size, self._driver.list_sizes(), self._provider)
+        loc = _offered("region", region, self._driver.list_locations(), self._provider)
+        # This list also holds the account's snapshots and the marketplace apps, so a name proves nothing.
+        img = _offered("image", image or DEFAULT_IMAGE, self._driver.list_images(), self._provider,
+                       ids=lambda i: (str(i.id), _image_slug(i)))
         kw: dict = {}
         if ssh_key_ids:
             kw["ex_ssh_key_ids"] = ssh_key_ids
@@ -531,13 +570,33 @@ class LibcloudCompute(ComputeDriver):
                 kw["ex_userdata"] = user_data
             else:
                 kw["ex_user_data"] = user_data
-        if tags:
-            kw["ex_tags"] = list(tags)
+        tags = list(tags or [])
+        box_tag = None
+        if self._provider == "digitalocean":
+            if firewall_rules is not None:
+                # One firewall per box, attached by a tag the box is born with. It is in force before the
+                # box exists, so there is no open window, and a refused firewall means no box. It stays if
+                # the create below fails: after a timeout the box may exist, and an unused one is harmless.
+                box_tag = f"{BOX_TAG_PREFIX}{uuid.uuid4().hex[:12]}"
+                apply_do_firewall(self._driver, tag=box_tag, rules=firewall_rules)
+                tags.append(box_tag)
+            if tags:
+                kw["ex_create_attr"] = {"tags": tags}
+        elif tags:
+            kw["ex_tags"] = tags
         node = self._driver.create_node(name=name, size=sz, image=img, location=loc, **kw)
-        return self._to_info(node)
+        info = self._to_info(node)
+        info.own_firewall_tag = box_tag
+        return info
 
     def destroy_node(self, provider_ref: str) -> bool:
-        return self._driver.destroy_node(self._by_ref(provider_ref))
+        node = self._by_ref(provider_ref)
+        destroyed = self._driver.destroy_node(node)
+        if destroyed and self._provider == "digitalocean":
+            for tag in (getattr(node, "extra", None) or {}).get("tags") or []:
+                if _BOX_TAG_RE.fullmatch(tag):
+                    _drop_do_firewall(self._driver, tag=tag)
+        return destroyed
 
     def start_node(self, provider_ref: str) -> NodeInfo:
         node = self._by_ref(provider_ref)
@@ -581,20 +640,37 @@ class LibcloudCompute(ComputeDriver):
         return [CatalogOption(str(s.id), _size_label(s)) for s in self._driver.list_sizes()]
 
     def list_images(self) -> list[CatalogOption]:
-        imgs = self._driver.list_images()
         if self._provider == "digitalocean":
             # DO returns distributions + marketplace apps + the account's snapshots; the picker wants
-            # base distributions. Keep those when the provider tags them, else fall back to everything.
-            dist = [i for i in imgs if (getattr(i, "extra", {}) or {}).get("type") == "distribution"]
-            imgs = dist or imgs
-        return [CatalogOption(str(i.id), getattr(i, "name", None) or str(i.id)) for i in imgs]
+            # base distributions. libcloud drops the field that tells them apart, so let the API filter.
+            found = self._driver.connection.request("/v2/images", params={"type": "distribution"}).object
+            imgs = [self._driver._to_image(i) for i in found["images"]]
+        else:
+            imgs = self._driver.list_images()
+        options = [CatalogOption(_image_slug(i), _image_label(i),
+                                 str((getattr(i, "extra", {}) or {}).get("distribution") or ""))
+                   for i in imgs]
+        return sorted(options, key=lambda o: (o.group.lower(), o.label.lower()))
 
     def list_regions(self) -> list[CatalogOption]:
         return [CatalogOption(str(loc.id), _region_label(loc)) for loc in self._driver.list_locations()]
 
 
+# Marks the tag that ties one box to its own firewall. Reserved: a caller may not set such a tag
+# (service._authorize_target), or destroying their box would remove another box's firewall.
+BOX_TAG_PREFIX = "box-"
+# The exact form that create_node makes. Any other tag with the prefix is somebody else's.
+_BOX_TAG_RE = re.compile(rf"{BOX_TAG_PREFIX}[0-9a-f]{{12}}")
+
+
+def _do_ports(rule: dict) -> str:
+    """DigitalOcean writes "every port" as ``0``, and wants the field on an icmp rule too."""
+    port = str(rule.get("port", "all"))
+    return "0" if port == "all" or rule.get("protocol") == "icmp" else port
+
+
 def _do_inbound(rules: list[dict]) -> list[dict]:
-    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape libcloud expects.
+    """Map Registrar rule dicts to the DigitalOcean inbound firewall shape.
 
     A rule MUST name its source. An address-less inbound rule is rejected (not silently defaulted to
     ``0.0.0.0/0``) — defaulting a missing address to world-open was a fail-open that also let a rule dodge
@@ -608,7 +684,7 @@ def _do_inbound(rules: list[dict]) -> list[dict]:
             raise ValueError("inbound firewall rule has no source (refusing to default to world-open)")
         inbound.append({
             "protocol": rule.get("protocol", "tcp"),
-            "ports": str(rule.get("port", "")),
+            "ports": _do_ports(rule),
             "sources": {"addresses": [source]},
         })
     return inbound
@@ -624,13 +700,11 @@ def _do_outbound(rules: list[dict]) -> list[dict]:
         destination = rule.get("destination")
         if not destination:
             raise ValueError("outbound firewall rule has no destination (refusing to default to world-open)")
-        entry: dict = {
+        out.append({
             "protocol": rule.get("protocol", "tcp"),
+            "ports": _do_ports(rule),
             "destinations": {"addresses": [destination]},
-        }
-        if rule.get("protocol") != "icmp":
-            entry["ports"] = str(rule.get("port", "all"))
-        out.append(entry)
+        })
     return out
 
 
@@ -649,21 +723,49 @@ def apply_do_firewall(driver, *, tag: str, rules: list[dict]) -> dict:
     name = f"registrar-{tag}"[:255]
     inbound = _do_inbound(rules)
     outbound = _do_outbound(rules)
-    existing = None
-    if hasattr(driver, "ex_list_firewalls"):
-        for fw in driver.ex_list_firewalls():
-            if getattr(fw, "name", None) == name:
-                existing = fw
-                break
-    if existing is not None and hasattr(driver, "ex_update_firewall"):
+    existing = _find_do_firewall(driver, name)
+    body = {"name": name, "inbound_rules": inbound, "outbound_rules": outbound, "tags": [tag]}
+    if existing is not None:
         # Don't let an inbound-only edit wipe egress: keep the existing outbound rules when none are named.
-        out_rules = outbound if outbound else list(getattr(existing, "outbound_rules", None) or [])
-        driver.ex_update_firewall(existing, inbound_rules=inbound, outbound_rules=out_rules)
-        return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": True}
-    if hasattr(driver, "ex_create_firewall"):
-        driver.ex_create_firewall(name, inbound_rules=inbound, outbound_rules=outbound, tags=[tag])
-        return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound), "updated": False}
-    raise NotImplementedError("this libcloud build has no DigitalOcean firewall methods")
+        # A PUT replaces the whole firewall, so the droplets attached by id go back in as well.
+        body["outbound_rules"] = outbound or existing.get("outbound_rules") or []
+        body["droplet_ids"] = existing.get("droplet_ids") or []
+        _do_send(driver, "PUT", f"/v2/firewalls/{existing['id']}", body)
+    else:
+        try:
+            # A firewall can only name a tag that exists.
+            _do_send(driver, "POST", "/v2/tags", {"name": tag})
+        except Exception:  # noqa: BLE001 - it may exist already; if it does not, the next call fails loudly
+            pass
+        _do_send(driver, "POST", "/v2/firewalls", body)
+    return {"provider_ref": tag, "firewall": name, "rules_applied": len(inbound),
+            "updated": existing is not None}
+
+
+# libcloud has no DigitalOcean firewall methods, so these go through its authenticated connection, which
+# raises on a refused request.
+def _do_send(driver, method: str, path: str, body: dict | None = None) -> None:
+    driver.connection.request(path, method=method, data=json.dumps(body) if body else None)
+
+
+def _find_do_firewall(driver, name: str) -> dict | None:
+    return next((fw for fw in driver._paginated_request("/v2/firewalls", "firewalls")
+                 if fw["name"] == name), None)
+
+
+def _drop_do_firewall(driver, *, tag: str) -> None:
+    """Remove a destroyed box's own firewall and tag. Best effort: the box is gone either way, and a
+    failure here must not report the destroy as failed.
+
+    Without that firewall the tag stays. It may not be ours, and deleting a tag takes it off every server
+    of the account, along with any firewall attached by it."""
+    try:
+        firewall = _find_do_firewall(driver, f"registrar-{tag}")
+        if firewall is not None:
+            _do_send(driver, "DELETE", f"/v2/firewalls/{firewall['id']}")
+            _do_send(driver, "DELETE", f"/v2/tags/{tag}")
+    except Exception:  # noqa: BLE001
+        logging.getLogger("registrar").warning("could not remove the firewall of tag %s", tag)
 
 
 # ── libcloud-backed DNS (DigitalOcean, GoDaddy, Namecheap) ──────────────────────────────────────────

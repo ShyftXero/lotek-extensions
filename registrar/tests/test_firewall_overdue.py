@@ -70,6 +70,20 @@ def test_approved_firewall_clears_the_flag(session_factory):
         assert _overdue(db) == set()
 
 
+def test_a_node_with_its_own_firewall_is_never_flagged(session_factory, do_api, monkeypatch):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "tok")
+    args = {"name": "box", "engagement_id": str(ENG),
+            "firewall_rules": [{"protocol": "tcp", "port": 22, "source": "10.0.0.1"}]}
+    with session_factory() as db:
+        for provider in ("null", "digitalocean"):
+            service.execute_self_serve(db, verb="create_node", provider=provider, args=args,
+                                       engagement_id=ENG, is_interactive=True, can_write=True)
+        _age_all(db)
+        rows = db.scalars(select(Server)).all()
+        assert len(rows) == 2 and all(r.own_firewall_tag.startswith("box-") for r in rows)
+        assert _overdue(db) == set()
+
+
 def test_firewall_applied_before_the_node_counts(session_factory):
     # A provider firewall attaches by tag, so a later node with that tag is covered from its first boot.
     with session_factory() as db:
@@ -182,13 +196,14 @@ def test_dashboard_does_not_count_servers_the_caller_cannot_see(client, hooks, s
     assert b"null-1" not in page
 
 
-def test_existing_table_gains_the_tag_column(tmp_path):
+@pytest.mark.parametrize("column", ["firewall_tag", "own_firewall_tag"])
+def test_existing_table_gains_the_tag_column(tmp_path, column):
     engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
     create_all(engine)
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE registrar_servers DROP COLUMN firewall_tag"))
+        conn.execute(text(f"ALTER TABLE registrar_servers DROP COLUMN {column}"))
     create_all(engine)
-    assert "firewall_tag" in {c["name"] for c in inspect(engine).get_columns("registrar_servers")}
+    assert column in {c["name"] for c in inspect(engine).get_columns("registrar_servers")}
 
 
 def test_firewall_with_a_null_ref_does_not_clear_untagged_nodes(session_factory):
@@ -279,10 +294,10 @@ def test_reused_ref_drops_every_link_of_a_shared_node(session_factory, named_ref
 
 def test_unbound_create_under_a_reused_ref_leaves_no_engagement(session_factory, named_refs):
     with session_factory() as db:
-        _server(db, provider_ref="box", state=ServerState.destroyed)
+        _server(db, provider_ref="box", state=ServerState.destroyed, own_firewall_tag="box-old")
         _run(db, "create_node", {"name": "box"}, engagement_id=None)
         row = db.scalars(select(Server)).one()
-        assert (row.engagement_ids, row.firewall_tag) == ([], None)
+        assert (row.engagement_ids, row.firewall_tag, row.own_firewall_tag) == ([], None, None)
 
 
 def test_create_over_a_live_node_of_another_engagement_does_not_move_it(session_factory, named_refs):
