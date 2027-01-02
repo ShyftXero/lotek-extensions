@@ -35,8 +35,8 @@ compute+DNS, twilio SMS) implement the same ABCs (`pip install .[providers]`).
 
 ## Action-safety gate
 
-**Effect-locality tiers** (not reversibility): any verb whose effect is observable outside this instance —
-`create_node`, `destroy_node`, `register_domain`, `upsert_record`, `send_sms` — is **confirm-tier** and
+**Effect-locality tiers** (not reversibility): any verb whose effect is observable outside this instance
+(`create_node`, `destroy_node`, `rotate_ip`, `register_domain`, `upsert_record`, `send_sms`) is **confirm-tier** and
 never agent-autonomous. Reads are `direct`. The host resolves a verb's tier and **fails closed** (an
 unclassified verb is confirm-tier). A confirm-tier action is **staged** and executes only from an
 interactive human approval (confirmer ≠ initiator, re-auth at execution). Every outcome is **audited**

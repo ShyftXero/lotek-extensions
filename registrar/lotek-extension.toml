@@ -44,7 +44,8 @@ type = "str"
 secret = true
 group = "Providers"
 help = """Token for the libcloud DigitalOcean driver. Used to provision, reboot, and destroy
-engagement droplets and to manage the per-engagement tag firewall. Leave blank to use the
+engagement droplets, to rotate their reserved IPs, to write DNS records, and to manage the
+per-engagement tag firewall. Leave blank to use the
 REGISTRAR_DIGITALOCEAN_KEY environment variable instead."""
 
 [[settings]]

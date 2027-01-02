@@ -107,8 +107,9 @@ def test_firewall_that_did_not_execute_does_not_clear_the_flag(session_factory, 
             def boom(*_a, **_k):
                 raise NotImplementedError("no firewall API")
             monkeypatch.setattr(service, "_dispatch", boom)
-            with pytest.raises(NotImplementedError):
+            with pytest.raises(service.ActionFailed) as e:
                 _run(db, "set_firewall_rules", args)
+            assert isinstance(e.value.__cause__, NotImplementedError)
         else:
             staged = service.stage(db, verb="set_firewall_rules", args=args, initiator_id=uuid.uuid7(),
                                    engagement_id=ENG)

@@ -31,6 +31,7 @@ from registrar.deps import (
 from registrar.enums import Tier
 from registrar.models import AuditRecord, StagedAction
 from registrar.service import (
+    ActionFailed,
     ApprovalDenied,
     ConfirmationRequired,
     _scope_included,
@@ -113,7 +114,10 @@ def action():
                            note="confirm-tier: approve at /staged/<id>/approve as a different user"), 202
         try:
             result = execute_direct(db, verb=verb, provider=provider, args=args,
-                                    actor=current_actor_username(), host_audit=host_audit())
+                                    actor=current_actor_username(), is_admin=current_actor_is_admin(),
+                                    host_audit=host_audit())
+        except ApprovalDenied as e:
+            abort(403, str(e))
         except ConfirmationRequired as e:
             abort(409, str(e))
         except ValueError as e:
@@ -162,6 +166,8 @@ def approve_staged(staged_id: uuid.UUID):
             abort(403, str(e))
         except ConfirmationRequired as e:
             abort(409, str(e))
+        except ActionFailed as e:
+            abort(502, str(e))
         return jsonify(status=result.status, detail=result.detail), 200
 
 

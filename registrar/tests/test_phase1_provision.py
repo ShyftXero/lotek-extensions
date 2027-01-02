@@ -269,7 +269,7 @@ def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "digitalocean"}),
     )
     get_compute("digitalocean", secrets={"digitalocean_key": "from-host"})
     assert captured["key"] == "from-host"
@@ -287,7 +287,7 @@ def test_libcloud_falls_back_to_env_when_the_host_secret_is_absent(monkeypatch):
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "digitalocean"}),
     )
     get_compute("digitalocean", secrets={})
     assert captured["key"] == "from-env"
@@ -380,7 +380,7 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
     """DigitalOcean: explicit size/region/image resolve to the matching libcloud objects; ssh keys,
     user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_tags; NodeInfo carries the node's
     fields."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "digitalocean"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     info = driver.create_node(
@@ -408,7 +408,7 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
 def test_libcloud_create_node_falls_back_to_ubuntu_22_and_default_size_region(monkeypatch):
     """image=None -> the ubuntu-22 image is chosen by NAME (not list position); size/region default to
     s-1vcpu-1gb / nyc1."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "digitalocean"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     driver.create_node(name="edge")  # no size/region/image -> defaults + ubuntu-22 fallback

@@ -36,6 +36,7 @@ from registrar.deps import (
 from registrar.enums import Tier
 from registrar.models import AuditRecord
 from registrar.service import (
+    ApprovalDenied,
     ConfirmationRequired,
     domain_json,
     execute_direct,
@@ -114,7 +115,11 @@ def action():
             ), 202
         try:
             result = execute_direct(db, verb=verb, provider=provider, args=args,
-                                    actor=getattr(actor, "username", None), host_audit=host_audit())
+                                    actor=getattr(actor, "username", None), is_admin=_is_admin(actor),
+                                    host_audit=host_audit())
+        except ApprovalDenied:
+            return jsonify({"error": "forbidden",
+                            "detail": "reading a provider account requires an admin"}), 403
         except ConfirmationRequired:
             return jsonify({"error": "conflict", "detail": "confirmation required"}), 409
         except ValueError as e:
