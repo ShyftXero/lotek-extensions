@@ -277,6 +277,8 @@ so its row is marked destroyed.
 - **Tenancy is the host's.** Registrar stores no authorization data. Transient servers are
   engagement-scoped through the host seam; static org infra is admin-only. A mounted host-hook failure
   fails **closed** (empty visibility, no operate capability); standalone degrades to a single local admin.
+- **The SSH WebSocket authenticates for itself.** When mounted, it closes before any lookup unless the
+  host names a user. It then applies the same read rule as the SSH page.
 - **`registrar_audit` is insert-only** — no UPDATE, no DELETE path exists in code.
 - **Reconcile flags drift, it does not reconcile destructively.** A transient server missing from the
   provider is marked `missing`; it is never auto-destroyed on an unreachable provider.
