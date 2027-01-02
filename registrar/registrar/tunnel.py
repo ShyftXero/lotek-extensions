@@ -1,8 +1,8 @@
 """Flask WebSocket tunnel from the browser to guacd. Tenancy-gated, audited, credentials in memory.
 
-The route resolves the server for the current principal, refuses one they cannot see, then bridges
-bytes to guacd. A connect is not staged: it mutates nothing on a provider. It is audited as a
-``connect`` event with no credential in the detail.
+The socket refuses a caller the host does not name. It then resolves the server for that principal,
+refuses one they cannot see, and bridges bytes to guacd. A connect is not staged: it mutates nothing
+on a provider. It is audited as a ``connect`` event with no credential in the detail.
 
 ``flask-sock`` is imported lazily so the rest of Registrar (and its tests) run without it. The
 route is registered only when the package imports.
@@ -17,6 +17,7 @@ from flask import Blueprint, abort, render_template, request
 from registrar.access import AccessDenied, resolve_server, ssh_connect_args
 from registrar.deps import (
     current_actor_is_admin,
+    current_actor_is_authenticated,
     current_actor_username,
     get_config,
     host_audit,
@@ -91,6 +92,11 @@ def register_ws(app, url_prefix: str) -> None:
 
     @sock.route(f"{url_prefix.rstrip('/')}/ws/ssh/<uuid:server_id>")
     def ssh_ws(ws, server_id: uuid.UUID):
+        # Authenticate here as well as in the host session gate. The scope check below trusts the host's
+        # visible set, and a ``None`` set means "see everything". Without a user, never consult it.
+        if not current_actor_is_authenticated():
+            ws.close()
+            return
         cfg = get_config()
         with cfg.session_factory() as db:
             try:

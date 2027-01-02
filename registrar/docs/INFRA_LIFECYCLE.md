@@ -158,8 +158,9 @@ This is the one genuinely new surface and the one real integration risk. The dec
   Registrar (Flask) is the entire control plane. This matches the issue and keeps the moving parts
   to: guacd container + one Flask WebSocket route + `guacamole-common-js` on a canvas.
 - **One WebSocket route per connection,** on its own blueprint. For each connection Registrar:
-  1. resolves the target server for the current principal through the **existing tenancy scope**
-     (`visible_servers` / the engagement read rule), refusing a server the principal cannot see;
+  1. closes unless the host names a user (standalone has one local user), then resolves the target
+     server for that principal through the **existing tenancy scope** (`visible_servers` / the
+     engagement read rule), refusing a server the principal cannot see;
   2. assembles host/user/credential **in memory** (never logged, never in a `registrar_` row), the
      same reveal-guarded ephemeral credential from the provision;
   3. opens a TCP socket to guacd, performs the guacamole protocol handshake for the requested
