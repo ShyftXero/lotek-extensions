@@ -850,14 +850,15 @@ def register(api_bp, bp) -> None:
 
             # Severity proposals waiting for an answer, and the cards to outline: a nested per-host row
             # has no card of its own, so its parent's card carries the outline.
-            proposals = enrichment.pending_proposals(db, engagement)
+            proposal_groups = findings_service.proposal_groups(db, engagement)
             flagged: dict = {}
-            for proposal, f in proposals:
-                flagged.setdefault(f.parent_id if f.id in nested_ids else f.id, proposal.reason)
+            for group in proposal_groups:
+                for proposal, f in group.rows:
+                    flagged.setdefault(group.card.id if group.nested else f.id, proposal.reason)
 
             return render_template(
                 "scribble/engagement.html",
-                proposals=proposals,
+                proposal_groups=proposal_groups,
                 flagged=flagged,
                 methodology_default=methodology_default,
                 scope_default=scope_default,
@@ -1373,8 +1374,9 @@ def register(api_bp, bp) -> None:
                 suppressed_set=set(finding.suppressed_sections or []),
                 suggestions=suggestions,
                 failed_sources=enrichment.failed_sources(finding.cve_detail),
-                proposals=[(p, f) for p, f in enrichment.pending_proposals(db, finding.engagement)
-                           if f.id == finding.id],
+                # A card stands for its hosts: the lookup writes to their rows, never to the card.
+                kev_unchecked=enrichment.kev_unchecked(finding.engagement, affected_children or [finding]),
+                proposal_groups=findings_service.proposal_groups(db, finding.engagement, finding=finding),
             )
 
     # ================================================================= POST: per-host report disposition
@@ -1440,10 +1442,11 @@ def register(api_bp, bp) -> None:
 
     @bp.post("/findings/<uuid:finding_id>/severity-proposal", endpoint="decide_severity_proposal")
     def decide_severity_proposal(finding_id: uuid.UUID):
-        """Accept or dismiss ONE pending severity proposal. Like the host rows above, the proposal is
-        named in the FORM and looked up among this finding's own pending ones, so an id from another
-        finding, or one a colleague has just answered, is a plain redirect."""
-        proposal_id = _as_uuid(request.form.get("proposal_id"))
+        """Accept or dismiss the pending severity proposals of ONE entry. Like the host rows above, they are
+        named in the FORM and looked up in the groups this finding is part of, so an id from another
+        finding, or one a colleague has just answered, changes nothing. The form names each proposal it
+        showed, so a host that a scan added since is not answered unseen."""
+        proposal_ids = {_as_uuid(raw) for raw in request.form.getlist("proposal_id")}
         decision = request.form.get("decision")
         if decision not in ("accept", "dismiss"):
             abort(400, "decision must be accept or dismiss")
@@ -1452,17 +1455,25 @@ def register(api_bp, bp) -> None:
             if finding is None:
                 abort(404)
             engagement_id = finding.engagement_id
-            for proposal, subject in enrichment.pending_proposals(db, finding.engagement):
-                if proposal.id == proposal_id and subject.id == finding.id:
-                    actor_id = current_actor_id()
-                    enrichment.decide(
-                        db, proposal, accept=decision == "accept",
-                        decided_by=actor_id if isinstance(actor_id, uuid.UUID) else None,
-                    )
-                    db.commit()
-        if request.form.get("back") == "board":
-            return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id))
-        return redirect(url_for("scribble.finding_detail", finding_id=finding_id))
+            actor_id = current_actor_id()
+            for group in findings_service.proposal_groups(db, finding.engagement):
+                if finding.id not in {group.card.id, *(f.id for _, f in group.rows)}:
+                    continue
+                for proposal, _ in group.rows:
+                    if proposal.id in proposal_ids:
+                        enrichment.decide(
+                            db, proposal, accept=decision == "accept",
+                            decided_by=actor_id if isinstance(actor_id, uuid.UUID) else None,
+                        )
+            db.commit()
+            # With more to answer, go back to the box and not to the top of a long page.
+            on_board = request.form.get("back") == "board"
+            left = findings_service.proposal_groups(
+                db, finding.engagement, finding=None if on_board else finding)
+        anchor = "scribble-proposals" if left else None
+        if on_board:
+            return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id, _anchor=anchor))
+        return redirect(url_for("scribble.finding_detail", finding_id=finding_id, _anchor=anchor))
 
     # ================================================================ POST: save to the vuln library (#430)
 

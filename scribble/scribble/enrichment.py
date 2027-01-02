@@ -294,66 +294,109 @@ def egress_consented(engagement) -> bool:
 
 
 class ThreatIntelDriver:
-    """Produce a finding's KEV/EPSS ``threat_intel`` snapshot from the host verdict feed, or ``None``.
+    """Give findings their KEV/EPSS ``threat_intel`` snapshot from the host verdict feed.
 
-    ``propose(db, finding)`` gates on egress CONSENT first (no consent -> NO hook call, no lookup, no
-    audit), then calls the host ``verdicts_for_cves`` hook, AUDITS the lookup (one row carrying the
-    engagement, the driver, the CVE count and the health map — INV-EGRESS-02), and returns
-    ``build_threat_intel(...)`` (``None`` on an empty/degraded feed — INV-DEPLOY-02 / INV-DATA-07: a
-    degraded control is never a clean "nothing exploitable"). ``apply(db, finding, snap)`` writes it.
+    ``enrich(db, engagement, findings)`` gates on egress CONSENT first (no consent -> NO hook call, no
+    lookup, no audit), then calls the host ``verdicts_for_cves`` hook ONCE for all of them, AUDITS the
+    lookup (one row carrying the engagement, the driver, the CVEs and the health map: INV-EGRESS-02), and
+    writes ``build_threat_intel(...)`` on each. A feed that is down writes nothing (INV-DEPLOY-02 /
+    INV-DATA-07: a degraded control is never a clean "nothing exploitable"). The host answers as soon as ANY
+    feed does, and then says ``kev: False`` also when the KEV catalogue was not read. So a "no" counts only
+    while the KEV feed is ``ok``; else ``kev`` is stored as ``None``, not checked.
 
-    It asks for the CVEs of every scan finding the row stands for, except those its snapshot already has.
-    What is known is kept, and the snapshot then bears the OLDER date: never a stale fact as current.
+    Once, because a feed that is down costs its whole timeout on every call and a CVE without an answer is
+    never cached: asked for each finding, one CVE on forty hosts would wait forty times.
 
-    Takes ``db`` (not the bare ``propose(finding)`` of the roadmap sketch) because the audit of every
-    LOOKUP must land in the SAME session/txn as the enrichment.
+    It asks for the CVEs of every scan finding a row stands for, except those whose KEV answer its snapshot
+    already has. What is known is kept, and the snapshot then bears the OLDER date: never a stale fact as
+    current. Returns the findings that turned out to have a CVE in KEV.
     """
 
     name = "exploiteer"
 
-    def propose(self, db, finding) -> dict | None:
+    def enrich(self, db, engagement, findings) -> list[Any]:
         # Lazy imports: this module is imported by models.py for side-effect registration, so a
         # module-level import of api_pat/host/metadata risks an import cycle (host is resolved LATE
         # everywhere in this package anyway).
         from scribble import host
         from scribble.api_pat import _audit
         from scribble.metadata import build_threat_intel
-        from scribble.promote import row_cves
 
-        # CONSENT gate FIRST — engagement re-derived host-side from the finding's OWN row (never a
-        # request value): INV-TENANCY-06/07. Off -> no hook call, no egress, no audit.
-        if not egress_consented(getattr(finding, "engagement", None)):
-            return None
+        # CONSENT gate FIRST. Off -> no hook call, no egress, no audit.
+        if not egress_consented(engagement):
+            return []
         hook = host.verdicts_for_cves()
         if hook is None:
-            return finding.threat_intel  # exploiteer unmounted: nothing was looked up, nothing changes
-        before = finding.threat_intel or {}
-        known = before.get("cves") or {}
-        cve_ids = [cve for cve in row_cves(finding) if cve not in known]
-        if known and not cve_ids:
-            return before
-        feed, health = _storable(hook(cve_ids))
+            return []  # exploiteer unmounted: nothing was looked up, nothing changes
+        lacking = [(f, missing) for f in findings if (missing := _kev_unknown(f))]
+        cves = list(dict.fromkeys(cve for _, missing in lacking for cve in missing))
+        if not cves:
+            return []
+        feed, health = _storable(hook(cves))
         # AUDIT one row per LOOKUP (consent ON + hook called): the disclosure record INV-EGRESS-02
-        # requires, and — carrying ``health`` — the degraded-state signal INV-DEPLOY-02 requires.
+        # requires, and, carrying ``health``, the degraded-state signal INV-DEPLOY-02 requires.
         _audit(
-            db, "threat_intel_lookup", subject_type="finding", subject_id=finding.id,
-            after={"engagement_id": str(finding.engagement_id), "driver": self.name,
-                   "cve_count": len(cve_ids), "health": health},
+            db, "threat_intel_lookup", subject_type="engagement", subject_id=engagement.id,
+            after={"engagement_id": str(engagement.id), "driver": self.name, "cves": cves,
+                   "cve_count": len(cves), "health": health},
         )
-        # DEGRADATION: build_threat_intel returns None for an empty / all-miss feed -> threat_intel stays
-        # None (NOT a false "no threat"); the health above already recorded the degraded state.
-        snap = build_threat_intel(cve_ids, feed, as_of=_today(), source=self.name)
-        if not known:
-            return snap
-        if snap is None:
-            return before
-        return {**snap, "as_of": min(before["as_of"], snap["as_of"]), "cves": {**known, **snap["cves"]}}
-
-    def apply(self, db, finding, snap) -> None:
-        """Write the proposed snapshot onto the finding. A ``None`` snap keeps ``threat_intel`` None
-        (the degraded case), so a caller can ``apply(db, f, driver.propose(db, f))`` unconditionally."""
-        finding.threat_intel = snap
+        # What the hook leaves out is in no feed. That too is a "no" only if the KEV catalogue was read.
+        unlisted = False if health.get("kev") == "ok" else None
+        said = {cve: feed[cve] for cve in cves if isinstance(feed.get(cve), dict)}
+        feed = {cve: {**said.get(cve, {}), "kev": said.get(cve, {}).get("kev") or unlisted}
+                for cve in cves if cve in said or unlisted is False}
+        exploited = []
+        for finding, missing in lacking:
+            # DEGRADATION: None when no feed said anything -> the finding keeps what it has, mostly None
+            # (NOT a false "no threat"); the health above already recorded the degraded state.
+            snap = build_threat_intel(missing, feed, as_of=_today(), source=self.name)
+            if snap is None:
+                continue
+            if any(rec["kev"] for rec in snap["cves"].values()):
+                exploited.append(finding)
+            before = finding.threat_intel
+            if before:
+                merged = {**before["cves"]}
+                for cve, rec in snap["cves"].items():
+                    merged[cve] = {**merged.get(cve, {}), **rec}
+                kept = any(key not in snap["cves"].get(cve, {}) for cve, rec in merged.items() for key in rec)
+                snap = {**snap, "cves": merged,
+                        "as_of": min(before["as_of"], snap["as_of"]) if kept else snap["as_of"]}
+            finding.threat_intel = snap
         db.flush()
+        return exploited
+
+
+def _kev_unknown(finding) -> list[str]:
+    """The CVEs ``finding`` stands for that nobody has checked against CISA KEV yet: never asked about, or
+    asked while the KEV feed was down."""
+    from scribble.promote import row_cves
+
+    known = (finding.threat_intel or {}).get("cves") or {}
+    return [cve for cve in row_cves(finding) if known.get(cve, {}).get("kev") is None]
+
+
+def kev_unchecked(engagement, findings) -> list[str]:
+    """The CVEs of ``findings`` a page must call unchecked, each once (INV-DEPLOY-02: an outage never reads
+    as "not exploited"). Empty where this board or this host does no lookups, so nobody expects one."""
+    from scribble import host
+
+    if not egress_consented(engagement) or host.verdicts_for_cves() is None:
+        return []
+    return list(dict.fromkeys(cve for f in findings for cve in _kev_unknown(f)))
+
+
+def _lacking_detail(findings) -> list[tuple[Any, list[str]]]:
+    """``(finding, CVEs)`` for each finding that stands for a CVE its ``cve_detail`` does not have."""
+    from scribble.promote import row_cves
+
+    out = []
+    for finding in findings:
+        known = (finding.cve_detail or {}).get("cves") or {}
+        missing = [cve for cve in row_cves(finding) if cve not in known]
+        if missing:
+            out.append((finding, missing))
+    return out
 
 
 # ── CVE detail: fill what is empty, suggest beside what is not, propose a severity ───────────────────
@@ -362,10 +405,12 @@ class ThreatIntelDriver:
 DETAIL_BLOCKS = ("description", "remediation")
 
 
-def enrich_promoted(db, engagement, findings, *, grown=(), new_parents=()) -> None:
+def enrich_promoted(db, engagement, findings, *, grown=(), met=(), new_parents=()) -> None:
     """Look up the CVEs of freshly promoted findings. The ONE home for "enrich on promote".
     ``grown`` are rows that were there before and now stand for a scan finding with another CVE. They get
     the evidence and a proposal, but no text: somebody may have emptied a block on purpose.
+    ``met`` are all rows this promotion came across. Of those, only CVEs without a KEV answer are asked about,
+    so that an outage of that feed does not hide a known-exploited CVE for good.
     ``new_parents`` are the parent cards this promotion made (see :func:`fill_new_parents`).
 
     Consent is checked first: without it there is no hook call, no egress and no audit row. Call it with
@@ -373,16 +418,14 @@ def enrich_promoted(db, engagement, findings, *, grown=(), new_parents=()) -> No
     from scribble.promote import row_cves
 
     cited = [f for f in [*findings, *grown] if row_cves(f)]
-    if not cited or not egress_consented(engagement):
+    if not egress_consented(engagement):
         return
-    threat_intel = ThreatIntelDriver()
-    for finding in cited:
-        threat_intel.apply(db, finding, threat_intel.propose(db, finding))
+    exploited = ThreatIntelDriver().enrich(db, engagement, list(dict.fromkeys([*cited, *met])))
     _look_up_cve_detail(db, engagement, cited)
     for finding in findings:
         if finding.cve_detail:
             _fill_empty(finding)
-    for finding in cited:
+    for finding in dict.fromkeys([*cited, *exploited]):
         propose_severity(db, finding)
     fill_new_parents(new_parents, cited)
     db.flush()
@@ -399,9 +442,8 @@ def _look_up_cve_detail(db, engagement, findings) -> None:
     hook = host.cve_details_for()
     if hook is None:
         return
-    known = {f.id: (f.cve_detail or {}).get("cves") or {} for f in findings}
-    findings = [f for f in findings if any(cve not in known[f.id] for cve in row_cves(f))]
-    cves = list(dict.fromkeys(cve for f in findings for cve in row_cves(f) if cve not in known[f.id]))
+    lacking = _lacking_detail(findings)
+    cves = list(dict.fromkeys(cve for _, missing in lacking for cve in missing))
     if not cves:
         return
     details, health = _storable(hook(cves))
@@ -410,8 +452,8 @@ def _look_up_cve_detail(db, engagement, findings) -> None:
         db, "cve_detail_lookup", subject_type="engagement", subject_id=engagement.id,
         after={"engagement_id": str(engagement.id), "cves": cves, "health": health},
     )
-    for finding in findings:
-        records = {**details, **known[finding.id]}
+    for finding, _ in lacking:
+        records = {**details, **((finding.cve_detail or {}).get("cves") or {})}
         finding.cve_detail = {"as_of": _today(), "health": health, "cves": {
             cve: records[cve] for cve in row_cves(finding) if isinstance(records.get(cve), dict)}}
 

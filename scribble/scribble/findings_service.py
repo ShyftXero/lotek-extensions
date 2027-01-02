@@ -164,6 +164,32 @@ def nested_child_ids(findings) -> set[uuid.UUID]:
     return nested
 
 
+class ProposalGroup(NamedTuple):
+    """Severity proposals that one answer settles (see :func:`proposal_groups`)."""
+
+    card: BoardFinding  # what the board shows for them
+    nested: bool  # the rows are hosts under ``card``
+    rows: list  # of (EnrichmentProposal, BoardFinding), never empty
+
+
+def proposal_groups(db, engagement, *, finding=None) -> list[ProposalGroup]:
+    """The pending severity proposals of a board, worst first, one group for each thing to decide: the same
+    severity for the same reason, on one card or on flat findings of one title. A vulnerability on forty
+    hosts is one decision. With ``finding``, only the rows its own page speaks for: itself and its hosts."""
+    nested = nested_child_ids(engagement.findings)
+    by_id = {f.id: f for f in engagement.findings}
+    cards = {by_id[child].parent_id for child in nested}
+    groups: dict[tuple, ProposalGroup] = {}
+    for proposal, row in enrichment.pending_proposals(db, engagement):
+        card = by_id[row.parent_id] if row.id in nested else row
+        if finding is not None and finding.id not in (row.id, card.id):
+            continue
+        same = card.id if card.id in cards else card.title
+        key = (same, proposal.suggested_severity, proposal.reason)
+        groups.setdefault(key, ProposalGroup(card, card.id in cards, [])).rows.append((proposal, row))
+    return list(groups.values())
+
+
 def flatten_for_grouping(findings) -> list[BoardFinding]:
     """The findings to feed the by-vulnerability / by-host rollups (Phase 1b).
 
@@ -754,7 +780,7 @@ def save_to_library(
     from scribble.content import schema
     from scribble.content.render_html import render_block
     from scribble.metadata import normalize_cve_ids, visible_references
-    from scribble.prosemirror_sanitize import sanitize_prosemirror
+    from scribble.prosemirror_sanitize import sanitize_editor_doc
 
     template = finding.template if update else None
     if template is None:
@@ -768,9 +794,9 @@ def save_to_library(
         db.add(template)
     blocks = {}
     for block in ("description", "remediation"):
-        doc = _without_pictures((finding.content_json or {}).get(block))
-        if schema.has_content(doc):
-            blocks[block] = sanitize_prosemirror(doc)
+        doc = sanitize_editor_doc((finding.content_json or {}).get(block))
+        if schema.has_content(doc):  # asked after the cleaning: what it emptied must not replace a text
+            blocks[block] = doc
     template.content_json = {**(template.content_json or {}), **blocks}
     template.content_html = {
         **(template.content_html or {}), **{name: render_block(doc) for name, doc in blocks.items()}
@@ -785,14 +811,3 @@ def save_to_library(
     if finding.parent_id is None and finding.source_finding_id is not None:
         finding.template_id = template.id
     return template
-
-
-def _without_pictures(node: dict | None) -> dict | None:
-    from scribble.content import schema
-
-    if not node or "content" not in node:
-        return node
-    pictures = (schema.INLINE_IMAGE, schema.FIGURE, schema.IMAGE)
-    return {**node, "content": [
-        _without_pictures(child) for child in node["content"] or [] if child.get("type") not in pictures
-    ]}

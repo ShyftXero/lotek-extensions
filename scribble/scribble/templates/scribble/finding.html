@@ -223,9 +223,10 @@
   <div id="scribble-finding-preview-output" class="scribble-finding-preview muted" hidden></div>
 </div>
 
-{% if finding.cve_detail %}
+{% if finding.cve_detail or kev_unchecked %}
 <div class="card" id="scribble-cve-detail">
   <h3>CVE details</h3>
+  {% if finding.cve_detail %}
   {% for cve, rec in finding.cve_detail.cves.items() %}
   <p>{{ cve }}: from {{ rec.source }}, retrieved {{ (rec.retrieved_at or "")[:10] }}.
     {% if rec.cvss_score %}CVSS {{ rec.cvss_score }}.{% endif %}</p>
@@ -236,6 +237,11 @@
   <p class="scribble-lookup-failed">The lookup on {{ finding.cve_detail.as_of }} was not complete:
     {% for name, status in failed_sources.items() %}{{ name }} is {{ status | replace('_', ' ') | replace('-', ' ') }}{% if not loop.last %}, {% endif %}{% endfor %}.
     Missing details do not mean that the CVE is harmless.</p>
+  {% endif %}
+  {% endif %}
+  {% if kev_unchecked %}
+  <p class="scribble-lookup-failed">Not checked against CISA KEV: {{ kev_unchecked | join(', ') }}.
+    That does not mean that nobody exploits it. The next scan that finds it here asks again.</p>
   {% endif %}
 </div>
 {% endif %}

@@ -25,6 +25,7 @@ never persisted in the first place.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from scribble.content import schema
@@ -55,6 +56,15 @@ ALLOWED_MARKS: frozenset[str] = frozenset({"bold", "italic", "code", "link"})
 # any control-character-prefixed evasion of a would-be denylist — drops the mark and keeps the text.
 _ALLOWED_LINK_PREFIXES: tuple[str, ...] = ("http://", "https://")
 
+# What the finding page's editor (kit's reporting-editor.js) writes on top of the above. Only
+# :func:`sanitize_editor_doc` keeps these. Pictures are left out there, too.
+_EDITOR_NODE_TYPES = ALLOWED_NODE_TYPES | {schema.BLOCKQUOTE, schema.VARIABLE}
+_EDITOR_MARKS = ALLOWED_MARKS | {"underline", "strike"}
+# The editor's own link rule (``safeHref``): also ``mailto:`` and a path on this site. Refused are any other
+# scheme, ``//host``, and whitespace, control characters or a backslash, which can hide a scheme.
+_EDITOR_LINK = re.compile(
+    r"(?!//)(?:mailto:|(?![a-z][a-z0-9+.\-]*:))[^\s\x00-\x1f\x7f\\\ufeff]+", re.IGNORECASE)
+
 # Container node types (allowlisted, minus the two leaf types) always get a ``content`` list.
 _LEAF_NODE_TYPES: frozenset[str] = frozenset({schema.TEXT, schema.HARD_BREAK})
 
@@ -80,11 +90,19 @@ def _clean_heading_attrs(attrs: Any) -> dict[str, int]:
     return {"level": min(max(level, 1), 6)}
 
 
-def _clean_marks(marks: Any) -> list[dict[str, Any]]:
+def _link_allowed(href: Any, editor: bool) -> bool:
+    if not isinstance(href, str):
+        return False
+    return href.lower().startswith(_ALLOWED_LINK_PREFIXES) or (
+        editor and _EDITOR_LINK.fullmatch(href) is not None)
+
+
+def _clean_marks(marks: Any, editor: bool = False) -> list[dict[str, Any]]:
     """Return the allowlisted marks from a text node's ``marks``, dropping the rest.
 
     ``bold``/``italic``/``code`` are kept with no attributes. ``link`` is kept only when its ``href`` is a
-    string beginning with an allowed scheme, and then only the ``href`` attribute survives.
+    string beginning with an allowed scheme, and then only the ``href`` attribute survives. ``editor``
+    also keeps what our own editor writes (see :func:`sanitize_editor_doc`).
     """
     out: list[dict[str, Any]] = []
     if not isinstance(marks, list):
@@ -93,12 +111,12 @@ def _clean_marks(marks: Any) -> list[dict[str, Any]]:
         if not isinstance(mark, dict):
             continue
         mtype = mark.get("type")
-        if mtype not in ALLOWED_MARKS:
+        if mtype not in (_EDITOR_MARKS if editor else ALLOWED_MARKS):
             continue
         if mtype == "link":
             attrs = mark.get("attrs")
             href = attrs.get("href") if isinstance(attrs, dict) else None
-            if not isinstance(href, str) or not href.lower().startswith(_ALLOWED_LINK_PREFIXES):
+            if not _link_allowed(href, editor):
                 continue  # drop the mark; the text node itself is still kept by the caller
             out.append({"type": "link", "attrs": {"href": href}})
         else:
@@ -106,14 +124,14 @@ def _clean_marks(marks: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _clean_node(node: Any, depth: int = 0) -> dict[str, Any] | None:
+def _clean_node(node: Any, depth: int = 0, editor: bool = False) -> dict[str, Any] | None:
     """Return a sanitized copy of one node, or ``None`` if the node must be dropped entirely."""
     if not isinstance(node, dict):
         return None
     if depth > _MAX_DEPTH:
         return None  # over-deep subtree: drop it whole rather than recurse into a RecursionError (500)
     ntype = node.get("type")
-    if ntype not in ALLOWED_NODE_TYPES:
+    if ntype not in (_EDITOR_NODE_TYPES if editor else ALLOWED_NODE_TYPES):
         return None  # disallowed type: drop the node and its whole subtree (no hoisting)
 
     clean: dict[str, Any] = {"type": ntype}
@@ -123,12 +141,20 @@ def _clean_node(node: Any, depth: int = 0) -> dict[str, Any] | None:
         if not isinstance(text, str):
             return None  # a malformed text node with no string payload is worthless
         clean["text"] = text
-        marks = _clean_marks(node.get("marks"))
+        marks = _clean_marks(node.get("marks"), editor)
         if marks:
             clean["marks"] = marks
         return clean
 
     if ntype == schema.HARD_BREAK:
+        return clean
+
+    if ntype == schema.VARIABLE:
+        attrs = node.get("attrs")
+        key = attrs.get("key") if isinstance(attrs, dict) else None
+        if not isinstance(key, str) or not key.strip():
+            return None  # names no variable
+        clean["attrs"] = {"key": key}
         return clean
 
     if ntype == schema.HEADING:
@@ -140,7 +166,7 @@ def _clean_node(node: Any, depth: int = 0) -> dict[str, Any] | None:
     cleaned_children: list[dict[str, Any]] = []
     if isinstance(children, list):
         for child in children:
-            cleaned_child = _clean_node(child, depth + 1)
+            cleaned_child = _clean_node(child, depth + 1, editor)
             if cleaned_child is not None:
                 cleaned_children.append(cleaned_child)
     clean["content"] = cleaned_children
@@ -161,6 +187,17 @@ def sanitize_prosemirror(doc: dict[str, Any]) -> dict[str, Any]:
     cleaned = _clean_node(doc)
     # _clean_node returns a dict for an allowlisted "doc" node; the guard is defensive.
     return cleaned if cleaned is not None else schema.empty_doc()
+
+
+def sanitize_editor_doc(doc: Any) -> dict[str, Any]:
+    """Like :func:`sanitize_prosemirror`, for text a person wrote in the finding editor.
+
+    Also keeps variables, quotes, underline, strikethrough, and mail and same-site links, so that what the
+    editor wrote comes back unchanged. Pictures and unknown nodes go. Not for a machine caller's input.
+    """
+    if not isinstance(doc, dict) or doc.get("type") != schema.DOC:
+        return schema.empty_doc()
+    return _clean_node(doc, editor=True) or schema.empty_doc()
 
 
 def sanitize_content_json(blocks: dict[str, Any]) -> dict[str, Any]:

@@ -19,6 +19,7 @@ from sqlalchemy import inspect, select, text
 
 from scribble import enrichment, findings_service
 from scribble.content import schema
+from scribble.content.render_html import render_block
 from scribble.enums import Severity
 from scribble.models import BoardFinding, ReportBoard, ScribbleVulnMap, VulnerabilityTemplate
 from scribble.promote import promote_job, remap_job_findings
@@ -139,6 +140,141 @@ def test_one_promotion_asks_once_for_each_cve_and_audits_what_was_sent(env):
     [(_, kw)] = [c for c in env.host.audit_calls if c[0] == "ext:scribble:cve_detail_lookup"]
     assert kw["after"] == {"engagement_id": str(env.board), "cves": [XZ, LOG4J],
                            "health": {"tridentstack": "ok"}}
+
+
+def _feed(app, answer, health):
+    """Mount a KEV/EPSS feed that answers from ``answer``; returns the list of what it was asked."""
+    calls = []
+
+    def hook(cves):
+        calls.append(list(cves))
+        return {c: answer[c] for c in cves if c in answer}, health
+
+    app.extensions["scribble"].extras["verdicts_for_cves"] = hook
+    return calls
+
+
+def _feed_audits(env):
+    return [kw["after"] for action, kw in env.host.audit_calls
+            if action == "ext:scribble:threat_intel_lookup"]
+
+
+@pytest.mark.parametrize("card", [True, False])
+def test_a_dead_feed_is_asked_once_for_forty_hosts(env, app, card):
+    """Each call waits for the feed's timeout, and a CVE without an answer is in no cache."""
+    if card:
+        _template(env, cve_ids=[XZ])
+    calls = _feed(app, {}, {"kev": "unavailable"})
+    ids = env.promote(Hook(), *[_dto(target_host=f"h{n}.example") for n in range(40)])
+    assert len(set(ids)) == 40 and calls == [[XZ]]
+    assert _feed_audits(env) == [{"engagement_id": str(env.board), "driver": "exploiteer",
+                                  "cves": [XZ], "cve_count": 1, "health": {"kev": "unavailable"}}]
+    with env.sessions() as db:
+        assert [db.get(BoardFinding, fid).threat_intel for fid in ids] == [None] * 40
+
+
+def test_each_row_gets_its_own_part_of_the_one_feed_answer(env, app):
+    answer = {XZ: {"kev": True}, LOG4J: {"kev": False, "epss": 0.5}}
+    calls = _feed(app, answer, {"kev": "ok"})
+    dtos = [_dto(title="a"), _dto(LOG4J, title="b"), _dto(f"{XZ} {LOG4J}", title="c"), _dto(None, title="d")]
+    ids = env.promote(Hook(), *dtos)
+    assert calls == [[XZ, LOG4J]]
+    with env.sessions() as db:
+        snaps = [db.get(BoardFinding, fid).threat_intel for fid in ids]
+    assert [set(s["cves"]) if s else None for s in snaps] == [{XZ}, {LOG4J}, {XZ, LOG4J}, None]
+
+
+def test_rows_that_got_another_cve_ask_the_feed_once_for_what_they_lack(env, app):
+    calls = _feed(app, {XZ: {"kev": True}, PAN: {"kev": False, "epss": 0.5}}, {"kev": "ok"})
+    dtos = [_dto(target_host=f"h{n}.example") for n in range(3)]
+    ids = env.promote(Hook(), *dtos)
+    for dto in dtos:
+        dto.cve = f"{XZ},{PAN}"
+    for _ in range(2):  # and the second time there is nothing new
+        assert env.promote(Hook(), *dtos) == ids
+    assert calls == [[XZ], [PAN]] and [a["cves"] for a in _feed_audits(env)] == calls
+    with env.sessions() as db:
+        assert all(set(db.get(BoardFinding, fid).threat_intel["cves"]) == {XZ, PAN} for fid in ids)
+
+
+def _kev_outage(env, app, how, answer, health):
+    """One medium finding, promoted while the KEV feed gives no answer. Returns ``(scan finding, row id)``."""
+    if how == "card":
+        _template(env, cve_ids=[XZ])
+    _feed(app, answer, health)
+    dto = _dto(target_host="h.example")
+    [fid] = env.promote(Hook({XZ: MILD}), dto)
+    return dto, fid
+
+
+@pytest.mark.parametrize("how", ["flat", "card"])
+@pytest.mark.parametrize("answer, health", [
+    ({XZ: {"kev": False, "epss": 0.94}}, {"kev": "unavailable", "epss": "ok"}),
+    ({XZ: {"kev": False, "epss": 0.94}}, {"kev": "stale", "epss": "ok"}),   # the catalogue may be older
+    ({XZ: {"kev": False, "epss": 0.94}}, {"epss": "ok"}),                   # nobody spoke for KEV
+    ({XZ: {"kev": False, "epss": None}}, {"kev": "off", "epss": "unavailable", "vulnx": "ok"}),
+    ({}, {"kev": "unavailable", "epss": "unavailable"}),
+])
+def test_a_kev_outage_is_never_stored_as_not_in_kev_and_is_asked_again(env, app, client, how, answer, health):
+    dto, fid = _kev_outage(env, app, how, answer, health)
+    snap = client.get(f"/scribble/machine/findings/{fid}").get_json()["threat_intel"]
+    assert snap is None or snap["cves"][XZ]["kev"] is None
+    assert _pending(env) == []
+    pages = [fid] if how == "flat" else [fid, _parent(env, fid).id]
+    for page in pages:
+        assert f"Not checked against CISA KEV: {XZ}." in _page(client, page)
+
+    calls = _feed(app, {XZ: {"kev": True, "epss": 0.94}}, {"kev": "ok", "epss": "ok"})
+    details = Hook({XZ: MILD})
+    for _ in range(2):  # and the second time it is known
+        assert env.promote(details, dto) == [fid]
+    assert calls == [[XZ]] and details.calls == []
+    [(_, suggested, reason, _)] = _pending(env)
+    assert suggested is Severity.high and "CISA KEV" in reason
+    for page in pages:
+        assert "Not checked against CISA KEV" not in _page(client, page)
+
+
+def test_another_scan_of_the_host_asks_again_too(env, app):
+    _, fid = _kev_outage(env, app, "card", {}, {"kev": "unavailable"})
+    calls = _feed(app, {XZ: {"kev": True}}, {"kev": "ok"})
+    assert env.promote(Hook(), _dto(target_host="h.example")) == [fid]
+    assert calls == [[XZ]] and [p[1] for p in _pending(env)] == [Severity.high]
+
+
+def test_another_feed_that_knows_of_exploitation_counts_while_kev_is_down(env, app, client):
+    _, fid = _kev_outage(env, app, "flat", {XZ: {"kev": True}}, {"kev": "unavailable", "vulnx": "ok"})
+    assert [p[1] for p in _pending(env)] == [Severity.high]
+    assert "Not checked against CISA KEV" not in _page(client, fid)
+
+
+def test_a_cve_that_no_feed_lists_was_checked_when_kev_answered(env, app, client):
+    dto, fid = _kev_outage(env, app, "flat", {}, {"kev": "ok", "epss": "unavailable"})
+    assert "Not checked against CISA KEV" not in _page(client, fid)
+    calls = _feed(app, {}, {"kev": "ok"})
+    env.promote(Hook(), dto)
+    assert calls == []
+
+
+@pytest.mark.parametrize("epss_again, as_of", [(0.95, None), (None, "2026-01-01")])
+def test_a_later_kev_answer_is_dated_by_the_oldest_fact_it_stands_with(env, app, epss_again, as_of):
+    dto, fid = _kev_outage(env, app, "flat", {XZ: {"kev": False, "epss": 0.94}}, {"kev": "unavailable"})
+    with env.sessions() as db:
+        f = db.get(BoardFinding, fid)
+        f.threat_intel = {**f.threat_intel, "as_of": "2026-01-01"}
+        db.commit()
+    _feed(app, {XZ: {"kev": True, "epss": epss_again}}, {"kev": "ok"})
+    env.promote(Hook(), dto)
+    with env.sessions() as db:
+        snap = db.get(BoardFinding, fid).threat_intel
+    assert snap["as_of"] == (as_of or enrichment._today())
+    assert snap["cves"] == {XZ: {"kev": True, "epss": epss_again or 0.94}}
+
+
+def test_the_page_says_nothing_about_kev_where_no_lookup_is_allowed(env, app, client):
+    env.set_board(threat_intel_egress_consent=False)
+    _, fid = _kev_outage(env, app, "flat", {}, {"kev": "unavailable"})
+    assert "CISA KEV" not in _page(client, fid)
 
 
 def test_a_re_promote_does_not_look_up_again(env):
@@ -295,6 +431,84 @@ def test_the_board_lists_proposals_and_outlines_the_parent_of_a_nested_host(env,
         parent = db.get(BoardFinding, db.get(BoardFinding, fid).parent_id)
         assert parent.template_id == template_id
         assert parent.severity is Severity.critical  # the report rates the card by this row
+
+
+def _board(client, env):
+    return client.get(f"/scribble/engagements/{env.board}").get_data(as_text=True)
+
+
+def _entries(page):
+    """The proposal entries of a page, each as its HTML."""
+    box = re.search(r'<section class="card scribble-proposals".*?</section>', page, re.S)
+    return re.findall(r'<li class="scribble-proposal">.*?(?=<li class="scribble-proposal">|</section>)',
+                      box[0], re.S) if box else []
+
+
+def _answer(client, entry, decision):
+    """Press a button of ``entry``: post its form as a browser would."""
+    return client.post(re.search(r'action="([^"]+)"', entry)[1], data={
+        "proposal_id": re.findall(r'name="proposal_id" value="([^"]+)"', entry),
+        "back": re.search(r'name="back" value="([^"]+)"', entry)[1], "decision": decision})
+
+
+MANY = [f"10.0.0.{n}" for n in range(40)]
+
+
+def _one_card_by_signature(env):
+    _map_source(env, _template(env, "generic", default_severity=Severity.medium))
+
+
+def _one_card_by_cve(env):
+    _template(env, cve_ids=[XZ], default_severity=Severity.medium)
+
+
+@pytest.mark.parametrize("decision, want", [("accept", Severity.critical), ("dismiss", Severity.medium)])
+@pytest.mark.parametrize("library", [_one_card_by_signature, _one_card_by_cve, None])
+def test_one_vulnerability_on_many_hosts_is_one_entry_with_one_answer(env, client, library, decision, want):
+    if library:
+        library(env)
+    fids = _scan(env, *MANY, hook=Hook({XZ: _rec()}))
+    assert len(_cards(env)) == (1 if library else 40)
+    [entry] = _entries(_board(client, env))
+    assert ("40 hosts" if library else "40 findings") in entry
+    assert all(f"/findings/{fid}" in entry for fid in fids)  # each row stays one click away
+    _answer(client, entry, decision)
+    assert {_severity(env, fid) for fid in fids} == {want} and _pending(env) == []
+    if library:
+        assert _parent(env, fids[0]).severity is want
+    assert "has-proposal\"" not in _board(client, env)
+
+
+def test_the_page_of_an_outlined_card_shows_and_answers_its_entry(env, client):
+    _one_card_by_cve(env)
+    fids = _scan(env, *MANY[:3], hook=Hook({XZ: _rec()}))
+    card = _parent(env, fids[0]).id
+    [own] = _entries(_page(client, fids[1]))  # the page of a host is about that host alone
+    assert _answer(client, own, "dismiss").location.endswith(f"/findings/{fids[1]}")
+    assert len(_pending(env)) == 2
+    [entry] = _entries(_page(client, card))
+    assert "2 hosts" in entry
+    assert _answer(client, entry, "accept").location.endswith(f"/findings/{card}")
+    assert [_severity(env, f) for f in fids] == [Severity.critical, Severity.medium, Severity.critical]
+
+
+def test_what_differs_is_asked_apart(env, client):
+    _map_source(env, _template(env, "generic", default_severity=Severity.medium))
+    hook = Hook({XZ: _rec(), LOG4J: _rec(cvss_score=7.5)})
+    a, b = env.promote(hook, _dto(target_host="a"), _dto(LOG4J, target_host="b"))
+    first, second = _entries(_board(client, env))
+    assert "Set to critical" in first and "Set to high" in second  # worst first
+    assert _answer(client, first, "dismiss").location.endswith("#scribble-proposals")  # back to what is left
+    assert [p[1] for p in _pending(env)] == [Severity.high]
+
+
+def test_an_answer_covers_only_the_hosts_that_were_shown(env, client):
+    _one_card_by_cve(env)
+    _scan(env, "a.example", hook=Hook({XZ: _rec()}))
+    [entry] = _entries(_board(client, env))
+    [late] = _scan(env, "late.example", hook=Hook({XZ: _rec()}))
+    _answer(client, entry, "accept")
+    assert len(_pending(env)) == 1 and _severity(env, late) is Severity.medium
 
 
 def _delete_on_the_page(client, board, fid):
@@ -907,6 +1121,109 @@ def test_pictures_alone_do_not_overwrite_a_template(env):
         assert _text(t, "description") == "kept"
 
 
+def _doc(*blocks):
+    return {"type": "doc", "content": list(blocks)}
+
+
+def _p(*inline):
+    return {"type": "paragraph", "content": list(inline)}
+
+
+def _t(words, *marks):
+    return {"type": "text", "text": words, **({"marks": list(marks)} if marks else {})}
+
+
+def _link(href):
+    return _doc(_p(_t("Ask "), _t("the vendor", {"type": "link", "attrs": {"href": href}})))
+
+
+HOST_VARIABLE = {"type": "variable", "attrs": {"key": "TARGET_HOST"}}
+QUOTE = {"type": "blockquote", "content": [_p(_t("As the vendor says."))]}
+EDITOR_WRITES = {
+    "variable in a sentence": _doc(_p(_t("Seen on "), HOST_VARIABLE, _t(" today."))),
+    "only a variable": _doc(_p(HOST_VARIABLE)),
+    "variable in a list in a quote": _doc({"type": "blockquote", "content": [
+        {"type": "bulletList", "content": [{"type": "listItem", "content": [_p(HOST_VARIABLE)]}]}]}),
+    "quote after a paragraph": _doc(_p(_t("Read this:")), QUOTE),
+    "only a quote": _doc(QUOTE),
+    "marks": _doc(_p(*(_t(m, {"type": m}) for m in ("bold", "italic", "code", "underline", "strike")),
+                     _t("both", {"type": "strike"}, {"type": "underline"}))),
+    "blocks": _doc({"type": "heading", "attrs": {"level": 3}, "content": [_t("Fix")]},
+                   {"type": "orderedList", "content": [{"type": "listItem", "content": [_p(_t("one"))]}]},
+                   {"type": "codeBlock", "content": [_t("apt upgrade")]},
+                   _p(_t("a"), {"type": "hardBreak"}, _t("{{TARGET_HOST}}"))),
+    "web link": _link("https://vendor.example/a"),
+    "mail link": _link("mailto:security@vendor.example"),
+    "relative link": _link("/docs/patching#steps"),
+}
+
+
+def _save_text(env, client, doc, mode, kind="flat"):
+    """Save a finding whose description is ``doc``; return the template's description, JSON and HTML."""
+    if kind != "flat":
+        _map_source(env, _template(env, "generic"))
+    fid, _ = _scan(env, *HOSTS)
+    if kind == "card":
+        fid = _parent(env, fid).id
+    old = _template(env, "old", content_json={"description": schema.doc_from_text("kept")},
+                    content_html={"description": "<p>kept</p>"})
+    with env.sessions() as db:
+        f = db.get(BoardFinding, fid)
+        f.template_id, f.content_json = old, {"description": doc}
+        db.commit()
+    r = _save(client, fid, mode)
+    with env.sessions() as db:
+        t = db.get(VulnerabilityTemplate, uuid.UUID(r.location.rsplit("/", 1)[1]))
+        assert (t.id == old) == (mode == "update")
+        return t.content_json.get("description"), t.content_html.get("description")
+
+
+@pytest.mark.parametrize("mode", ["new", "update"])
+@pytest.mark.parametrize("doc", EDITOR_WRITES.values(), ids=EDITOR_WRITES)
+def test_what_the_finding_editor_writes_is_saved_unchanged(env, client, doc, mode):
+    assert _save_text(env, client, doc, mode) == (doc, render_block(doc))
+
+
+@pytest.mark.parametrize("mode", ["new", "update"])
+@pytest.mark.parametrize("kind", ["card", "row"])
+def test_a_card_and_its_rows_are_saved_unchanged_too(env, client, kind, mode):
+    doc = EDITOR_WRITES["variable in a sentence"]
+    assert _save_text(env, client, doc, mode, kind)[0] == doc
+
+
+@pytest.mark.parametrize("nothing", [
+    {"type": "figure", "attrs": {"caption": "Acme's login"}, "content": []},
+    _p({"type": "inlineImage", "attrs": {"artifactId": "1"}}),
+    {"type": "blockquote", "content": [{"type": "image", "attrs": {"src": "https://a.example/x.png"}}]},
+    {"type": "rawHtml", "content": [_t("<script>")]},
+    _p({"type": "variable", "attrs": {"key": {"not": "a name"}}}),
+    _p({"type": "variable"}),
+], ids=["figure", "inline image", "image in a quote", "unknown node", "bad variable", "no variable"])
+def test_a_block_that_is_empty_after_cleaning_replaces_nothing(env, client, nothing):
+    assert _save_text(env, client, _doc(nothing), "update") == (
+        schema.doc_from_text("kept"), "<p>kept</p>")
+
+
+@pytest.mark.parametrize("href", [
+    "javascript:alert(1)", "java\tscript:alert(1)", " javascript:alert(1)", "data:text/html,x",
+    "//evil.example", "/\\evil.example", "", None, 7])
+def test_an_unsafe_link_is_saved_as_its_text(env, client, href):
+    saved, _ = _save_text(env, client, _link(href), "new")
+    assert saved == _doc(_p(_t("Ask "), _t("the vendor")))
+
+
+def test_every_seeded_template_survives_an_update(env):
+    """A finding made from a template has the template's text, so Update must write the same back."""
+    with env.sessions() as db:
+        seeded = db.scalars(select(VulnerabilityTemplate)).all()
+        assert len(seeded) > 300
+        before = {t.name: t.content_json for t in seeded}
+        for t in seeded:
+            findings_service.save_to_library(db, BoardFinding(
+                engagement_id=env.board, title=t.name, template=t, content_json=t.content_json), update=True)
+        assert [t.name for t in seeded if t.content_json != before[t.name]] == []
+
+
 # -- the migration ----------------------------------------------------------------------------------
 
 
@@ -1091,7 +1408,7 @@ def test_half_a_character_from_a_source_breaks_no_page_or_report(env, client, ho
 def test_a_number_that_json_does_not_have_is_not_stored(env, app, score):
     """Postgres refuses it, and the promotion of the whole scan would fail with it."""
     app.extensions["scribble"].extras["verdicts_for_cves"] = lambda cves: (
-        {c: {"kev": False, "epss": score, "epss_percentile": 0.5} for c in cves}, {"epss": "ok"})
+        {c: {"kev": False, "epss": score, "epss_percentile": 0.5} for c in cves}, {"kev": "ok", "epss": "ok"})
     [fid] = env.promote(Hook({XZ: _rec(cvss_score=score)}), _dto())
     with env.sessions() as db:
         f = db.get(BoardFinding, fid)

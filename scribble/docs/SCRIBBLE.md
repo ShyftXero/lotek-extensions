@@ -713,10 +713,15 @@ When a scan finding with a CVE is promoted, Scribble can look that CVE up. It do
 Board allows it (**Edit → Enrich findings with KEV / EPSS threat intel and CVE details**), and never for an
 internal engagement. Scribble makes no request itself: the host's `verdicts_for_cves` and `cve_details_for`
 hooks do, through whichever extension provides them. An admin manages the CVE-detail sources in exploiteer's
-settings. One promotion asks once for each CVE and writes one `cve_detail_lookup` audit row that names the
-CVEs it sent. Where several scan findings share a row, the CVEs of all of them count. When a repeat scan
-brings another CVE to a row, only what the row does not know yet is asked. The row then gets the details and
-perhaps a proposal, but its text stays as it is.
+settings. One promotion calls each hook once, however many hosts have the CVE, and writes one audit row per
+hook (`threat_intel_lookup` and `cve_detail_lookup`) that names the CVEs it sent. Where several scan findings
+share a row, the CVEs of all of them count. When a repeat scan brings another CVE to a row, only what the row
+does not know yet is asked. The row then gets the details and perhaps a proposal, but its text stays as it
+is.
+
+When the CISA KEV feed does not answer, `threat_intel` holds `"kev": null` for that CVE, or nothing at all,
+and never `false`. The finding page then lists the CVE as not checked, and each later scan that finds it on
+that host asks again until the feed has answered.
 
 **Where a finding's text comes from**, first match wins:
 
@@ -740,8 +745,11 @@ a gap. A card that was on the board before is not touched.
 
 **Severity proposals.** A CVSS band above the finding's severity raises a proposal. So does a CVE in the CISA
 KEV catalogue when the finding is below high. The board lists the open proposals with the reason and outlines
-the findings. A reason you dismissed does not come back when a scan adds another CVE. **Set to …** applies one, to the finding and to the parent card the report rates it by.
-**Dismiss** closes it. Nothing is ever proposed or applied downwards. Deleting a finding or a board deletes
+the findings. The same severity for the same reason is one entry for all hosts of a card, and for all flat
+findings of one title. Its answer counts for every host it lists, and the page of a single host answers for
+that host alone. The page of a card shows the entries of its hosts. **Set to …** applies a proposal to the
+finding and to the parent card the report rates it by. **Dismiss** closes it, and a reason you dismissed does
+not come back when a scan adds another CVE. Nothing is ever proposed or applied downwards. Deleting a finding or a board deletes
 its open proposals. Those somebody answered stay on record.
 
 **Save to library**, on the finding page, stores the description, remediation, references and CVE ids as a
@@ -749,8 +757,10 @@ new template, which the next scan with that CVE uses. You give the template its 
 CVE id. A parent card takes the CVE from the hosts under it. Two scan findings on one host can share a row,
 which then has the CVEs of both. Where the CVEs differ, you tick which ones the text is about. The finding's
 title is not taken, but its category and rating are. **Update** writes the text to the template the finding
-came from, and leaves its name, category and rating alone. The newest template wins when two name the same
-CVE. Machine-authored templates stay out of automatic matching, also after an update (INV-EXT-02).
+came from, and leaves its name, category and rating alone. Both keep the variables, quotes, links and marks
+of the text. Pictures stay behind, and a block that holds nothing else is not saved. The newest template wins
+when two name the same CVE. Machine-authored templates stay out of automatic matching, also after an update
+(INV-EXT-02).
 
 Saving, or changing the vuln-map, does not double what is on a board. A row remembers every scan finding it
 stands for. A repeat scan looks at the same host, port and URL for one with the same title and a CVE in

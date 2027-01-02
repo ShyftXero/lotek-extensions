@@ -581,7 +581,8 @@ class BoardFinding(Base, TimestampMixin):
     # exploiteer extension, and standalone scribble may run with no exploiteer at all -- so a stored
     # ``kev=true`` with no ``as_of`` is a lie the moment the catalog moves (#495 / standing-prose honesty).
     # Shape: ``{"as_of": <iso>, "source": "exploiteer|cisa-kev|first-epss", "cves": {"CVE-…": {"kev":
-    # bool, "kev_date_added": …, "epss": 0.0-1.0, "epss_percentile": …}}}``. Built by the enrichment seam
+    # bool | null, "kev_date_added": …, "epss": 0.0-1.0, "epss_percentile": …}}}``. A null ``kev`` means that
+    # the KEV feed did not answer, never "not in KEV". Built by the enrichment seam
     # (``scribble.metadata.build_threat_intel``) from exploiteer's verdict feed when mounted; degrades to
     # NULL when absent. Nullable; every read uses ``finding.threat_intel`` guarded.
     threat_intel: Mapped[dict | None] = mapped_column(JSON, nullable=True)

@@ -61,7 +61,8 @@ A DATED point-in-time KEV/EPSS lookup on a finding's CVEs — `{as_of, source, c
 `threat_intel` column (#625). NOT bare `kev`/`epss` columns: KEV/EPSS change over time and their source
 (the exploiteer extension) is optional, so the `as_of` is mandatory and the report always says "KEV as of
 `<date>`" rather than asserting a stale fact as current. Enrichment-managed (computed by the enrichment
-driver from exploiteer's verdict feed, degrading to none when absent), never hand-typed.
+driver from exploiteer's verdict feed, degrading to none when absent), never hand-typed. `kev` is null
+where the KEV feed did not answer: not checked, which is not the same as not listed.
 
 **CVE detail**:
 A DATED snapshot of what a CVE source says about a finding's CVEs (description, remediation, references,

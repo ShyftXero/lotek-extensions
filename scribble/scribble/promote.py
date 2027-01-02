@@ -833,9 +833,10 @@ def promote_job(
         # The Artifact rows join the caller's open transaction, committed with the findings they evidence.
         ss_targets = result.pop("_ss_targets", [])
         # Lookups run here for the same reason: a lost race must not send a client's CVEs out twice. Only
-        # new rows and CVEs new to a row, so a plain re-promote sends nothing, and only new rows are filled.
+        # new rows, CVEs new to a row and CVEs without a KEV answer, so a plain re-promote sends nothing once
+        # the KEV feed has answered, and only new rows are filled.
         enrich_promoted(db, engagement, result.pop("_new"), grown=result.pop("_grown"),
-                        new_parents=result.pop("_new_parents"))
+                        met=[row for row, *_ in ss_targets], new_parents=result.pop("_new_parents"))
         if actor is not None:
             _attach_scan_screenshots(db, engagement=engagement, targets=ss_targets, actor=actor)
         _attach_poc_screenshots(
