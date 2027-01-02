@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import uuid
 
 import pytest
 from flask import Flask
@@ -673,10 +674,11 @@ def test_unadopt_destroy_removes_only_the_adopted_block_in_the_real_ui(page, una
 
 
 def test_prose_editor_mounts_and_round_trips(page, live_app):
-    """The Methodology / Scope standing-prose fields are the kit reporting editor, not bare textareas,
-    and a save round-trips through the serialize-to-text + dedup path (scribble.prose):
+    """The standing-prose fields (Methodology, Scope, Goals, Identified Strengths) are the kit reporting
+    editor, not bare textareas, and a save round-trips through the serialize-to-text + dedup path
+    (scribble.prose):
 
-    1. the two fallback textareas are hidden and a kit editor surface mounts in their place, PREFILLED
+    1. the four fallback textareas are hidden and a kit editor surface mounts in their place, PREFILLED
        with the generated standing text (ext#346 item 3);
     2. editing the Methodology editor and clicking Save serializes the doc back to the posted
        `methodology_text` field — proven by reloading and finding the override prefilled in the editor.
@@ -690,11 +692,11 @@ def test_prose_editor_mounts_and_round_trips(page, live_app):
     # Open the collapsible prose card so its contents are visible/clickable.
     page.locator(".scribble-report-prose summary").click()
 
-    # Editor mounted over BOTH fields; the real posted textareas are hidden.
+    # Editor mounted over ALL FOUR fields; the real posted textareas are hidden.
     surfaces = page.locator(".scribble-report-prose [data-rp-editor].fr-editor-mounted .fr-editor-surface")
-    assert surfaces.count() == 2
-    assert page.locator("#rp-methodology").is_visible() is False
-    assert page.locator("#rp-scope").is_visible() is False
+    assert surfaces.count() == 4
+    for field in ("#rp-methodology", "#rp-scope", "#rp-goals", "#rp-strengths"):
+        assert page.locator(field).is_visible() is False, field
 
     # Prefill: the generated standing Methodology text is in the editor, not an empty box.
     methodology = surfaces.first
@@ -734,3 +736,44 @@ def test_prose_editor_mounts_and_round_trips(page, live_app):
         ".scribble-report-prose [data-rp-editor].fr-editor-mounted .fr-editor-surface"
     ).first
     assert marker in reloaded.inner_text()
+
+
+def test_prose_variable_picker_survives_a_save(page, live_app):
+    """#470: "Insert variable…" offers the engagement-wide keys, and the chip it inserts is saved as its
+    {{KEY}} tag. The picker used to be empty here, and a chip would have been dropped on submit."""
+    from scribble.models import ReportBoard
+    from scribble.prose import PROSE_VARIABLE_KEYS
+
+    eng_id = live_app["engagement_id"]
+    page.goto(f"{live_app['base_url']}/scribble/engagements/{eng_id}")
+    page.locator(".scribble-report-prose summary").click()
+    strengths = page.locator(".rp-field", has=page.locator("#rp-strengths"))
+    picker = strengths.locator("select", has=page.locator("option", has_text="Insert variable"))
+    options = picker.locator("option").evaluate_all("os => os.map(o => o.value).filter(Boolean)")
+    assert options == list(PROSE_VARIABLE_KEYS)
+
+    strengths.locator(".fr-editor-surface").click()
+    page.keyboard.type("Strong posture at ")
+    picker.select_option("COMPANY_NAME")
+    with page.expect_navigation():
+        page.locator(".scribble-report-prose button[type='submit']").click()
+    with live_app["session_factory"]() as db:
+        saved = db.get(ReportBoard, eng_id).strengths_text
+    assert saved.startswith("Strong posture at") and saved.endswith("{{COMPANY_NAME}}")
+
+
+def test_section_no_findings_statement_saves_from_the_board(page, live_app):
+    """#470: a section's no-findings statement is typed on its board card and saved when the box is left."""
+    from scribble.models import FindingGroup
+
+    page.goto(f"{live_app['base_url']}/scribble/engagements/{live_app['engagement_id']}")
+    card = page.locator(".scribble-board-group[data-group-id]:not([data-group-id=''])").first
+    group_id = card.get_attribute("data-group-id")
+    card.locator(".scribble-board-group-statement summary").click()
+    box = card.locator(".scribble-board-group-no-findings")
+    box.fill("Every exposed service was tested.")
+    with page.expect_response(lambda r: r.url.endswith(f"/groups/{group_id}") and r.status == 200):
+        box.blur()
+    with live_app["session_factory"]() as db:
+        saved = db.get(FindingGroup, uuid.UUID(group_id)).no_findings_text
+    assert saved == "Every exposed service was tested."

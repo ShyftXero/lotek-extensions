@@ -231,6 +231,21 @@
       });
       return;
     }
+    var statement = ev.target.closest(".scribble-board-group-no-findings");
+    if (statement) {
+      fetch(statement.closest(".scribble-board-group").dataset.updateUrl, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ no_findings_text: statement.value }),
+      })
+        .then(function (r) {
+          if (!r.ok) throw new Error("save failed");
+        })
+        .catch(function () {
+          window.alert("Could not save the no-findings statement.");
+        });
+      return;
+    }
     var includeToggle = ev.target.closest(".scribble-board-group-include");
     if (includeToggle) {
       var card2 = includeToggle.closest(".scribble-board-group");

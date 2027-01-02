@@ -7,12 +7,17 @@
    untouched stores NULL (the save path dedups against the default — scribble.prose.override_for_storage),
    and Reset clears the box back to that NULL state. "Rephrase with AI" (only when the host provides an AI
    hook) rewrites the draft for review before Save. Expects: engagement, ai_available, methodology_default,
-   scope_default, scribble_api_prefix. #}
+   scope_default, goals_default, prose_variable_keys, scribble_api_prefix. #}
+{%- macro prose_vars() -%}
+<script type="application/json" class="lotek-reporting-editor-vars-data">{{ (prose_variable_keys or []) | tojson }}</script>
+{%- endmacro %}
 <details class="card scribble-report-prose">
   <summary><strong>Report Prose</strong> <span class="muted">— methodology &amp; scope, editable per report</span></summary>
   <p class="muted">Edit the standing Methodology and Scope/limitations for <em>this</em> report; leave a box
-    empty to use the standard text.{% if ai_available %} “Rephrase with AI” rewrites your draft — you review
-    it before saving.{% endif %}</p>
+    empty to use the standard text. Goals and Identified Strengths feed the <strong>No findings</strong>
+    report mode (Report Layout &rarr; start from the “No findings” preset). “Insert variable…” adds a tag such
+    as the client's name, filled in when the report renders.{% if ai_available %} “Rephrase with
+    AI” rewrites your draft — you review it before saving.{% endif %}</p>
   <form method="post" action="{{ url_for('scribble.save_report_prose', engagement_id=engagement.id) }}"
         data-prose-form data-rephrase-url="{{ url_for('scribble_api.rephrase_report_prose') }}">
     <div class="rp-field">
@@ -21,7 +26,7 @@
           doc needed — the text<->doc round-trip lives in one place, the JS). data-api-base is load-bearing:
           the kit editor has no default, so image paste would POST to a garbage relative path without it. #}
       <div class="lotek-reporting-editor-wrap rp-editor" data-rp-editor
-           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}"></div>
+           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}">{{ prose_vars() }}</div>
       <textarea id="rp-methodology" name="methodology_text" rows="6" data-field="methodology" data-rp-body
                 placeholder="Leave empty to use the standard methodology text.">{{ engagement.methodology_text or methodology_default }}</textarea>
       <div class="rp-actions">
@@ -34,13 +39,43 @@
     <div class="rp-field">
       <label for="rp-scope"><strong>Scope &amp; limitations</strong></label>
       <div class="lotek-reporting-editor-wrap rp-editor" data-rp-editor
-           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}"></div>
+           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}">{{ prose_vars() }}</div>
       <textarea id="rp-scope" name="scope_limitations_text" rows="5" data-field="scope" data-rp-body
                 placeholder="Leave empty to use the standard scope/limitations statement.">{{ engagement.scope_limitations_text or scope_default }}</textarea>
       <div class="rp-actions">
         <button type="button" class="btn btn-sm" data-reset="rp-scope">Reset to standard</button>
         {% if ai_available %}
         <button type="button" class="btn btn-sm" data-rephrase="rp-scope">Rephrase with AI</button>
+        {% endif %}
+      </div>
+    </div>
+    {#- #470 no-findings mode. Goals prefills with the generated standing default (dedups on save, like
+        Methodology). Identified Strengths has NO standing default: empty = the section is omitted from the
+        report, so its box starts blank with a prompt and Reset clears it back to omitted. #}
+    <div class="rp-field">
+      <label for="rp-goals"><strong>Goals</strong> <span class="muted">— No findings mode</span></label>
+      <div class="lotek-reporting-editor-wrap rp-editor" data-rp-editor
+           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}">{{ prose_vars() }}</div>
+      <textarea id="rp-goals" name="goals_text" rows="4" data-field="goals" data-rp-body
+                placeholder="Leave empty to use the standard goals statement.">{{ engagement.goals_text or goals_default }}</textarea>
+      <div class="rp-actions">
+        <button type="button" class="btn btn-sm" data-reset="rp-goals">Reset to standard</button>
+        {% if ai_available %}
+        <button type="button" class="btn btn-sm" data-rephrase="rp-goals">Rephrase with AI</button>
+        {% endif %}
+      </div>
+    </div>
+    <div class="rp-field">
+      <label for="rp-strengths"><strong>Identified Strengths</strong> <span class="muted">— No findings
+        mode, omitted when empty</span></label>
+      <div class="lotek-reporting-editor-wrap rp-editor" data-rp-editor
+           data-api-base="{{ scribble_api_prefix | default('/scribble/api') }}">{{ prose_vars() }}</div>
+      <textarea id="rp-strengths" name="strengths_text" rows="4" data-field="strengths" data-rp-body
+                placeholder="Specific, technical strengths that held up under testing. Leave empty to omit this section.">{{ engagement.strengths_text or '' }}</textarea>
+      <div class="rp-actions">
+        <button type="button" class="btn btn-sm" data-reset="rp-strengths">Clear</button>
+        {% if ai_available %}
+        <button type="button" class="btn btn-sm" data-rephrase="rp-strengths">Rephrase with AI</button>
         {% endif %}
       </div>
     </div>

@@ -23,9 +23,13 @@ def test_none_and_empty_resolve_to_the_default_composition():
     for raw in (None, [], {}, "nonsense"):
         specs = resolve_section_order(raw)
         assert [s.key for s in specs] == list(DEFAULT_SECTION_ORDER)
-        # every block present exactly once, all enabled except the opt-in appendices
+        # every block present exactly once, all enabled except the opt-in blocks: the two appendices
+        # plus the two no-findings-mode prose blocks (#470), which ship OFF so a standard report is
+        # byte-identical to before they existed.
         assert {s.key for s in specs} == set(BLOCK_KEYS)
-        assert [s.key for s in specs if not s.enabled] == ["host_appendix", "activity_log"]
+        assert [s.key for s in specs if not s.enabled] == [
+            "goals", "strengths", "host_appendix", "activity_log",
+        ]
 
 
 def test_default_specs_match_the_default_resolution():

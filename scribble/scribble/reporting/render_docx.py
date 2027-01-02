@@ -48,6 +48,7 @@ from scribble.reporting.context import (
     GroupCtx,
     ReportContext,
     figure_caption,
+    findings_block_omitted,
 )
 
 ArtifactBytes = Callable[[str], "bytes | None"]
@@ -1047,13 +1048,60 @@ def _append_strategic_recommendations(doc, ctx: ReportContext) -> None:
     engagement-controlled prose."""
     if not ctx.strategic_recommendations:
         return
+    from scribble.reporting.render_html import _strategic_intro
+
     doc.add_heading("Strategic Recommendations", level=1)
-    doc.add_paragraph(
-        "Longer-horizon recommendations that address the systemic causes behind the findings above, "
-        "beyond each finding's tactical fix."
-    )
+    doc.add_paragraph(_strategic_intro(ctx))
     for r in ctx.strategic_recommendations:
         doc.add_paragraph(f"{r.number}. {_xml_safe(r.text)}")
+
+
+def _insert_section_statements(doc, ctx: ReportContext) -> None:
+    """Put each empty section's no-findings statement (#470) under its "No findings in this section." line,
+    as the HTML does. Post-render, so it needs no change to the binary template. Only body-level paragraphs
+    are read: a finding's own text sits in a table cell, so it can't be mistaken for the line."""
+    lines = [p for p in doc.paragraphs
+             if p.text == "No findings in this section." and not p.style.name.startswith("Heading")]
+    empty = [g for g in ctx.groups if not g.findings]
+    for line, group in zip(lines, empty, strict=False):
+        at = line
+        for para in group.no_findings_text.split("\n\n"):
+            if para.strip():
+                new = doc.add_paragraph(_xml_safe(para.strip()))
+                at._p.addnext(new._p)
+                at = new
+
+
+def _append_goals(doc, ctx: ReportContext) -> None:
+    """Append the Goals section (#470) — the docx mirror of ``render_html._render_goals``. A standing-prose
+    block: the operator's per-report override (``ctx.goals_text``) replaces the generated default, which is
+    the SAME ``_goals_lead`` text the HTML renders so the two deliverables can't drift. Always rendered
+    when the section is in the order; only the ``no-findings`` Layout puts it there, so a standard report
+    is byte-identical to before this section existed."""
+    from scribble.reporting.render_html import _goals_lead
+
+    doc.add_heading("Goals", level=1)
+    text = ctx.goals_text or _goals_lead(ctx)
+    for para in text.split("\n\n"):
+        if para.strip():
+            doc.add_paragraph(_xml_safe(para.strip()))
+
+
+def _append_strengths(doc, ctx: ReportContext) -> None:
+    """Append the Identified Strengths section (#470) — the docx mirror of ``render_html._render_strengths``.
+    Authored only: renders NOTHING when the operator wrote no strengths, so the section omits rather than
+    inventing one, and a report without authored strengths is byte-identical to before this section
+    existed. ``ctx.strengths_text`` is engagement-controlled prose, ``_xml_safe``-filtered."""
+    if not ctx.strengths_text:
+        return
+    doc.add_heading("Identified Strengths", level=1)
+    doc.add_paragraph(
+        "Controls and practices that held up well under testing, called out so they are preserved rather "
+        "than lost in a report that lists only what to fix."
+    )
+    for para in ctx.strengths_text.split("\n\n"):
+        if para.strip():
+            doc.add_paragraph(_xml_safe(para.strip()))
 
 
 def _append_severity_ratings(doc, ctx: ReportContext) -> None:
@@ -1445,6 +1493,7 @@ def render_report_docx(
     context = _build_context(ctx, tpl=tpl, artifact_bytes=artifact_bytes)
     tpl.render(context)
     doc = tpl.docx
+    _insert_section_statements(doc, ctx)  # before any section is appended: only template text is read
     # The template rendered the marked cover/toc/summary/findings sections; now append the rest, each
     # preceded by its own section marker, so EVERY section is a movable unit. Order and drops are applied
     # afterwards by _reorder_sections(ctx.section_order) — the DOCX honors the operator's per-report order
@@ -1462,6 +1511,8 @@ def render_report_docx(
     _section("chains", lambda: _append_attack_chains(doc, ctx))  # #628
     _section("retest", lambda: _append_retest_closeout(doc, ctx))  # #622
     _section("strategic", lambda: _append_strategic_recommendations(doc, ctx))  # #623
+    _section("goals", lambda: _append_goals(doc, ctx))  # #470 no-findings mode
+    _section("strengths", lambda: _append_strengths(doc, ctx))  # #470 no-findings mode
     # methodology = the standing method text + the coverage/compliance checklists (one movable section;
     # the DOCX splits authoring across two appenders, unlike the HTML which folds checklists in).
     _section("methodology", lambda: (_append_methodology(doc, ctx), _append_checklists(doc, ctx)))
@@ -1469,7 +1520,8 @@ def render_report_docx(
     _section("host_appendix", lambda: _append_host_appendix(doc, ctx))  # ext#254, opt-in host inventory
     _section("activity_log", lambda: _append_activity_appendix(doc, ctx))  # opt-in audit trail
 
-    _reorder_sections(doc, ctx.section_order)
+    omit_findings = findings_block_omitted(ctx, ctx.section_order)
+    _reorder_sections(doc, [k for k in ctx.section_order if not (k == "findings" and omit_findings)])
 
     # Operator report-font selection: swap the template's baked default faces for the chosen ones across
     # the whole document (styles + runs), so the PDF bakes them in with no raw-docx editing.

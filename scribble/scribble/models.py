@@ -202,6 +202,15 @@ class ReportBoard(Base, TimestampMixin):
     # only when the host provides an AI hook). Free operator text, escaped at render.
     methodology_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     scope_limitations_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # #470 no-findings report mode: two more editable standing-prose overrides, same posture as the pair
+    # above. ``goals_text`` NULL = the generated standing Goals default (always rendered when the ``goals``
+    # block is enabled); a value replaces it. ``strengths_text`` NULL = NO Identified Strengths section at
+    # all (the block omits when empty, like Strategic Recommendations) — the renderer cannot invent a
+    # strength, and the issue says to omit the section when scope was too limited to praise. Both only
+    # render inside the ``no-findings`` Layout (OFF by default everywhere else), so every other report is
+    # byte-identical to before these columns existed. Free operator text, escaped at render.
+    goals_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    strengths_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # ext#106: this engagement's chosen report Theme NAME. NULL = inherit the install default
     # (``ScribbleSettings.default_report_theme``) -- which is why it sits exactly where that default does
     # in ``report_html_api._selected_theme``'s precedence, overriding it per-engagement. The picker UI is
@@ -325,6 +334,9 @@ class FindingGroup(Base, TimestampMixin):
     # be derived from a field value (`place_finding` flips `order_mode` to manual for machine
     # placements too), which is why the clearing lives in the routes, not in a predicate here.
     machine_authored: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # #470: what was tried in THIS section and why nothing was found. Renders under "No findings in this
+    # section." only while the section has no report-visible finding. NULL = that sentence alone.
+    no_findings_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     engagement: Mapped[ReportBoard] = relationship(back_populates="groups")
     assessment_type: Mapped[AssessmentType | None] = relationship()

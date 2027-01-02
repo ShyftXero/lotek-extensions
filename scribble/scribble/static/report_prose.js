@@ -40,6 +40,8 @@
     if (!node) return "";
     if (node.type === "text") return node.text || "";
     if (node.type === "hardBreak") return "\n";
+    // A picker chip becomes its {{KEY}} tag, which the report resolves. Without this it vanished on save.
+    if (node.type === "variable") return "{{" + ((node.attrs && node.attrs.key) || "") + "}}";
     return (node.content || []).map(inlineText).join("");
   }
 

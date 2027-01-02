@@ -179,13 +179,13 @@ def test_editor_partial_uses_the_kit_css_and_data_classes():
 
 #: The standing-prose fields that must be the rich editor, not a bare textarea (ext#346 item 4). Keyed by
 #: the posted field name so a renamed field is caught too.
-_PROSE_FIELDS = ("methodology_text", "scope_limitations_text")
+_PROSE_FIELDS = ("methodology_text", "scope_limitations_text", "goals_text", "strengths_text")
 #: A real <textarea> ELEMENT (has at least one attribute) — not the word in a comment, not the close tag.
 _TEXTAREA_RE = re.compile(r"<textarea\s[^>]*>", re.S)
 
 
 def test_no_prose_surface_is_a_bare_textarea():
-    """ext#346 item 4: the Methodology / Scope standing-prose surfaces are the kit reporting editor, not
+    """ext#346 item 4: every standing-prose surface is the kit reporting editor, not
     bare ``<textarea>`` boxes. The textarea survives ONLY as the no-JS fallback / posted field, so it must
     carry ``data-rp-body`` and sit beside a ``data-rp-editor`` mount; and the partial must load the kit
     editor. A future edit that drops the editor and leaves a plain textarea (the exact regression this
