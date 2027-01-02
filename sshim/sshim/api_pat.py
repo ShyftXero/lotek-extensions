@@ -120,7 +120,7 @@ def create_session():
                 name=body.get("name") or body.get("rendezvous_host") or "pivot",
                 topology=body.get("topology"),
                 rendezvous_host=body.get("rendezvous_host"),
-                rendezvous_port=body.get("rendezvous_port", 22),
+                rendezvous_port=body.get("rendezvous_port"),
                 rendezvous_user=body.get("rendezvous_user"),
                 anchor_host=body.get("anchor_host"),
                 anchor_port=body.get("anchor_port", 22),
