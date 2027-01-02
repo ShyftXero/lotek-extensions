@@ -1278,6 +1278,7 @@ def scribble_add_finding(engagement_id: str):
                     200,
                 )
 
+            from scribble.enrichment import enrich_promoted
             from scribble.promote import promote_one  # lazy: scribble/promote.py is Track D's file
 
             finding = promote_one(
@@ -1295,6 +1296,7 @@ def scribble_add_finding(engagement_id: str):
             for key, value in target_fields.items():
                 setattr(finding, key, value)
             db.flush()
+            enrich_promoted(db, engagement, [finding])
             body = {"finding_id": finding.id, "engagement_id": engagement_id}
             _audit(
                 db, "add_finding", subject_type="finding", subject_id=finding.id,
@@ -2530,6 +2532,7 @@ def _finding_detail(db, finding: BoardFinding) -> dict:
         "cwe_ids": finding.cwe_ids or [],
         "owasp_categories": finding.owasp_categories or [],
         "threat_intel": finding.threat_intel,
+        "cve_detail": finding.cve_detail,
         "variables": finding.variables or {},
         "artifacts": [
             _artifact_summary(a) for a in sorted(finding.artifacts, key=lambda a: a.order_index)

@@ -164,3 +164,12 @@ def test_threat_intel_display_ignores_bool_epss():
     disp = m.threat_intel_display(snap)
     assert disp["kev"] is True
     assert disp["epss"] is None
+
+
+def test_a_cve_nobody_checked_against_kev_is_not_called_unlisted():
+    feed = {"CVE-2021-44228": {"kev": None, "epss": 0.9}, "CVE-2020-0001": {"kev": False}}
+    snap = m.build_threat_intel(list(feed), feed, as_of="2026-09-04", source="exploiteer")
+    assert [rec["kev"] for rec in snap["cves"].values()] == [None, False]
+    assert m.threat_intel_display(snap)["kev"] is None
+    snap["cves"]["CVE-2020-0001"]["kev"] = True
+    assert m.threat_intel_display(snap)["kev"] is True
