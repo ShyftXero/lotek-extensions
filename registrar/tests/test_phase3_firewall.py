@@ -19,6 +19,7 @@ from registrar.cloudinit import (
     parse_firewall_rules,
 )
 from registrar.drivers import _do_inbound, _do_outbound, get_compute
+from registrar.models import StagedAction
 
 
 def _inbound(rules):
@@ -224,6 +225,123 @@ def test_approver_sees_the_create_rules_and_the_open_one_is_marked():
     assert shown["ssh_public_keys"] == "1 keys provided"
 
 
+# --- an edit of the rules: checked like those of a create, and shown as they are sent ------------------
+
+def _approve_edit(session_factory, rules):
+    with session_factory() as db:
+        staged = service.stage(db, verb="set_firewall_rules", provider="digitalocean",
+                               args={"provider_ref": "eng-1", "rules": rules}, initiator_id=uuid.uuid7())
+        try:
+            service.approve(db, staged, confirmer_id=uuid.uuid7(), confirmer_name="a", is_interactive=True,
+                            can_write=True, is_admin=True, confirmer_denied=False)
+        finally:
+            db.refresh(staged)
+        return staged.status
+
+
+@pytest.mark.parametrize("rule", [
+    {"protocol": "tcp", "port": 0, "source": "198.51.100.9"},
+    {"protocol": "tcp", "port": "0", "source": "198.51.100.9"},
+    {"direction": "outbound", "protocol": "tcp", "port": 0, "destination": "198.51.100.9"},
+    {"protocol": "tcp", "source": "198.51.100.9"},
+    {"protocol": "tcp", "port": None, "source": "198.51.100.9"},
+])
+def test_an_edit_with_a_bad_port_is_refused_before_the_provider(session_factory, do_api, monkeypatch, rule):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "t")
+    with pytest.raises(service.ApprovalDenied, match="bad port"):
+        _approve_edit(session_factory, [rule])
+    assert do_api.calls == []
+    with pytest.raises(ValueError, match="bad port"):  # the dispatch does not rely on the gate
+        service._dispatch("set_firewall_rules", "digitalocean", {"provider_ref": "eng-1", "rules": [rule]})
+    assert do_api.calls == []
+
+
+def test_an_edit_applies_a_direction_in_any_case(session_factory, do_api, monkeypatch):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "t")
+    assert _approve_edit(session_factory, [
+        {"direction": "Inbound", "protocol": "TCP", "port": "443", "source": "198.51.100.9"},
+        {"direction": "Outbound", "protocol": "udp", "port": "53", "destination": "198.51.100.9"},
+    ]) == "executed"
+    sent = do_api.sent("POST", "/v2/firewalls")[0]
+    assert {"protocol": "tcp", "ports": "443", "sources": {"addresses": ["198.51.100.9"]}} in \
+        sent["inbound_rules"]
+    assert sent["outbound_rules"] == [
+        {"protocol": "udp", "ports": "53", "destinations": {"addresses": ["198.51.100.9"]}}]
+
+
+@pytest.mark.parametrize("key", ["rules", "firewall_rules"])
+@pytest.mark.parametrize("rule, shown", [
+    ({"direction": "Outbound", "protocol": "tcp", "port": "all", "source": "10.0.0.1",
+      "destination": "0.0.0.0/0"}, "outbound tcp/all 0.0.0.0/0 ⚠WORLD-OPEN"),
+    ({"protocol": "icmp", "port": 22, "source": "198.51.100.9"}, "inbound icmp/all 198.51.100.9"),
+    ({"protocol": "tcp", "port": 0, "source": "198.51.100.9"},
+     "inbound tcp/0 198.51.100.9 ⚠REFUSED: bad port '0' (use 443, 8000-9000 or all)"),
+])
+def test_the_approver_sees_a_rule_as_it_is_sent(key, rule, shown):
+    assert _staged_summary(json.dumps({key: [rule]}))[key] == shown
+
+
+_THREE_PORTS = ["inbound tcp/22 {}", "inbound tcp/80 {}", "inbound tcp/443 {}"]
+
+
+@pytest.mark.parametrize("url", ["/registrar/api/action", "/registrar/machine/action"])
+@pytest.mark.parametrize("rules", [{}, {"rules": []}, {"rules": None}])
+@pytest.mark.parametrize("source, address, mark", [
+    ("0.0.0.0/0", "0.0.0.0/0", " ⚠WORLD-OPEN"),
+    ("1.2.3.4/0", "0.0.0.0/0", " ⚠WORLD-OPEN"),  # reads like one host, is everything
+    ("198.51.100.9", "198.51.100.9", ""),
+])
+def test_the_approver_sees_the_ports_that_a_source_alone_opens(
+        client, session_factory, do_api, monkeypatch, url, rules, source, address, mark):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "t")
+    r = client.post(url, json={"verb": "set_firewall_rules", "provider": "digitalocean",
+                               "args": {"provider_ref": "eng-1", "source": source, **rules}})
+    assert r.status_code == 202, r.data
+    with session_factory() as db:
+        staged = db.get(StagedAction, uuid.UUID(r.get_json()["staged_id"]))
+        shown = _staged_summary(staged.args_json)["rules"]
+        assert shown == "; ".join(line.format(address) + mark for line in _THREE_PORTS)
+        service.approve(db, staged, confirmer_id=uuid.uuid7(), confirmer_name="a", is_interactive=True,
+                        can_write=True, is_admin=True, confirmer_denied=False)
+    sent = do_api.sent("POST", "/v2/firewalls")[0]["inbound_rules"]
+    assert [(r["ports"], r["sources"]["addresses"]) for r in sent] == [
+        ("22", ["203.0.113.1"]), ("22", [address]), ("80", [address]), ("443", [address])]
+
+
+@pytest.mark.parametrize("source", ["relay.example.com", "any", "1.2.3.4; reboot"])
+@pytest.mark.parametrize("path", ["approve", "self_serve"])
+def test_a_source_that_is_no_address_is_refused_before_the_provider(session_factory, do_api, monkeypatch,
+                                                                    source, path):
+    monkeypatch.setenv("REGISTRAR_DIGITALOCEAN_KEY", "t")
+    args = {"provider_ref": "eng-1", "source": source}
+    gates = {"is_interactive": True, "can_write": True, "is_admin": True}
+    with session_factory() as db:
+        with pytest.raises(service.ApprovalDenied, match="bad address"):
+            if path == "self_serve":
+                service.execute_self_serve(db, verb="set_firewall_rules", provider="digitalocean", args=args,
+                                           **gates)
+            else:
+                staged = service.stage(db, verb="set_firewall_rules", provider="digitalocean", args=args,
+                                       initiator_id=uuid.uuid7())
+                assert "REFUSED" in _staged_summary(staged.args_json)["rules"]
+                service.approve(db, staged, confirmer_id=uuid.uuid7(), confirmer_name="a",
+                                confirmer_denied=False, **gates)
+    assert do_api.calls == []
+
+
+def test_a_request_from_before_the_rules_were_stored_is_refused(session_factory, null_driver):
+    """Its summary does not show what its source opens, so nobody can approve it."""
+    with session_factory() as db:
+        staged = service.stage(db, verb="set_firewall_rules", provider="null", args={"provider_ref": "eng-1"},
+                               initiator_id=uuid.uuid7())
+        staged.args_json = json.dumps({"provider_ref": "eng-1", "source": "0.0.0.0/0"})
+        with pytest.raises(service.ApprovalDenied, match="send the request again"):
+            service.approve(db, staged, confirmer_id=uuid.uuid7(), confirmer_name="a", is_interactive=True,
+                            can_write=True, is_admin=True, confirmer_denied=False)
+        assert staged.status == "pending"
+    assert null_driver.last_firewall == {}
+
+
 # --- no relay address, no change ----------------------------------------------------------------------
 
 _WEB_ONLY = [{"direction": "inbound", "protocol": "tcp", "port": 443, "source": "0.0.0.0/0"}]
@@ -400,3 +518,22 @@ def test_digitalocean_destroy_removes_only_the_box_firewall(do_api):
     assert len(do_api.firewalls) == 2
     assert compute.destroy_node(node.provider_ref) is True
     assert [f["name"] for f in do_api.firewalls] == ["registrar-eng-1"]
+    assert do_api.sent("DELETE", f"/v2/tags/{node.own_firewall_tag}") == [None]
+
+
+@pytest.mark.parametrize("tag, firewall", [
+    ("box-office", None),
+    ("box-office", "registrar-box-office"),
+    ("box-0123456789ab", None),  # our form, but no firewall of ours
+    ("box-0123456789ab", "office"),
+    ("box-0123456789abc", "registrar-box-0123456789abc"),
+])
+def test_digitalocean_destroy_leaves_a_tag_that_registrar_did_not_make(do_api, tag, firewall):
+    """Deleting a tag takes it off every server of the account, and with it the firewall attached by it."""
+    do_api.firewalls = [{"id": "fw-9", "name": firewall, "tags": [tag]}] if firewall else []
+    kept = list(do_api.firewalls)
+    compute = get_compute("digitalocean", secrets={"digitalocean_key": "t"})
+    node = compute.create_node(name="x", tags=[tag])
+    assert compute.destroy_node(node.provider_ref) is True
+    assert [p for m, p, _ in do_api.calls if m == "DELETE"] == ["/v2/droplets/77"]
+    assert do_api.firewalls == kept

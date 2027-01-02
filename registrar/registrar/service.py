@@ -37,7 +37,7 @@ from registrar.cloudinit import (
 )
 from registrar.drivers import BOX_TAG_PREFIX, get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
-from registrar.models import AuditRecord, Domain, Server, StagedAction
+from registrar.models import AuditRecord, Domain, Server, ServerEngagement, StagedAction
 
 
 class ConfirmationRequired(Exception):
@@ -61,22 +61,29 @@ def _audit_detail(verb: str, args: dict) -> str:
         return f"name={str(args.get('name', ''))[:64]}"  # never store the public key
     if verb == "set_firewall_rules":
         return f"ref={str(args.get('provider_ref', ''))[:64]} rules={len(args.get('rules', []))}"
+    if verb in ("link_engagement", "unlink_engagement"):
+        item, eng = (str(args.get(key, ""))[:64] for key in ("item_id", "engagement_id"))
+        return f"item={item} engagement={eng}"
     if verb == "connect":
         return f"server={str(args.get('server_id', ''))[:64]} proto={str(args.get('protocol', ''))[:8]}"
     return ""
 
 
 def record_audit(db: Session, *, verb: str, provider: str, tier: Tier, actor: str | None,
-                 result: str, args: dict, host_audit=None, subject_id=None) -> None:
+                 result: str, args: dict, host_audit=None, subject_id=None, engagement_id=None) -> None:
     """Write the local (UI) audit row AND — when mounted — the core audit_events row via the host seam.
-    Both land in the SAME transaction as the change (the caller commits). Neither carries raw args."""
+    Both land in the SAME transaction as the change (the caller commits). Neither carries raw args.
+    ``engagement_id`` names the engagement in the core row, where the change is about one."""
     db.add(AuditRecord(
         at=datetime.now(UTC), actor=actor, verb=verb, provider=provider, tier=tier.value,
         detail=_audit_detail(verb, args), result=result,
     ))
     if host_audit is not None:
+        after = {"verb": verb, "provider": provider, "tier": tier.value}
+        if engagement_id is not None:
+            after["engagement_id"] = str(engagement_id)
         host_audit(db, f"ext:registrar:{result}", subject_type="registrar_action",
-                   subject_id=subject_id, after={"verb": verb, "provider": provider, "tier": tier.value})
+                   subject_id=subject_id, after=after)
 
 
 @dataclass
@@ -116,6 +123,16 @@ def provision_args(args: dict) -> dict:
             firewall_rules=args.get("firewall_rules"),
         )
     return out
+
+
+def _with_explicit_rules(verb: str, args: dict) -> dict:
+    """A ``set_firewall_rules`` that names only a ``source``, with the rules this opens written out.
+
+    Done before the gate and the approval summary, so those and the provider all work on one rule set. No
+    source gives no rule (fail closed). A bad source gives rules that the gate refuses."""
+    if verb != "set_firewall_rules" or args.get("rules") not in (None, []):
+        return args
+    return {**args, "rules": default_firewall_rules(source=args.get("source"))}
 
 
 # Verbs that act on an EXISTING node identified by provider_ref (not a tag, not a new node). These are
@@ -169,12 +186,32 @@ def _target_servers(db: Session, provider: str, ref, engagement_id):
     persist never mutates another engagement's server; unbound (admin) actions match by ref alone."""
     stmt = select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
     if engagement_id is not None:
-        stmt = stmt.where(Server.engagement_id == engagement_id)
+        stmt = stmt.where(Server.engagement_links.any(ServerEngagement.engagement_id == engagement_id))
     return db.scalars(stmt).all()
 
 
+def _require_operator_on_all(engagement_ids, can_operate_on) -> None:
+    """Refuse a change to infra shared with an engagement the actor does not operate on. Infra linked to
+    A and B is B's too, so an operator on A alone may use it but not change or share it."""
+    if can_operate_on is not None and not all(can_operate_on(eid) for eid in engagement_ids):
+        raise ApprovalDenied("the target is linked to an engagement you are not an operator on")
+
+
+def covered_by_firewall_of(server: Server, engagement_id: uuid.UUID) -> bool:
+    """Whether the provider firewall of ``engagement_id`` reaches this server. It attaches by the tag the
+    node was created with, and a link does not change that tag.
+
+    A row with no tag on record may be older than the record, so its first engagement counts as the tag.
+    A ``missing`` node may come back with its tag, so only a destroyed one is out of reach."""
+    if server.state is ServerState.destroyed:
+        return False
+    if server.firewall_tag is None:
+        return server.engagement_ids[:1] == [engagement_id]
+    return server.firewall_tag == f"eng-{engagement_id}"
+
+
 def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, engagement_id,
-                      is_admin: bool = False) -> None:
+                      is_admin: bool = False, can_operate_on=None) -> None:
     """Refuse a confirm-tier action that targets infra OUTSIDE the action's engagement (tenancy).
 
     The staging gate proves the initiator operates on ``staged.engagement_id`` and the approval gate
@@ -189,8 +226,11 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
       re-scope here (an admin manages org infra). ``create_node`` has no existing target and is exempt.
     * A bound ``destroy/start/stop/restart`` may only touch a Server tracked for that engagement.
     * A bound ``upsert_record/delete_record`` may only touch a Domain checked out to that engagement.
-    * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``).
+    * Both also need the executing human to operate on EVERY engagement the target is linked to.
+    * A bound ``set_firewall_rules`` may only touch that engagement's own tag (``eng-<id>``), and needs an
+      operator on EVERY engagement of every server under that tag.
     * ``create_node`` names must be a valid hostname label (bound and unbound).
+    * The firewall rules of a create or an edit must each be valid (bound and unbound).
     """
     if verb == "create_node" and not _HOSTNAME_RE.fullmatch(str(args.get("name") or "")):
         raise ApprovalDenied("create_node name must be a valid hostname label")
@@ -199,11 +239,15 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         # DigitalOcean treats tag names as equal whatever their case, so the check does too.
         if any(str(tag).strip().lower().startswith(BOX_TAG_PREFIX) for tag in args.get("tags") or []):
             raise ApprovalDenied(f"tags that start with {BOX_TAG_PREFIX!r} are reserved")
-        if args.get("firewall_rules") is not None:
-            try:
-                normalize_rules(args["firewall_rules"])
-            except ValueError as e:
-                raise ApprovalDenied(f"firewall_rules: {e}") from None
+    rules_arg = {"create_node": "firewall_rules", "set_firewall_rules": "rules"}.get(verb)
+    if rules_arg and args.get(rules_arg) is not None:
+        try:
+            normalize_rules(args[rules_arg])
+        except ValueError as e:
+            raise ApprovalDenied(f"{rules_arg}: {e}") from None
+    if verb == "set_firewall_rules" and args.get("source") and not args.get("rules"):
+        # Staged before the rules were written out: its summary does not show what the source opens.
+        raise ApprovalDenied("this request does not show the rules it opens; send the request again")
     # Path-segment hygiene for EVERY caller (bound AND unbound/admin), ahead of the unbound return and the
     # engagement checks below — a DNS domain/record_id or a node provider_ref must never reach a driver's
     # path builder malformed. (execute_direct runs the same check for direct-tier reads.)
@@ -236,20 +280,22 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
         server = db.scalar(
             select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
         )
-        if server is None or server.engagement_id != engagement_id:
+        if server is None or engagement_id not in server.engagement_ids:
             raise ApprovalDenied(
                 "target server is not tracked for this engagement (cross-engagement action refused)"
             )
+        _require_operator_on_all(server.engagement_ids, can_operate_on)
     elif verb in _DNS_DOMAIN_VERBS:
         # Shape already validated at the top (bound + unbound). Domain.name is unique (one row per name),
         # so a normalized-name match is unambiguous; compare normalized on BOTH sides (no case/dot
         # differential).
         name = _norm_domain(args.get("domain"))
         match = next((d for d in db.scalars(select(Domain)).all() if _norm_domain(d.name) == name), None)
-        if match is None or match.checked_out_to != engagement_id:
+        if match is None or engagement_id not in match.engagement_ids:
             raise ApprovalDenied(
                 "target domain is not checked out to this engagement (cross-engagement action refused)"
             )
+        _require_operator_on_all(match.engagement_ids, can_operate_on)
     elif verb == "set_firewall_rules":
         # A bound firewall op must name its own engagement tag. An empty ref no longer skips the gate
         # (it would otherwise apply a firewall tagged "" at the provider — a stray org-level artifact).
@@ -258,6 +304,9 @@ def _authorize_target(db: Session, *, verb: str, provider: str, args: dict, enga
             raise ApprovalDenied(
                 "firewall tag does not match this engagement (cross-engagement action refused)"
             )
+        for server in db.scalars(select(Server).where(Server.provider == provider)):
+            if covered_by_firewall_of(server, engagement_id):
+                _require_operator_on_all(server.engagement_ids, can_operate_on)
 
 
 def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result: dict,
@@ -278,16 +327,15 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
         ref = node.get("provider_ref")
         if not ref:
             return
-        # Its own firewall when the driver made one, else the engagement tag that one can attach to.
-        firewall_tag = node.get("firewall_tag") or next(
-            (str(t)[:255] for t in _node_tags(args) if str(t).startswith("eng-")), None)
+        # The engagement tag, also when the driver made an own firewall: the node then carries both tags.
+        firewall_tag = next((str(t)[:255] for t in _node_tags(args) if str(t).startswith("eng-")), None)
         existing = db.scalar(
             select(Server).where(Server.provider == provider, Server.provider_ref == str(ref))
         )
         if existing is None or existing.state in (ServerState.destroyed, ServerState.missing):
             # A new node. Under a reused ref (an Incus ref is the node name) it takes over the row of the
             # node that is gone, so EVERY field is written: nothing of the old node may stay, least of all
-            # its engagement, which decides who sees and controls the row. Of the old node, the audit keeps
+            # its engagements, which decide who sees and controls the row. Of the old node, the audit keeps
             # its ref and when it was created and destroyed, not its role or IP.
             row = existing or Server()
             row.kind = ServerKind.transient
@@ -298,8 +346,14 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
             row.ip = node.get("ip")
             row.role = str(args.get("role"))[:120] if args.get("role") else None
             row.firewall_tag = firewall_tag
+            row.own_firewall_tag = node.get("own_firewall_tag")
             row.notes = None
-            row.engagement_id = engagement_id
+            # Keep a link that stays: a second one for the same engagement would break the unique pair.
+            row.engagement_links = [
+                link for link in row.engagement_links if link.engagement_id == engagement_id
+            ]
+            if engagement_id is not None and not row.engagement_links:
+                row.engagement_ids.append(engagement_id)
             row.created_at = datetime.now(UTC)
             row.destroyed_at = None
             db.add(row)
@@ -503,11 +557,8 @@ def _dispatch(verb: str, provider: str, args: dict, secrets: dict | None = None)
         if verb == "upload_ssh_key":
             return {"key": d.upload_ssh_key(name=args.get("name", ""), public_key=args.get("public_key", ""))}
         if verb == "set_firewall_rules":
-            rules = args.get("rules")
-            if not rules:
-                # Fail closed: no explicit source -> no inbound rule (never world-open). The API seam
-                # fills `source` from the configured guacd_source; an explicit caller value is honored.
-                rules = default_firewall_rules(source=args.get("source"))
+            # Only what the approver saw: a `source` became rules in _with_explicit_rules, or opens nothing.
+            rules = normalize_rules([] if args.get("rules") is None else args["rules"])
             # Re-assert lotek reach UNCONDITIONALLY on every edit, from EVERY surface: the relay SSH:22
             # (+ RDP:3389 on Windows) rule is non-removable, so a firewall edit can never lock lotek out of a
             # box it provisioned. The relay IP is resolved HERE from the configured `fw_relay_host`, so the
@@ -581,7 +632,7 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
     No staged row is written: the action is direct. It is auditable as a single-actor confirm-tier
     ``executing`` → ``executed`` pair with no preceding ``staged`` event.
     """
-    args = args or {}
+    args = _with_explicit_rules(verb, args or {})
     if tier_of(verb) is not Tier.confirm:
         raise ValueError(f"verb '{verb}' is not confirm-tier; use execute_direct for direct-tier verbs")
     if not is_interactive:
@@ -600,7 +651,7 @@ def execute_self_serve(db: Session, *, verb: str, provider: str = "null", args: 
         raise ValueError(path_err)
     # Tenancy: the action may only touch infra tracked for its engagement (INV-TENANCY), same as approve.
     _authorize_target(db, verb=verb, provider=provider, args=args,
-                      engagement_id=engagement_id, is_admin=is_admin)
+                      engagement_id=engagement_id, is_admin=is_admin, can_operate_on=can_operate_on)
     # Durable attempt marker COMMITTED before the real-money provider call, so a crash or a commit failure
     # after the call still leaves an audit trail — never a silent, invisible, billable orphan.
     record_audit(db, verb=verb, provider=provider, tier=Tier.confirm, actor=actor,
@@ -626,7 +677,7 @@ def stage(db: Session, *, verb: str, provider: str = "null", args: dict | None =
           initiator_id: uuid.UUID | None, engagement_id=None, actor: str | None = None,
           host_audit=None) -> StagedAction:
     """Record a confirm-tier action as PENDING. It does NOT execute — approval is a separate, gated step."""
-    args = args or {}
+    args = _with_explicit_rules(verb, args or {})
     if tier_of(verb) is Tier.direct:
         raise ValueError(f"verb '{verb}' is direct-tier; stage() is for confirm-tier verbs")
     if verb == "set_firewall_rules" or args.get("firewall_rules") is not None:
@@ -678,7 +729,8 @@ def approve(db: Session, staged: StagedAction, *, confirmer_id: uuid.UUID | None
     args = json.loads(staged.args_json or "{}")
     # Tenancy: an action may only touch infra tracked for its engagement (INV-TENANCY).
     _authorize_target(db, verb=staged.verb, provider=staged.provider, args=args,
-                      engagement_id=staged.engagement_id, is_admin=is_admin)
+                      engagement_id=staged.engagement_id, is_admin=is_admin,
+                      can_operate_on=can_operate_on)
     # Atomically CLAIM the row BEFORE the (non-idempotent, real-money) provider side-effect: flip
     # pending->executing with a conditional UPDATE and COMMIT the claim before dispatch. A concurrent
     # approver or a re-approve after a mid-flight failure then finds the row no longer 'pending' and
@@ -744,26 +796,99 @@ def reject(db: Session, staged: StagedAction, *, rejector_id: uuid.UUID | None,
     return ActionResult(status="rejected", detail="staged action rejected")
 
 
+def link_engagement(db: Session, item: Server | Domain, engagement_id: uuid.UUID, *, can_operate_on,
+                    is_admin: bool, actor: str | None, host_audit=None) -> None:
+    """Associate a server or a domain with one more engagement. Linking an existing link changes nothing.
+
+    A link gives the whole team of ``engagement_id`` the infra, so the actor must operate on it AND on
+    every engagement that holds the infra already. Infra with no link is org-level: admin only."""
+    if isinstance(item, Server) and item.kind is ServerKind.static:
+        raise ApprovalDenied("static infrastructure is org-level and cannot be linked to an engagement")
+    if not item.engagement_ids and not is_admin:
+        raise ApprovalDenied("org-level (unbound) infrastructure requires an admin")
+    _require_operator_on_all([*item.engagement_ids, engagement_id], can_operate_on)
+    if engagement_id in item.engagement_ids:
+        return
+    item.engagement_ids.append(engagement_id)
+    _commit_link_change(db, item, engagement_id, verb="link_engagement", actor=actor, host_audit=host_audit)
+
+
+def unlink_engagement(db: Session, item: Server | Domain, engagement_id: uuid.UUID, *, can_operate_on,
+                      actor: str | None, host_audit=None) -> None:
+    """Take an engagement off a server or a domain. The actor must operate on that engagement.
+
+    The last link of a server stays: without one a running, billable box would vanish from its team's
+    inventory. So does the engagement whose firewall covers the server: its operators would keep control of
+    that firewall. A domain without a link is simply available again."""
+    _require_operator_on_all([engagement_id], can_operate_on)
+    if engagement_id not in item.engagement_ids:
+        return
+    if isinstance(item, Server) and len(item.engagement_ids) == 1:
+        raise ValueError("a server needs at least one engagement; link another one first")
+    if isinstance(item, Server) and covered_by_firewall_of(item, engagement_id):
+        raise ValueError("the server is under the firewall of this engagement, so it stays linked until the "
+                         "server is destroyed")
+    item.engagement_ids.remove(engagement_id)
+    _commit_link_change(db, item, engagement_id, verb="unlink_engagement", actor=actor, host_audit=host_audit)
+
+
+def _commit_link_change(db: Session, item: Server | Domain, engagement_id: uuid.UUID, *, verb: str,
+                        actor: str | None, host_audit) -> None:
+    record_audit(db, verb=verb, provider=item.provider, tier=Tier.direct, actor=actor, result="executed",
+                 args={"item_id": item.id, "engagement_id": engagement_id}, host_audit=host_audit,
+                 subject_id=item.id, engagement_id=engagement_id)
+    db.commit()
+
+
+def visible_links(item: Server | Domain, visible_engagement_ids) -> list[uuid.UUID]:
+    """The item's engagements the caller may know of, oldest link first. Every surface that NAMES the
+    engagements of an item goes through here: seeing shared infra must not reveal who else uses it."""
+    return [e for e in item.engagement_ids
+            if visible_engagement_ids is None or e in visible_engagement_ids]
+
+
+def server_json(s: Server, visible_engagement_ids, overdue: set[uuid.UUID]) -> dict:
+    """One server as both JSON APIs return it. ``overdue`` comes from :func:`firewall_overdue_ids`.
+    ``engagement_id`` is the oldest visible link, kept for callers from before a server could have several."""
+    ids = [str(e) for e in visible_links(s, visible_engagement_ids)]
+    return {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
+            "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip, "role": s.role,
+            "firewall_overdue": s.id in overdue,
+            "engagement_ids": ids, "engagement_id": ids[0] if ids else None}
+
+
+def domain_json(d: Domain, visible_engagement_ids) -> dict:
+    """One domain as both JSON APIs return it. ``checked_out_to`` is the oldest visible link, kept for
+    callers from before a domain could have several."""
+    ids = [str(e) for e in visible_links(d, visible_engagement_ids)]
+    return {"id": str(d.id), "name": d.name, "provider": d.provider, "registered": d.registered,
+            "engagement_ids": ids, "checked_out_to": ids[0] if ids else None}
+
+
+def infra_visible(item: Server | Domain, *, visible_engagement_ids, is_admin: bool) -> bool:
+    """Whether the caller may see a server or a domain (B2c, INV-TENANCY-06).
+
+    Static (org) servers are admin-only. Anything else is visible through ANY of its engagements. An item
+    with no link is org-level, so admins see it: otherwise a droplet an admin provisioned unbound would be
+    in the inventory yet invisible to everyone."""
+    if isinstance(item, Server) and item.kind is ServerKind.static:
+        return is_admin or visible_engagement_ids is None
+    return any(
+        _scope_included(eid, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin)
+        for eid in (item.engagement_ids or [None])
+    )
+
+
 def visible_servers(db: Session, *, visible_engagement_ids, is_admin: bool) -> list[Server]:
-    """Transient servers scoped to the actor's engagements; static (org) infra is admin-only (B2c)."""
-    out = []
-    for s in db.scalars(select(Server)).all():
-        if s.kind is ServerKind.static:
-            if is_admin or visible_engagement_ids is None:
-                out.append(s)
-        # Transient rows follow the shared scope rule, which also surfaces an UNBOUND (org-level) row to
-        # admins. Without this an admin-provisioned unbound droplet would be written to inventory yet
-        # invisible to everyone (mounted lotek never passes visible_engagement_ids=None), reintroducing
-        # the invisible-orphan bug for the default unbound provision.
-        elif _scope_included(s.engagement_id, visible_engagement_ids=visible_engagement_ids,
-                             is_admin=is_admin):
-            out.append(s)
-    return out
+    """The servers the caller may see, by :func:`infra_visible`."""
+    return [
+        s for s in db.scalars(select(Server)).all()
+        if infra_visible(s, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin)
+    ]
 
 
 def _scope_included(bound_engagement_id, *, visible_engagement_ids, is_admin: bool) -> bool:
-    """The single read-scope rule shared by every registrar list (INV-TENANCY-06), mirroring
-    ``visible_servers``:
+    """The read-scope rule for ONE engagement binding, shared by every registrar list (INV-TENANCY-06):
 
     * ``visible_engagement_ids is None`` -> standalone / no host scoping -> everything is visible.
     * a row bound to an engagement is visible iff that engagement is in the caller's visible set.
@@ -777,13 +902,10 @@ def _scope_included(bound_engagement_id, *, visible_engagement_ids, is_admin: bo
 
 
 def visible_domains(db: Session, *, visible_engagement_ids, is_admin: bool) -> list[Domain]:
-    """Domains scoped to the actor's engagements by checkout (INV-TENANCY-06). A domain checked out to
-    an engagement is visible only to a caller who can see that engagement; an available domain
-    (``checked_out_to is None``) is org inventory -> admin-only. Standalone sees all."""
+    """The domains the caller may see, by :func:`infra_visible`."""
     return [
         d for d in db.scalars(select(Domain).order_by(Domain.name)).all()
-        if _scope_included(d.checked_out_to, visible_engagement_ids=visible_engagement_ids,
-                           is_admin=is_admin)
+        if infra_visible(d, visible_engagement_ids=visible_engagement_ids, is_admin=is_admin)
     ]
 
 
@@ -817,7 +939,7 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
     Derived on every read, so it needs no scheduler, and it clears when a firewall lands. It only FLAGS:
     teardown is ``destroy_node``, which a human must approve (INV-EXT-02). The evidence is the executed
     audit row, because both execution paths (``approve`` and ``execute_self_serve``) write it. A node with
-    its OWN firewall (``BOX_TAG_PREFIX``) is never flagged: the driver reports that tag only after the
+    its OWN firewall (``own_firewall_tag``) is never flagged: the driver reports that tag only after the
     provider accepted the firewall, and no caller can set one (``_authorize_target``).
     """
     cutoff = (now or datetime.now(UTC)) - FIREWALL_GRACE
@@ -833,7 +955,7 @@ def firewall_overdue_ids(db: Session, servers: list[Server], *,
         if s.kind is ServerKind.transient and s.provider_ref
         and s.state not in (ServerState.missing, ServerState.destroyed)
         and s.created_at.replace(tzinfo=UTC) <= cutoff  # stored as naive UTC
-        and not (s.firewall_tag or "").startswith(BOX_TAG_PREFIX)
+        and not s.own_firewall_tag
         and (s.firewall_tag is None or (s.provider, f"ref={s.firewall_tag}") not in fenced)
     }
 

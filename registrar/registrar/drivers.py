@@ -56,7 +56,7 @@ class NodeInfo:
     name: str
     ip: str | None = None
     state: str = "active"
-    firewall_tag: str | None = None  # set by a create that put the box behind a provider firewall of its own
+    own_firewall_tag: str | None = None  # set by a create that gave the box a provider firewall of its own
 
 
 @dataclass(frozen=True)
@@ -231,7 +231,7 @@ class NullCompute(ComputeDriver):
         self.last_tags = list(tags or [])
         if firewall_rules is not None:
             self.last_firewall = {"provider_ref": ref, "rules": list(firewall_rules)}
-            info.firewall_tag = f"{BOX_TAG_PREFIX}{ref}"
+            info.own_firewall_tag = f"{BOX_TAG_PREFIX}{ref}"
         return info
 
     def destroy_node(self, provider_ref: str) -> bool:
@@ -586,7 +586,7 @@ class LibcloudCompute(ComputeDriver):
             kw["ex_tags"] = tags
         node = self._driver.create_node(name=name, size=sz, image=img, location=loc, **kw)
         info = self._to_info(node)
-        info.firewall_tag = box_tag
+        info.own_firewall_tag = box_tag
         return info
 
     def destroy_node(self, provider_ref: str) -> bool:
@@ -594,7 +594,7 @@ class LibcloudCompute(ComputeDriver):
         destroyed = self._driver.destroy_node(node)
         if destroyed and self._provider == "digitalocean":
             for tag in (getattr(node, "extra", None) or {}).get("tags") or []:
-                if tag.startswith(BOX_TAG_PREFIX):
+                if _BOX_TAG_RE.fullmatch(tag):
                     _drop_do_firewall(self._driver, tag=tag)
         return destroyed
 
@@ -659,6 +659,8 @@ class LibcloudCompute(ComputeDriver):
 # Marks the tag that ties one box to its own firewall. Reserved: a caller may not set such a tag
 # (service._authorize_target), or destroying their box would remove another box's firewall.
 BOX_TAG_PREFIX = "box-"
+# The exact form that create_node makes. Any other tag with the prefix is somebody else's.
+_BOX_TAG_RE = re.compile(rf"{BOX_TAG_PREFIX}[0-9a-f]{{12}}")
 
 
 def _do_ports(rule: dict) -> str:
@@ -753,12 +755,15 @@ def _find_do_firewall(driver, name: str) -> dict | None:
 
 def _drop_do_firewall(driver, *, tag: str) -> None:
     """Remove a destroyed box's own firewall and tag. Best effort: the box is gone either way, and a
-    failure here must not report the destroy as failed."""
+    failure here must not report the destroy as failed.
+
+    Without that firewall the tag stays. It may not be ours, and deleting a tag takes it off every server
+    of the account, along with any firewall attached by it."""
     try:
         firewall = _find_do_firewall(driver, f"registrar-{tag}")
         if firewall is not None:
             _do_send(driver, "DELETE", f"/v2/firewalls/{firewall['id']}")
-        _do_send(driver, "DELETE", f"/v2/tags/{tag}")
+            _do_send(driver, "DELETE", f"/v2/tags/{tag}")
     except Exception:  # noqa: BLE001
         logging.getLogger("registrar").warning("could not remove the firewall of tag %s", tag)
 

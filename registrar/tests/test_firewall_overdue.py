@@ -20,7 +20,7 @@ LONG_AGO = datetime(2020, 1, 1)
 
 def _server(db, **kw):
     fields = {"kind": ServerKind.transient, "state": ServerState.active, "name": "box", "provider": "null",
-              "provider_ref": "null-1", "engagement_id": ENG, "firewall_tag": f"eng-{ENG}",
+              "provider_ref": "null-1", "engagement_ids": [ENG], "firewall_tag": f"eng-{ENG}",
               "created_at": LONG_AGO}
     row = Server(**(fields | kw))
     db.add(row)
@@ -80,7 +80,7 @@ def test_a_node_with_its_own_firewall_is_never_flagged(session_factory, do_api, 
                                        engagement_id=ENG, is_interactive=True, can_write=True)
         _age_all(db)
         rows = db.scalars(select(Server)).all()
-        assert len(rows) == 2 and all(r.firewall_tag.startswith("box-") for r in rows)
+        assert len(rows) == 2 and all(r.own_firewall_tag.startswith("box-") for r in rows)
         assert _overdue(db) == set()
 
 
@@ -196,13 +196,14 @@ def test_dashboard_does_not_count_servers_the_caller_cannot_see(client, hooks, s
     assert b"null-1" not in page
 
 
-def test_existing_table_gains_the_tag_column(tmp_path):
+@pytest.mark.parametrize("column", ["firewall_tag", "own_firewall_tag"])
+def test_existing_table_gains_the_tag_column(tmp_path, column):
     engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
     create_all(engine)
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE registrar_servers DROP COLUMN firewall_tag"))
+        conn.execute(text(f"ALTER TABLE registrar_servers DROP COLUMN {column}"))
     create_all(engine)
-    assert "firewall_tag" in {c["name"] for c in inspect(engine).get_columns("registrar_servers")}
+    assert column in {c["name"] for c in inspect(engine).get_columns("registrar_servers")}
 
 
 def test_firewall_with_a_null_ref_does_not_clear_untagged_nodes(session_factory):
@@ -262,7 +263,7 @@ def test_reused_ref_belongs_to_the_engagement_that_creates_the_node(
             engagement_id=other)
         _age_all(db)
         row = db.scalars(select(Server)).one()
-        assert (row.engagement_id, row.firewall_tag) == (other, f"eng-{other}")
+        assert (row.engagement_ids, row.firewall_tag) == ([other], f"eng-{other}")
         assert (row.role, row.ip, row.notes) == ("redirector", None, None)
 
     hooks["actor"] = FakeUser(role="operator")
@@ -279,12 +280,24 @@ def test_reused_ref_belongs_to_the_engagement_that_creates_the_node(
         assert db.scalars(select(Server)).one().state is ServerState.destroyed
 
 
+@pytest.mark.parametrize("position", [0, 1, None])
+def test_reused_ref_drops_every_link_of_a_shared_node(session_factory, named_refs, position):
+    # The creating engagement may be one of the old links (it stays, once) or a new one.
+    shared = [ENG, uuid.uuid7()]
+    creator = uuid.uuid7() if position is None else shared[position]
+    with session_factory() as db:
+        _server(db, provider_ref="box", state=ServerState.destroyed, engagement_ids=shared)
+        _run(db, "create_node", {"name": "box", "engagement_id": str(creator)}, engagement_id=creator)
+    with session_factory() as db:
+        assert db.scalars(select(Server)).one().engagement_ids == [creator]
+
+
 def test_unbound_create_under_a_reused_ref_leaves_no_engagement(session_factory, named_refs):
     with session_factory() as db:
-        _server(db, provider_ref="box", state=ServerState.destroyed)
+        _server(db, provider_ref="box", state=ServerState.destroyed, own_firewall_tag="box-old")
         _run(db, "create_node", {"name": "box"}, engagement_id=None)
         row = db.scalars(select(Server)).one()
-        assert (row.engagement_id, row.firewall_tag) == (None, None)
+        assert (row.engagement_ids, row.firewall_tag, row.own_firewall_tag) == ([], None, None)
 
 
 def test_create_over_a_live_node_of_another_engagement_does_not_move_it(session_factory, named_refs):
@@ -294,7 +307,7 @@ def test_create_over_a_live_node_of_another_engagement_does_not_move_it(session_
         _server(db, provider_ref="box", role="c2")
         _run(db, "create_node", {"name": "box", "engagement_id": str(other)}, engagement_id=other)
         row = db.scalars(select(Server)).one()
-        assert (row.engagement_id, row.firewall_tag, row.role) == (ENG, f"eng-{ENG}", "c2")
+        assert (row.engagement_ids, row.firewall_tag, row.role) == ([ENG], f"eng-{ENG}", "c2")
 
 
 def test_create_over_a_live_node_does_not_reset_its_flag(session_factory, named_refs):
