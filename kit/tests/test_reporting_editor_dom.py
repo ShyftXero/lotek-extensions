@@ -113,8 +113,8 @@ _INSPECT = """
 }
 """
 
-# An empty src is what a refused image keeps. Otherwise: http(s), mailto, blob or same-origin relative.
-SAFE_URL = r"^(?:$|https?:|mailto:|blob:|data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]*={0,2}$|/(?!/)|[#?.]|[A-Za-z0-9_\-%])"
+# An empty src is what a refused image keeps. Otherwise: http(s), mailto or same-origin relative.
+SAFE_URL = r"^(?:$|https?:|mailto:|data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]*={0,2}$|/(?!/)|[#?.]|[A-Za-z0-9_\-%])"
 ALLOWED_TAGS = {"blockquote", "br", "code", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
                 "img", "li", "p", "pre", "span", "strong", "ul", "a", "div", "button", "input", "select",
                 "option"}
@@ -245,7 +245,7 @@ def test_resolved_upload_url_is_not_trusted(page):
     got = page.evaluate(_INSPECT, page.query_selector("#c"))
     assert got["bad"] == [], got["bad"]
     for src in got["srcs"]:
-        assert src == "" or src.startswith("blob:"), src
+        assert src == "", src
     assert page.locator("#c .fr-editor-surface img").count() == len(BAD_URLS)
     assert _click_everything(page, "#c") is None
 
@@ -407,3 +407,69 @@ def test_dochandle_routes_autosave_to_the_seam_else_legacy(page):
     assert got["legacyUrl"] == "/scribble/api/findings/F9/blocks/description"
     assert got["legacyBody"] == {"x": 1}
     assert got["none"] is None
+
+
+# ---------------------------------------------------------------------------- image upload
+
+_MOUNT = """(doc) => { window.__ed = LotekReportingEditor.mount(document.getElementById('c'),
+  { doc: doc || { type: 'doc', content: [] }, apiBase: '/x/api' }); }"""
+_DROP = """(size) => {
+  var bytes = new Uint8Array(size); bytes.set([137, 80, 78, 71]);
+  var dt = new DataTransfer(); dt.items.add(new File([bytes], 'a.png', { type: 'image/png' }));
+  document.querySelector('#c .fr-editor-surface')
+    .dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  return window.__uploads[window.__uploads.length - 1].tempId;
+}"""
+_SETTLE = "(a) => window.__handlers[a[0]](a[1], a[2])"
+
+
+@pytest.mark.parametrize("size", [8, 25 * 1024 * 1024])
+def test_an_upload_previews_as_a_data_url(page, size):
+    """Never a blob: URL, which a host CSP of ``img-src 'self' data:`` blocks. Also at 25 MB, the largest
+    image bugreport takes by default."""
+    page.evaluate(_MOUNT, None)
+    page.evaluate(_DROP, size)
+    page.wait_for_function("() => (document.querySelector('#c img[data-fr-preview]').getAttribute('src') || '')"
+                           ".slice(0, 22) === 'data:image/png;base64,'")
+    assert "inlineImage" not in page.evaluate("JSON.stringify(window.__ed.getDoc())")
+
+
+def test_uploads_done_waits_for_every_upload_and_reports_a_failure(page):
+    page.evaluate(_MOUNT, None)
+    assert page.evaluate("window.__ed.uploadsDone()") is True
+    first, second = page.evaluate(_DROP, 8), page.evaluate(_DROP, 8)
+    page.evaluate("() => { window.__ed.uploadsDone().then(function (ok) { window.__done = [ok]; }); }")
+    page.evaluate(_SETTLE, ["failed", first, {"status": 403}])
+    assert page.evaluate("window.__done || null") is None
+    page.evaluate(_SETTLE, ["resolved", second, {"id": "a1", "url": "/a1"}])
+    assert page.evaluate("window.__done") == [False]
+    assert page.evaluate("window.__ed.uploadsDone()") is True  # the failure is told once
+
+
+def test_failures_at_the_same_time_share_one_dialog(page):
+    page.evaluate(_MOUNT, None)
+    ids = [page.evaluate(_DROP, 8) for _ in range(3)]
+    for temp_id, status in zip(ids, (403, 403, 413), strict=True):
+        page.evaluate(_SETTLE, ["failed", temp_id, {"status": status}])
+    assert page.locator("dialog[open]").count() == 1
+    assert page.locator(".fr-editor-dialog-reason").all_inner_texts() == [
+        "You do not have permission to add images here. Ask an admin if you need it.",
+        "The image is too large. Use a smaller one.",
+    ]
+
+
+def test_a_servers_reason_is_shown_as_text(page):
+    page.evaluate(_MOUNT, None)
+    page.evaluate(_SETTLE, ["failed", page.evaluate(_DROP, 8), {"status": 400, "body": {"error": MARKUP[0]}}])
+    assert MARKUP[0] in page.locator(".fr-editor-dialog-reason").inner_text()
+    assert page.locator("dialog img").count() == 0
+    assert page.evaluate("window.__xss || null") is None
+
+
+def test_a_stored_inline_image_loads_from_the_hosts_artifact_route(page):
+    """A stored doc holds only the artifactId. An id that could leave the route gets no address."""
+    page.evaluate(_MOUNT, {"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "inlineImage", "attrs": {"artifactId": i}} for i in ("0199-ab", "../../admin/go", "a?b")]}]})
+    srcs = page.evaluate("Array.from(document.querySelectorAll('#c img')).map(function (i) "
+                         "{ return i.getAttribute('src'); })")
+    assert srcs == ["/x/api/artifacts/0199-ab/raw", "", ""]

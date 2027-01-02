@@ -1,7 +1,7 @@
 # bugreport — bug report capture
 
-A place for **users and agents** to file "here is an aspect of a bug". Saved reports can carry
-attachments. It captures reports; it does not forward them to GitHub, Jira, email or anywhere else.
+A place for **users and agents** to file "here is an aspect of a bug". Reports can carry
+images and files. It captures reports; it does not forward them to GitHub, Jira, email or anywhere else.
 Tracks [ShyftXero/lotek-extensions#112](https://github.com/ShyftXero/lotek-extensions/issues/112).
 
 Mounts into lotek at `/bugreport` (or into any Flask app via `bugreport.register`).
@@ -26,8 +26,8 @@ and telling them is the whole point of the issue. The reporter sees *"An admin m
 ## Surfaces
 
 * **`GET /bugreport/`** — the page: your reports (with any admin response) and, for an admin,
-  everyone's with a status/note form per row. The browser editor supports rich text; a plain-text
-  form still works without JavaScript.
+  everyone's with a status/note form per row. The browser editor supports rich text and
+  pasted images, also before the report is filed; a plain-text form still works without JavaScript.
 * **`/bugreport/machine/*`** — the PAT/Bearer machine API, which is how an **agent** files a report:
 
   | route | scope | who |
@@ -43,8 +43,10 @@ body runs to 20 KB, so an uncapped admin list is a lever any authenticated user 
 
 ## Data
 
-Two tables, `bugreport_reports` and `bugreport_attachments`. Attachment rows hold metadata only; the
-file bytes live in the host object store (see the guide's *Attaching files*). UUIDv7 PK; `reporter_id`
+Three tables: `bugreport_reports`, `bugreport_attachments`, and `bugreport_pending_uploads` for images
+pasted into a report that is not filed yet. File rows hold metadata only; the bytes live in the host
+object store (see the guide's *Attaching files*). Filing turns a pending row into an attachment with the
+same id, so no bytes move. Expired pending images are removed when somebody opens the page. UUIDv7 PK; `reporter_id`
 is a **`sqlalchemy.Uuid` soft reference** to a core `User` (never `Integer`/`String` — INV-INTEGRITY-03),
 with no FK, because the core table is unknown until mount time. `reporter_name` is denormalised so a
 report stays attributable after the account is gone. Schema is `create_all` + an additive ADD-COLUMN

@@ -5,8 +5,9 @@ GitHub, Jira or a ticket queue, and nothing leaves this instance.
 
 ## Filing one
 
-Open **Bug reports** in the sidebar, enter a title and a description, and submit. To attach a file or
-paste an inline image, edit the saved report — attachments belong to a report that already exists.
+Open **Bug reports** in the sidebar, enter a title and a description, and submit. Paste, drop or pick an
+image while you write: it shows in the text at once, and filing attaches it to the report (see
+[Images in a new report](#images-in-a-new-report)). To attach any other file, edit the saved report.
 Attachments are private unless you explicitly share them (see [Attaching files](#attaching-files)).
 
 Agents file the same way over the API:
@@ -55,6 +56,22 @@ store (SeaweedFS) through the host seam `extras["blobs"]`, under a key namespace
 extension; the row here is just metadata. Bounds: **25 MiB per file** (tunable — see below), **20
 files per report** (fixed), both enforced server-side while the upload streams (never from
 `Content-Length`, which the uploader also controls).
+
+### Images in a new report
+
+An image you add before you file the report is uploaded at once and waits for it.
+
+- **Only you can see it.** Anyone else, an admin included, gets the same `404` as for an unknown id. It
+  cannot have a public link.
+- **Filing attaches the images that the text shows.** The report and its images are saved together or not
+  at all. If filing fails, your draft stays on the screen and you can file it again.
+- **PNG, JPEG, GIF and WebP only**, up to the same size limit as any attachment. They count towards the 20
+  files per report.
+- **You can have 20 images waiting.** An image that no report took within 24 hours is deleted.
+- If an image is no longer there when you file, the report is filed without it and the page tells you.
+- The draft itself is not stored. Closing the tab loses it.
+
+If an upload fails, a dialog says why and what to do next. Your text is not changed.
 
 ### Per-install settings (admin)
 
@@ -139,12 +156,19 @@ is ever allowed to execute there:
 ### What happens to the bytes if something goes wrong
 
 Attachments live in lotek's object store under a namespace reserved for this extension, and carry no
-core `objects` row — which means core's own garbage collector structurally cannot see them. Two things
-close that gap:
+core `objects` row, which means core's own garbage collector structurally cannot see them. This
+extension cleans up after itself where it can:
 
 - If the database commit fails after the bytes are stored, this extension deletes the blob itself before
   re-raising. It is the only party that knows the key at that moment.
-- For everything else (a killed process, a host that died mid-request) the manifest declares
-  `[host] blob_claims`, so lotek periodically asks which blob ids still have rows here and reclaims the
-  rest. It only ever asks about blobs older than a day, so a live upload is never swept, and it only asks
-  extensions that are currently mounted — a disabled extension is skipped rather than purged.
+- An image in a new report has its row saved BEFORE its bytes. So a killed process leaves a row that the
+  cleanup finds, and never bytes that nobody knows of.
+- The cleanup of waiting images runs when somebody opens the Bug reports page, at most every 10 minutes in
+  each app process. If nobody opens the page, nothing is deleted. It claims a row before it deletes the
+  bytes, so it cannot delete an image that is being filed. If the object store refuses, the row stays and
+  a later run tries again.
+
+**Known gaps.** Some bytes stay in the store with no row: the files of a report that its reporter deletes,
+a file whose bytes the store refuses to delete, and a file on a *saved* report when the process is killed
+during the upload. The manifest declares `[host] blob_claims` so that lotek can ask which files still have
+a row here, but lotek does not read that key today. Do not rely on it.

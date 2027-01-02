@@ -19,6 +19,10 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
     "pyrefly>=0.16.0",
+    # tests/test_create_form_browser.py drives the create form in Chromium behind real CSRF protection.
+    # It skips when no browser binary is installed.
+    "playwright>=1.40.0",
+    "flask-wtf>=1.2.0",
 ]
 
 # Discovery signal: lotek enumerates installed extensions via this entry-point group

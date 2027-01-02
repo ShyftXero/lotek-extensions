@@ -42,7 +42,7 @@ def _esc(value: Any) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
-def _artifact_id(value: Any) -> str | None:
+def artifact_id(value: Any) -> str | None:
     """The canonical form of an artifact id, or ``None`` when it is not a UUID. The id goes into a URL
     path, and ``url_for`` does not escape it there: ``../../admin/x`` would leave the artifact route."""
     try:
@@ -75,7 +75,7 @@ def _render_inline(nodes: list[dict] | None, out: list[str], artifact_url: Calla
             out.append(_esc("{{" + str((node.get("attrs") or {}).get("key", "")) + "}}"))
         elif t == "inlineImage":
             attrs = node.get("attrs") or {}
-            aid = _artifact_id(attrs.get("artifactId"))
+            aid = artifact_id(attrs.get("artifactId"))
             if aid is not None and artifact_url is not None:
                 out.append(
                     f'<img class="br-inline-image" src="{_esc(artifact_url(aid))}" alt="{_esc(attrs.get("alt", ""))}">'
@@ -168,6 +168,27 @@ def render_body(body: Any, artifact_url: Callable[[Any], str] | None = None) -> 
     for node in doc.get("content") or []:
         _render_block(node, out, artifact_url, 0)
     return Markup("".join(out) or "<p></p>")
+
+
+def inline_image_ids(body: Any) -> set[str]:
+    """The artifact ids of every inline image in a stored body. Empty for a plain-text body.
+
+    The reporter controls the document's shape, so this skips whatever is not a node. A malformed id is
+    kept as it is: it names no image, and the caller has to tell the person that one is missing."""
+    found: set[str] = set()
+    todo: list[Any] = [_as_doc(body)]
+    while todo:
+        node = todo.pop()
+        if not isinstance(node, dict):
+            continue
+        attrs = node.get("attrs")
+        if node.get("type") == "inlineImage" and isinstance(attrs, dict):
+            raw = attrs.get("artifactId")
+            found.add(artifact_id(raw) or str(raw))
+        children = node.get("content")
+        if isinstance(children, list):
+            todo.extend(children)
+    return found
 
 
 def text_to_doc(text: str) -> dict:

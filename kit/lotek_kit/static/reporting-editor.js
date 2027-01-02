@@ -35,7 +35,9 @@
  *
  * ── TIPTAP DROP-IN POINT ──────────────────────────────────────────────────────────────────────────
  * Define `window.LotekReportingEditorTipTap = { mount(container, opts) { ... return handle; } }` where
- * `handle` exposes at least `{ getDoc(), setDoc(doc), save(), destroy() }` (this file's fallback's shape).
+ * `handle` exposes at least `{ getDoc(), setDoc(doc), save(), uploadsDone(), destroy() }` (this file's
+ * fallback's shape). `uploadsDone()` is a promise for a host that submits the doc itself: it settles once
+ * no image upload is running, with false when one of them failed. getDoc() before that omits the image.
  * `LotekReportingEditor.mount()` below already prefers it when present — no other file changes.
  */
 
@@ -69,18 +71,19 @@
   // ---------------------------------------------------------------------------- URL allowlist
   // A doc's link/image URLs come from whoever wrote the doc (a collaborator's autosave, a stored report
   // body, pasted HTML), and the exported walkers may be rendered outside a contenteditable, where a link
-  // is live. So a URL reaches the DOM only if it is http(s) (mailto: too, for a link; blob: too, for an
-  // image, which is how an upload previews) or same-origin relative. Anything else is refused: a
+  // is live. So a URL reaches the DOM only if it is http(s) (mailto: too, for a link) or
+  // same-origin relative. Anything else is refused: a
   // javascript:, data: or vbscript: URL, any other scheme, a protocol-relative "//host", and any string
   // holding whitespace, a control character or a backslash (the URL parser strips or rewrites those
   // before it reads the scheme, which is how "java\tscript:" gets past a naive check). One exception, for
-  // an image src only: a raster base64 data: URL (a pasted screenshot), the same rule as vector-viewer's
+  // an image src only: a raster base64 data: URL (a pasted screenshot, and the preview of an upload: a
+  // host's CSP may refuse blob:), the same rule as vector-viewer's
   // safeImage. An img src never runs script; SVG data URLs, non-base64 data URLs and data: hrefs are
   // still refused. A refused link renders as its text; a refused image keeps an empty src.
   var URL_SCHEME = /^([a-z][a-z0-9+.\-]*):/i;
   var URL_REFUSED_CHARS = /[\s\x00-\x1f\x7f\\]/;
   var LINK_SCHEMES = { http: 1, https: 1, mailto: 1 };
-  var IMAGE_SCHEMES = { http: 1, https: 1, blob: 1 };
+  var IMAGE_SCHEMES = { http: 1, https: 1 };
   var DATA_IMAGE = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+\/]*={0,2}$/i;
 
   function allowedUrl(s, schemes) {
@@ -114,6 +117,7 @@
     while (el.firstChild) el.removeChild(el.firstChild);
   }
 
+  var SIGNED_OUT = 401;
   var AUTOSAVE_DEBOUNCE_MS = 800;
   var AUTOSAVE_RETRY_MS = 2500;
   var PRESENCE_HEARTBEAT_MS = 8000; // keep well under the server's presence TTL (~20s)
@@ -282,6 +286,20 @@
     img.setAttribute("src", safeImageSrc(srcOverride || attrs.src));
     img.contentEditable = "false";
     return img;
+  }
+
+  // A stored inlineImage carries only its artifactId, so the editor has to resolve the address itself.
+  // Lazy: a host may keep many editors inside closed <details>.
+  function renderDoc(state, doc) {
+    clearChildren(state.editableEl);
+    state.editableEl.appendChild(docToFragment(doc));
+    state.editableEl.querySelectorAll("img[data-artifact-id]").forEach(function (img) {
+      var id = img.dataset.artifactId;
+      if (img.getAttribute("src") || !/^[\w-]+$/.test(id)) return;
+      img.setAttribute("loading", "lazy");
+      img.setAttribute("src", safeImageSrc(state.artifactUrl(id)));
+    });
+    ensureNotEmpty(state.editableEl);
   }
 
   function ensureNotEmpty(el) {
@@ -615,11 +633,7 @@
         return res.ok ? res.json() : null;
       })
       .then(function (data) {
-        if (data && data.doc) {
-          clearChildren(state.editableEl);
-          state.editableEl.appendChild(docToFragment(data.doc));
-          ensureNotEmpty(state.editableEl);
-        }
+        if (data && data.doc) renderDoc(state, data.doc);
       })
       .catch(function () {
         /* keep the embedded/initial doc if the round trip fails */
@@ -741,31 +755,39 @@
   // clears it (and the transient preview node) by design.
   var pendingImageUploads = {};
 
-  function makePreviewImg(objectUrl, alt) {
+  function makePreviewImg(file) {
     var img = document.createElement("img");
     img.className = "fr-inline-image fr-inline-image-pending";
     // data-fr-preview marks this node as a NON-serializable transient (domToDoc drops it). Note we do
     // NOT set data-type="inlineImage" here, so even if the preview guard were bypassed it still has no
     // artifactId to serialize -- defense in depth for the "never persist a blank inlineImage" invariant.
     img.dataset.frPreview = "1";
-    img.alt = alt || "";
-    img.setAttribute("src", safeImageSrc(objectUrl));
+    img.alt = file.name || "";
     img.contentEditable = "false";
     img.title = "Uploading…";
+    var reader = new FileReader();
+    reader.onload = function () {
+      img.setAttribute("src", safeImageSrc(reader.result));
+    };
+    reader.readAsDataURL(file);
     return img;
   }
 
   function uploadAndInsertImage(state, file) {
     if (!window.LotekReportingOutbox) {
-      setStatus(state, "image upload unavailable (resilience outbox missing)", true);
+      showUploadError(state, "The part of this page that uploads images did not load.",
+        "Copy your text, then reload the page.");
       return;
     }
     var tempId = "img-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-    var objectUrl = URL.createObjectURL(file);
-    var previewImg = makePreviewImg(objectUrl, file.name || "");
+    var previewImg = makePreviewImg(file);
     previewImg.dataset.tempId = tempId;
+    // Insert after selected text, not instead of it: a failed upload must not cost the person any text.
+    var sel = window.getSelection();
+    if (sel && sel.rangeCount && state.editableEl.contains(sel.anchorNode)) sel.collapseToEnd();
     insertNodeAtCaret(state.editableEl, previewImg);
-    pendingImageUploads[tempId] = { state: state, previewImg: previewImg, objectUrl: objectUrl };
+    pendingImageUploads[tempId] = { state: state, previewImg: previewImg };
+    state.uploads++;
     setStatus(state, "uploading image…");
 
     window.LotekReportingOutbox.enqueueUpload({
@@ -781,14 +803,22 @@
     });
   }
 
-  function revokePreview(meta) {
-    if (meta && meta.objectUrl) {
-      try {
-        URL.revokeObjectURL(meta.objectUrl);
-      } catch (e) {
-        /* already revoked or invalid -- nothing to clean up */
-      }
-    }
+  function uploadsDone(state) {
+    if (!state.uploads) return Promise.resolve(true);
+    return new Promise(function (resolve) {
+      state.uploadWaiters.push(resolve);
+    });
+  }
+
+  function finishUpload(state, ok) {
+    state.uploads--;
+    if (!ok) state.uploadFailed = true;
+    if (state.uploads) return;
+    var allOk = !state.uploadFailed;
+    state.uploadFailed = false;
+    state.uploadWaiters.splice(0).forEach(function (resolve) {
+      resolve(allOk);
+    });
   }
 
   // Promote the transient preview into a real, serializable inlineImage node carrying the artifact id,
@@ -796,36 +826,100 @@
   // always has a real artifactId.
   function resolveInlineImage(meta, data) {
     var preview = meta.previewImg;
-    if (!preview || !preview.parentNode) {
-      // The node was removed before the upload resolved (editor destroyed / user deleted it). Nothing
-      // to promote inline; the artifact still persisted server-side (as an attached artifact).
-      revokePreview(meta);
-      return;
+    // No preview: the node was removed before the upload resolved (editor destroyed / user deleted it).
+    // Nothing to promote inline; the server still has the file.
+    if (preview.parentNode) {
+      var real = inlineImageEl(
+        { artifactId: data.id, alt: preview.alt || "" },
+        data.url || meta.state.artifactUrl(data.id)
+      );
+      preview.parentNode.replaceChild(real, preview);
+      setStatus(meta.state, "image inserted");
+      scheduleSave(meta.state); // persist the now-complete inlineImage (with a real artifactId)
     }
-    var real = inlineImageEl(
-      { artifactId: data.id, alt: preview.alt || "" },
-      data.url || (meta.state.artifactUrl ? meta.state.artifactUrl(data.id) : "")
-    );
-    preview.parentNode.replaceChild(real, preview);
-    revokePreview(meta);
-    setStatus(meta.state, "image inserted");
-    scheduleSave(meta.state); // persist the now-complete inlineImage (with a real artifactId)
+    finishUpload(meta.state, true);
   }
 
   // Failure is terminal for inline paste (correct + online-only): remove the transient preview so the
-  // document is exactly as it was before the paste, and persist nothing. The user can re-paste to try
-  // again. (The outbox has already retried with backoff up to its cap before firing this.)
+  // document is exactly as it was before the paste, and persist nothing. (The outbox has already retried
+  // with backoff up to its cap before firing this.)
   function failInlineImage(meta, error) {
-    var detail =
-      (error && error.body && error.body.error) ||
-      (error && error.status && "HTTP " + error.status) ||
-      (error && error.message) ||
-      "upload failed";
-    if (meta.previewImg && meta.previewImg.parentNode) {
-      meta.previewImg.parentNode.removeChild(meta.previewImg);
+    if (meta.previewImg.parentNode) meta.previewImg.parentNode.removeChild(meta.previewImg);
+    var why = describeUploadError(error || {});
+    showUploadError(meta.state, why[0], why[1]);
+    finishUpload(meta.state, false);
+  }
+
+  // -> [reason, next step]. Only a failure that a second try can fix tells the person to try again.
+  function describeUploadError(error) {
+    var status = error.status || (error.lastError && error.lastError.status);
+    var said = error.body && error.body.error;
+    // A server's reason is a sentence. A single word such as "forbidden" is a code, not for people.
+    said = typeof said === "string" && said.indexOf(" ") > 0
+      ? said.charAt(0).toUpperCase() + said.slice(1).replace(/\.?$/, ".") : "";
+    if (!status) {
+      return ["The connection was lost.", "Check your connection, then add the image again."];
     }
-    revokePreview(meta);
-    setStatus(meta.state, "image upload failed (" + detail + ") — nothing was saved; paste again to retry", true);
+    if (status === SIGNED_OUT) {
+      return ["You are no longer signed in.", "Copy your text, reload the page and sign in."];
+    }
+    if (status === 403) {
+      return [said || "You do not have permission to add images here.", "Ask an admin if you need it."];
+    }
+    if (status === 404) {
+      return ["This page can no longer take images.", "Copy your text, then reload the page."];
+    }
+    if (status === 413) return ["The image is too large.", "Use a smaller one."];
+    if (status === 503) {
+      return ["The image storage is unavailable.", "Wait a moment, then add the image again."];
+    }
+    if (status >= 500) {
+      return ["The server could not store the image.", "Wait a moment, then add the image again."];
+    }
+    if (said) return [said, ""];
+    return ["The server refused the image (HTTP " + status + ").", "Copy your text, then reload the page."];
+  }
+
+  // A modal <dialog>: it is announced, takes the focus, and stays until the person closes it. It hangs on
+  // <body>, because inside a collapsed part of the page it would block the page without being visible.
+  function showUploadError(state, reason, nextStep) {
+    setStatus(state, "image not added", true);
+    var text = nextStep ? reason + " " + nextStep : reason;
+    var dialog = state.errorDialog;
+    if (!dialog) {
+      dialog = state.errorDialog = document.createElement("dialog");
+      dialog.className = "fr-editor-dialog";
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-label", "Image not added");
+      var title = document.createElement("h3");
+      title.textContent = "Image not added";
+      var kept = document.createElement("p");
+      kept.className = "muted";
+      kept.textContent = "Your text is still in the editor.";
+      var close = document.createElement("button");
+      close.type = "button";
+      close.className = "btn";
+      close.textContent = "Back to the text";
+      close.addEventListener("click", function () {
+        dialog.close();
+      });
+      dialog.append(title, kept, close);
+      dialog.addEventListener("close", function () {
+        state.errorDialog = null;
+        dialog.remove();
+        state.editableEl.focus();
+      });
+      document.body.appendChild(dialog);
+    }
+    // Several uploads can fail together: one dialog lists each different reason once.
+    var reasons = Array.from(dialog.querySelectorAll(".fr-editor-dialog-reason"));
+    if (!reasons.some(function (el) { return el.textContent === text; })) {
+      var line = document.createElement("p");
+      line.className = "fr-editor-dialog-reason";
+      line.textContent = text;
+      dialog.insertBefore(line, dialog.querySelector(".muted"));
+    }
+    if (!dialog.open) dialog.showModal();
   }
 
   // Registered once per page (guarded below), not once per mounted editor instance: editor.js's
@@ -840,7 +934,9 @@
       var meta = pendingImageUploads[tempId];
       if (!meta) return; // not one of ours (e.g. a gallery upload) or already handled
       delete pendingImageUploads[tempId];
-      resolveInlineImage(meta, data);
+      // A host that sends a signed-out request to its login page answers 200 without an id.
+      if (data && data.id) resolveInlineImage(meta, data);
+      else failInlineImage(meta, { status: SIGNED_OUT });
     });
 
     window.LotekReportingOutbox.on("failed", function (tempId, error) {
@@ -848,6 +944,11 @@
       if (!meta) return;
       delete pendingImageUploads[tempId];
       failInlineImage(meta, error);
+    });
+
+    window.LotekReportingOutbox.on("retry-scheduled", function (tempId) {
+      var meta = pendingImageUploads[tempId];
+      if (meta) setStatus(meta.state, "upload interrupted, trying again…");
     });
   }
 
@@ -1002,6 +1103,9 @@
       artifactUrl: opts.artifactUrl,
       dirty: false,
       saveTimer: null,
+      uploads: 0, // image uploads still running
+      uploadFailed: false, // one of them failed since there were none
+      uploadWaiters: [],
     };
 
     container.appendChild(buildToolbar(state, opts.variableKeys));
@@ -1010,10 +1114,9 @@
     editableEl.className = "fr-editor-surface";
     editableEl.contentEditable = "true";
     editableEl.spellcheck = true;
-    editableEl.appendChild(docToFragment(opts.initialDoc || { type: NODE.DOC, content: [] }));
-    ensureNotEmpty(editableEl);
-    container.appendChild(editableEl);
     state.editableEl = editableEl;
+    renderDoc(state, opts.initialDoc || { type: NODE.DOC, content: [] });
+    container.appendChild(editableEl);
 
     var statusEl = document.createElement("div");
     statusEl.className = "fr-editor-status muted";
@@ -1054,9 +1157,10 @@
         return domToDoc(state.editableEl);
       },
       setDoc: function (doc) {
-        clearChildren(editableEl);
-        editableEl.appendChild(docToFragment(doc));
-        ensureNotEmpty(editableEl);
+        renderDoc(state, doc);
+      },
+      uploadsDone: function () {
+        return uploadsDone(state);
       },
       save: function () {
         scheduleSave(state);

@@ -1,8 +1,8 @@
 """Human-facing UI — one page: file a report, see your own, and (as an admin) respond to anyone's.
 
-Plain HTML form POSTs, no JavaScript and no cookie-authed JSON API: the whole feature is a text box and
-a list, and the platform already has forms. Every route resolves its authorization through
-``bugreport.service`` — the same functions the PAT machine API uses.
+Plain HTML form POSTs that work without JavaScript. With it, the page sends the same forms by ``fetch``
+and the editor uploads pasted images, so those routes also answer in JSON. Every route resolves its
+authorization through ``bugreport.service``: the same functions the PAT machine API uses.
 
 A report the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle).
 """
@@ -36,15 +36,18 @@ from bugreport.service import (
     Denied,
     Invalid,
     StorageError,
+    add_pending,
     admin_act,
     attach,
-    create,
     delete_attachment,
     delete_own,
     load_attachment_by_token,
     load_attachment_visible,
+    load_pending,
     load_visible,
+    maybe_purge_pending,
     share_attachment,
+    submit,
     unshare_attachment,
     update_own,
 )
@@ -55,10 +58,15 @@ _log = logging.getLogger(__name__)
 bp = Blueprint("bugreport", __name__, template_folder="templates")
 
 
-def _editor_api_base(report_id) -> str:
-    """The apiBase the kit editor mounts with for a report: ``/<mount>/<report_id>/api``. Derived from
-    the artifact route so it tracks the mount prefix instead of hardcoding it."""
-    return url_for("bugreport.upload_artifact", report_id=report_id).rsplit("/artifacts", 1)[0]
+def _editor_api_base(report_id=None) -> str:
+    """The apiBase the kit editor mounts with: ``/<mount>/<report_id>/api`` for a report, and
+    ``/<mount>/pending`` for one that is not filed yet. Derived from the upload routes so it tracks the
+    mount prefix instead of hardcoding it."""
+    upload_url = (
+        url_for("bugreport.upload_pending") if report_id is None
+        else url_for("bugreport.upload_artifact", report_id=report_id)
+    )
+    return upload_url.rsplit("/artifacts", 1)[0]
 
 
 def _render_report_body(report):
@@ -93,10 +101,13 @@ def _inject_base():
         "bugreport_max_title": MAX_TITLE,
         "bugreport_max_body": MAX_BODY,
         "bugreport_list_limit": LIST_LIMIT,
+        "bugreport_max_attachment_mb": max_attachment_bytes() // 1024**2,
         # Kit reporting-editor wiring for the templates.
         "bugreport_render_body": _render_report_body,
         "bugreport_body_doc": body_to_doc,
         "bugreport_editor_api_base": _editor_api_base,
+        # Names one opening of the create form, so that a double submit files one report.
+        "bugreport_new_submission": lambda: uuid.uuid4().hex,
     }
 
 
@@ -105,13 +116,21 @@ def _require_write():
         abort(403)
 
 
-def _back(*, notice: str | None = None, error: str | None = None):
+def _back(*, notice: str | None = None, error: str | None = None, detail: str | None = None):
     """Post/Redirect/Get back to the list. `notice`/`error` are short CODES, not free text: the template
     maps a known code to a fixed message and renders nothing for an unknown one, so a hand-crafted
     `?error=<anything>` link can't reflect attacker-chosen text into the page's banner chrome. `url_for`
     drops a None arg (a plain success carries no query string). Validation failures (`Invalid`) land here
-    as an error code; an authorization refusal (`Denied`) stays a hard 403, never a banner."""
-    return redirect(url_for("bugreport.index", notice=notice, error=error))
+    as an error code; an authorization refusal (`Denied`) stays a hard 403, never a banner.
+
+    The page's own script asks for JSON, so that a refused form stays on the screen with its draft. It
+    gets the address to go to, or a 400 with `detail`, which must be text this extension wrote."""
+    location = url_for("bugreport.index", notice=notice, error=error)
+    if request.accept_mimetypes.best != "application/json":
+        return redirect(location)
+    if error is not None and notice is None:
+        return jsonify(error=detail or "something in that form could not be saved"), 400
+    return jsonify(location=location)
 
 
 def _load_or_404(db, report_id: uuid.UUID):
@@ -123,9 +142,22 @@ def _load_or_404(db, report_id: uuid.UUID):
     return report
 
 
+def _purge_expired_images():
+    """Core has no scheduled job for an extension, so opening the page is what triggers the cleanup."""
+    blobs = host_blobs()
+    if blobs is None:
+        return
+    try:
+        with get_config().session_factory() as db:
+            maybe_purge_pending(db, blobs)
+    except Exception:  # noqa: BLE001 - housekeeping must never break the page it runs on
+        _log.warning("bugreport: the sweep of pending images failed", exc_info=True)
+
+
 @bp.get("/")
 def index():
     """Your reports; plus, for an admin, everyone's."""
+    _purge_expired_images()
     actor_id, is_admin = current_actor_id(), current_actor_is_admin()
     standalone = is_standalone()
     with get_config().session_factory() as db:
@@ -146,24 +178,25 @@ def file_report():
     _require_write()
     with get_config().session_factory() as db:
         try:
-            create(
+            _report, image_missing = submit(
                 db,
                 reporter_id=current_actor_id(),
                 reporter_name=current_actor_username(),
                 title=request.form.get("title"),
                 body=request.form.get("body"),
+                submission=request.form.get("submission"),
                 standalone=is_standalone(),
             )
         except Denied as exc:
             abort(403, str(exc))
-        except Invalid:
-            return _back(error="invalid")
+        except Invalid as exc:
+            return _back(error="invalid", detail=str(exc))
         except ValueError:
             # Not ours: a uuid/int parse, SQLAlchemy, the JSON decoder. The message describes
             # internals, so it is logged and never rendered (CodeQL: information exposure).
             _log.warning("bugreport: unexpected ValueError on %s", request.path, exc_info=True)
             return _back(error="invalid")
-    return _back(notice="filed")
+    return _back(notice="filed", error="image_missing" if image_missing else None)
 
 
 @bp.post("/<uuid:report_id>/update")
@@ -183,8 +216,8 @@ def update(report_id: uuid.UUID):
             )
         except Denied as exc:
             abort(403, str(exc))
-        except Invalid:
-            return _back(error="invalid")
+        except Invalid as exc:
+            return _back(error="invalid", detail=str(exc))
         except ValueError:
             # Not ours: a uuid/int parse, SQLAlchemy, the JSON decoder. The message describes
             # internals, so it is logged and never rendered (CodeQL: information exposure).
@@ -298,44 +331,68 @@ def download_attachment(attachment_id: uuid.UUID):
 # --------------------------------------------------------------------------- editor inline artifacts
 #
 # The kit reporting editor pastes/drops images to `apiBase + "/artifacts"` and renders them from
-# `apiBase + "/artifacts/<id>/raw"`. bugreport mounts the editor with apiBase = "/<report_id>/api", so
-# these two routes ARE the editor's artifact sink + source — thin wrappers over the SAME hardened
-# attachment store (`service.attach` / `send_attachment`) the manual upload uses, differing only in
-# that the POST returns JSON the editor consumes instead of redirecting. An inline image therefore IS a
-# normal report attachment: same 25 MiB cap, same magic-byte sniff, same reporter+admin visibility.
+# `apiBase + "/artifacts/<id>/raw"`. `_editor_api_base` picks one of two such pairs, and both are thin
+# wrappers over the SAME hardened store the manual upload uses (one size cap, one magic-byte sniff, one
+# `send_attachment`), differing in that the POST answers in JSON:
+#
+# * "/<report_id>/api" on a saved report. The image IS a normal report attachment from the start.
+# * "/pending" on the create form. The image waits, visible to its uploader only, until `service.submit`
+#   turns it into an attachment of the new report or the sweep deletes it.
+#
 # Mounted in lotek the host wraps `fetch` to attach X-CSRFToken, so the editor's POST clears CSRF.
 
 
-@bp.post("/<uuid:report_id>/api/artifacts")
-def upload_artifact(report_id: uuid.UUID):
-    """The editor's inline-image sink: attach the pasted file to the report and return {id, url}."""
+def _store_editor_image(store, url_of):
+    """Run one editor upload and answer ``{id, url}``, or ``{error}`` with a reason the editor shows.
+
+    ``store(db, blobs, **upload)`` saves the file and returns its row. ``url_of(id)`` is its raw URL."""
     _require_write()
     blobs = _blobs_or_503()
     upload = request.files.get("file")
     if upload is None or not upload.filename:
-        abort(400, "no file")
+        return jsonify(error="no file was supplied"), 400
     with get_config().session_factory() as db:
         try:
-            row = attach(
-                db, blobs, report_id,
-                actor_id=current_actor_id(), is_admin=current_actor_is_admin(),
-                filename=upload.filename, claimed_type=upload.mimetype, stream=upload.stream,
-                max_bytes=max_attachment_bytes(),
+            row = store(
+                db, blobs, actor_id=current_actor_id(), filename=upload.filename,
+                claimed_type=upload.mimetype, stream=upload.stream, max_bytes=max_attachment_bytes(),
             )
         except Denied as exc:
-            abort(403, str(exc))
+            return jsonify(error=str(exc)), 403
         except StorageError:
-            abort(503, "file storage is unavailable")
+            return jsonify(error="file storage is unavailable"), 503
         except Invalid as exc:
-            abort(400, str(exc))
+            return jsonify(error=str(exc)), 400
         except ValueError:
             _log.warning("bugreport: unexpected ValueError on %s", request.path, exc_info=True)
-            abort(400, "invalid")
+            return jsonify(error="the image could not be read"), 400
         artifact_id = str(row.id)
-    return jsonify({
-        "id": artifact_id,
-        "url": url_for("bugreport.artifact_raw", report_id=report_id, attachment_id=artifact_id),
-    })
+    return jsonify(id=artifact_id, url=url_of(artifact_id))
+
+
+def _send_editor_image(row, blobs):
+    """Serve one image to the editor or the read view. ``row`` is ``None`` when the caller may not see it."""
+    if row is None:
+        abort(404)
+    try:
+        return send_attachment(row, blobs)
+    except KeyError:
+        _log.warning("bugreport: image %s has no stored bytes", row.id)
+        abort(404)
+    except StorageError:
+        _log.warning("bugreport: storage unavailable reading image %s", row.id, exc_info=True)
+        abort(503, "file storage is unavailable")
+
+
+@bp.post("/<uuid:report_id>/api/artifacts")
+def upload_artifact(report_id: uuid.UUID):
+    """The editor's image sink on a saved report: the file is an attachment at once."""
+    return _store_editor_image(
+        lambda db, blobs, **upload: attach(
+            db, blobs, report_id, is_admin=current_actor_is_admin(), **upload
+        ),
+        lambda aid: url_for("bugreport.artifact_raw", report_id=report_id, attachment_id=aid),
+    )
 
 
 @bp.get("/<uuid:report_id>/api/artifacts/<uuid:attachment_id>/raw")
@@ -349,16 +406,23 @@ def artifact_raw(report_id: uuid.UUID, attachment_id: uuid.UUID):
         row = load_attachment_visible(
             db, attachment_id, actor_id=current_actor_id(), is_admin=current_actor_is_admin()
         )
-        if row is None or row.report_id != report_id:
-            abort(404)
-        try:
-            return send_attachment(row, blobs)
-        except KeyError:
-            _log.warning("bugreport: artifact %s has no stored bytes", attachment_id)
-            abort(404)
-        except StorageError:
-            _log.warning("bugreport: storage unavailable reading artifact %s", attachment_id, exc_info=True)
-            abort(503, "file storage is unavailable")
+        return _send_editor_image(row if row and row.report_id == report_id else None, blobs)
+
+
+@bp.post("/pending/artifacts")
+def upload_pending():
+    """The editor's image sink on the create form: the image waits until its report is filed."""
+    return _store_editor_image(
+        add_pending, lambda aid: url_for("bugreport.pending_raw", pending_id=aid)
+    )
+
+
+@bp.get("/pending/artifacts/<uuid:pending_id>/raw")
+def pending_raw(pending_id: uuid.UUID):
+    """Serve a pending image to the person who uploaded it. A 404 for everybody else, admins included."""
+    blobs = _blobs_or_503()
+    with get_config().session_factory() as db:
+        return _send_editor_image(load_pending(db, pending_id, actor_id=current_actor_id()), blobs)
 
 
 @bp.get("/s/<token>")

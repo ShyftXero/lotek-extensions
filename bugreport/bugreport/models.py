@@ -1,4 +1,4 @@
-"""Bugreport data model — one table, text only.
+"""Bugreport data model: reports, the files attached to them, and images waiting for their report.
 
 ``reporter_id`` is a **UUID soft reference** to a core ``User`` (no cross-schema FK; the core table is
 not known until mount time, and Bugreport may run standalone). It is ``sqlalchemy.Uuid``, never
@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from bugreport.db import Base, TimestampMixin, UuidPk
+from bugreport.db import Base, TimestampMixin, UuidPk, utcnow
 
 
 class ReportStatus(enum.Enum):
@@ -46,7 +46,7 @@ MAX_BODY = 20_000
 
 
 class Report(Base, UuidPk, TimestampMixin):
-    """One filed bug report. Text only — no attachments, no links out, no outward filing."""
+    """One filed bug report. Its files are :class:`Attachment` rows. No links out, no outward filing."""
 
     __tablename__ = "bugreport_reports"
 
@@ -61,6 +61,10 @@ class Report(Base, UuidPk, TimestampMixin):
     )
     # What the admin said about it — the feedback sentence the reporter reads.
     admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Makes a double submit of the create form file ONE report: see `service._submission_key`. NULL for a
+    # report from the machine API or from before this column. `index=True` is load-bearing: `create_all`
+    # in `db.py` adds a missing index to an existing table, and never a bare UNIQUE constraint.
+    submission_key: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
 
     # `selectin`, not the default lazy load: the list page renders many reports, and a per-report query
     # would be an N+1 bounded only by LIST_LIMIT. This fetches every report's attachments in ONE extra
@@ -105,6 +109,12 @@ SHARE_TTL_DAYS_BOUNDS = (1, 365)
 #: Bound how many a single report can carry, so the per-file cap cannot be sidestepped by volume.
 MAX_ATTACHMENTS_PER_REPORT = 20
 
+#: An image pasted into a report that is not filed yet waits this long. Then the sweep deletes it.
+PENDING_TTL = timedelta(hours=24)
+
+#: How many images one person may have waiting, so that uploads nobody files cannot fill the store.
+MAX_PENDING_PER_PERSON = 20
+
 #: The ONLY content types ever served inline, and every one is a raster image that browsers do not
 #: execute. `image/svg+xml` is deliberately ABSENT: SVG is a script-capable document, and serving one
 #: inline from lotek's own origin would run attacker JavaScript with the viewer's session — the whole
@@ -122,7 +132,21 @@ INLINE_SAFE_TYPES: dict[str, tuple[bytes, ...]] = {
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
 
 
-class Attachment(Base, UuidPk, TimestampMixin):
+class StoredFile:
+    """The metadata of one file. Its BYTES live in the object store under the row's UUID PK."""
+
+    # The uploader's original name, kept ONLY to put in Content-Disposition. Never used to build a
+    # storage path: the object key is derived from this row's UUID PK, so a hostile filename has
+    # nowhere to go.
+    filename: Mapped[str] = mapped_column(String(255))
+    # What we will SERVE it as: already reduced to INLINE_SAFE_TYPES or DEFAULT_CONTENT_TYPE at upload
+    # time. The uploader's raw claim is never stored and never echoed.
+    content_type: Mapped[str] = mapped_column(String(160), default=DEFAULT_CONTENT_TYPE)
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+
+
+class Attachment(Base, UuidPk, TimestampMixin, StoredFile):
     """One file uploaded against a report. The BYTES live in the object store; this row is the metadata.
 
     **Tenancy.** An attachment has no engagement id for the same reason its report has none, and it is
@@ -149,15 +173,6 @@ class Attachment(Base, UuidPk, TimestampMixin):
     )
     # Soft ref to a core User, same UUIDv7 rule as Report.reporter_id (INV-INTEGRITY-03).
     uploader_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
-    # The uploader's original name, kept ONLY to put in Content-Disposition. Never used to build a
-    # storage path: the object key is derived from this row's UUID PK, so a hostile filename has
-    # nowhere to go.
-    filename: Mapped[str] = mapped_column(String(255))
-    # What we will SERVE it as — already reduced to INLINE_SAFE_TYPES or DEFAULT_CONTENT_TYPE at upload
-    # time. The uploader's raw claim is never stored and never echoed.
-    content_type: Mapped[str] = mapped_column(String(160), default=DEFAULT_CONTENT_TYPE)
-    size: Mapped[int] = mapped_column(Integer, default=0)
-    sha256: Mapped[str] = mapped_column(String(64), default="")
     share_token: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
     # When the current share_token stops resolving (lotek#585). Stamped alongside the token in
     # `service.share_attachment`; a NULL here on a row that carries a token means a link minted before this
@@ -166,3 +181,25 @@ class Attachment(Base, UuidPk, TimestampMixin):
     share_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     report: Mapped[Report] = relationship(back_populates="attachments")
+
+
+class PendingUpload(Base, UuidPk, TimestampMixin, StoredFile):
+    """One image pasted into a report that is not filed yet.
+
+    Filing turns this row into an :class:`Attachment` with the SAME id. The object key and the
+    ``artifactId`` in the report body both come from that id, so no bytes move and the body stays valid.
+
+    **Tenancy.** Only the person who uploaded it may read or attach it, and an admin may not. The one
+    predicate is ``service._usable_by``. It has no share token, so it can have no public link.
+    """
+
+    __tablename__ = "bugreport_pending_uploads"
+
+    # Soft ref to a core User, same UUIDv7 rule as Report.reporter_id (INV-INTEGRITY-03).
+    uploader_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    # True only while the bytes are complete and may be read or attached. False while they upload, and
+    # again once the sweep has claimed the row to delete it.
+    stored: Mapped[bool] = mapped_column(Boolean, default=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: utcnow() + PENDING_TTL, index=True
+    )

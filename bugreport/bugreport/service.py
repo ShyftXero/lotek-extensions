@@ -15,12 +15,17 @@ returns ``None`` for both cases so a caller cannot accidentally tell them apart.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import secrets
+import threading
+import time
 import uuid
 from datetime import UTC, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from bugreport.db import utcnow
@@ -30,12 +35,16 @@ from bugreport.models import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS_PER_REPORT,
     MAX_BODY,
+    MAX_PENDING_PER_PERSON,
     MAX_TITLE,
+    PENDING_TTL,
     SHARE_TTL_DAYS,
     Attachment,
+    PendingUpload,
     Report,
     ReportStatus,
 )
+from bugreport.render_html import artifact_id, inline_image_ids
 
 _log = logging.getLogger(__name__)
 
@@ -133,6 +142,26 @@ def _clean(title: object, body: object) -> tuple[str, str]:
     return title, body
 
 
+def _new_report(
+    *, reporter_id: uuid.UUID | None, reporter_name: str | None, title: object, body: object,
+    standalone: bool,
+) -> Report:
+    """A validated report, attributed to ``reporter_id`` and not saved yet.
+
+    Mounted, an unresolvable reporter is REFUSED rather than written unattributable — an ownerless row
+    would be invisible to every non-admin forever, and unattributable in the admin's queue."""
+    if reporter_id is None and not standalone:
+        raise Denied("a report must be attributable to a signed-in user")
+    title, body = _clean(title, body)
+    return Report(
+        reporter_id=reporter_id,
+        reporter_name=(reporter_name or None),
+        title=title,
+        body=body,
+        status=ReportStatus.open,
+    )
+
+
 def create(
     db: Session,
     *,
@@ -142,23 +171,65 @@ def create(
     body: object,
     standalone: bool = False,
 ) -> Report:
-    """File a report, attributed to ``reporter_id``.
-
-    Mounted, an unresolvable reporter is REFUSED rather than written unattributable — an ownerless row
-    would be invisible to every non-admin forever, and unattributable in the admin's queue."""
-    if reporter_id is None and not standalone:
-        raise Denied("a report must be attributable to a signed-in user")
-    title, body = _clean(title, body)
-    report = Report(
-        reporter_id=reporter_id,
-        reporter_name=(reporter_name or None),
-        title=title,
-        body=body,
-        status=ReportStatus.open,
+    """File a report as text. The browser form uses :func:`submit`, which also attaches its images."""
+    report = _new_report(
+        reporter_id=reporter_id, reporter_name=reporter_name, title=title, body=body, standalone=standalone
     )
     db.add(report)
     db.commit()
     return report
+
+
+def _submission_key(report: Report, submission: str) -> str:
+    """One key per person, opened form and content.
+
+    The content is part of it on purpose. A person who goes back to a filed form, changes the text and
+    files again means a second report, and must not have it swallowed as a repeat of the first."""
+    parts = [str(report.reporter_id), submission, report.title, report.body]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def submit(
+    db: Session,
+    *,
+    reporter_id: uuid.UUID | None,
+    reporter_name: str | None,
+    title: object,
+    body: object,
+    submission: str | None,
+    standalone: bool = False,
+) -> tuple[Report, bool]:
+    """File a report from the browser form and attach the pending images its body shows.
+
+    Returns the report, and whether an image in the body could NOT be attached (unknown, expired, or not
+    this person's: the caller does not learn which). The report, its attachments and the removal of the
+    pending rows are ONE transaction, so a failure leaves the images pending for the next attempt.
+
+    ``submission`` names one opening of the form. Sending the same content from it again returns the
+    report that is already there."""
+    report = _new_report(
+        reporter_id=reporter_id, reporter_name=reporter_name, title=title, body=body, standalone=standalone
+    )
+    images = inline_image_ids(report.body)
+    if len(images) > MAX_ATTACHMENTS_PER_REPORT:
+        raise Invalid(f"a report may carry at most {MAX_ATTACHMENTS_PER_REPORT} attachments")
+    key = report.submission_key = _submission_key(report, submission) if submission else None
+    try:
+        db.add(report)
+        # First of all: a twin of this submission waits here for the other one to finish, then fails.
+        db.flush()
+        _attach_pending(db, report, images)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        first = db.scalar(select(Report).where(Report.submission_key == key)) if key else None
+        if first is None:
+            raise
+        report = first
+    except Exception:
+        db.rollback()
+        raise
+    return report, not images <= {str(a.id) for a in report.attachments}
 
 
 def update_own(
@@ -300,7 +371,7 @@ class _CappedHeadReader:
         chunk = self._fp.read(size)
         self._seen += len(chunk)
         if self._seen > self._limit:
-            raise Invalid(f"file is larger than {self._limit} bytes")
+            raise Invalid(f"the file is larger than {self._limit / 1024**2:g} MB, so use a smaller one")
         return chunk
 
 
@@ -314,6 +385,18 @@ def _clean_filename(raw: object) -> str:
     name = str(raw or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(ch for ch in name if ch.isprintable() and ch not in '"\r\n')
     return name[:255] or "file"
+
+
+def _put(blobs, blob_id: uuid.UUID, head: bytes, stream, *, content_type: str, max_bytes: int):
+    """Stream one upload into the object store, with the size cap applied as the bytes go past."""
+    try:
+        return blobs.put(blob_id, _CappedHeadReader(head, stream, max_bytes), content_type=content_type)
+    except (Denied, Invalid):
+        raise  # our own semantic exceptions: let them surface as-is
+    except Exception as exc:
+        # ponytail: broad catch narrowed by site, blobs.put() only fails with botocore errors
+        _log.warning("bugreport: blob put failed, treating storage as unavailable", exc_info=True)
+        raise StorageError("file storage is unavailable") from exc
 
 
 def attach(
@@ -349,14 +432,7 @@ def attach(
     )
     db.add(row)
     db.flush()  # assign the PK; the object key is derived from it
-    try:
-        ref = blobs.put(row.id, _CappedHeadReader(head, stream, max_bytes), content_type=serve_as)
-    except (Denied, Invalid):
-        raise  # our own semantic exceptions — let them surface as-is
-    except Exception as exc:
-        # ponytail: broad catch narrowed by site — blobs.put() only fails with botocore errors
-        _log.warning("bugreport: blob put failed — treating storage as unavailable", exc_info=True)
-        raise StorageError("file storage is unavailable") from exc
+    ref = _put(blobs, row.id, head, stream, content_type=serve_as, max_bytes=max_bytes)
     row.size = ref.size
     row.sha256 = ref.sha256
     try:
@@ -559,13 +635,156 @@ def attachment_to_dict(row: Attachment) -> dict:
     }
 
 
-def claimed_blob_ids(db: Session, ids: set) -> set:
-    """Which of ``ids`` this extension still has an ``Attachment`` row for.
+# --------------------------------------------------------------------------- pending images
 
-    The host calls this from its leader-only reclamation sweep (`[host] blob_claims` in the manifest ->
-    `object_store.reconcile_extension_blobs`) and deletes the bytes for anything we do NOT return.
-    Extension blobs carry no core `objects` row, so without this there is no path that can ever reclaim
-    a blob whose row never landed — a killed process between `put` and `commit` leaks storage forever.
+
+def _usable_by(actor_id: uuid.UUID | None) -> tuple:
+    """The ONE rule for a pending image: its uploader may read and attach it, until it expires. Nobody
+    else may, an admin included. ``None`` matches no row, because ``uploader_id`` is never NULL."""
+    return (
+        PendingUpload.uploader_id == actor_id,
+        PendingUpload.stored.is_(True),
+        PendingUpload.expires_at > utcnow(),
+    )
+
+
+def add_pending(
+    db: Session, blobs, *, actor_id: uuid.UUID | None, filename: object, claimed_type: object, stream,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+) -> PendingUpload:
+    """Store one image for a report that is not filed yet.
+
+    The row is committed BEFORE the bytes are sent. Whatever goes wrong after that, a killed process
+    included, leaves a row that :func:`purge_pending` finds, so the bytes cannot leak."""
+    if actor_id is None:
+        raise Denied("sign in to add an image")
+    head = stream.read(16) or b""
+    serve_as = _sniff(head, claimed_type)
+    if serve_as not in INLINE_SAFE_TYPES:
+        raise Invalid("this is not a PNG, JPEG, GIF or WebP image, so convert it to one of these")
+
+    pending_id = uuid.uuid7()
+    row = PendingUpload(
+        id=pending_id, uploader_id=actor_id, filename=_clean_filename(filename), content_type=serve_as
+    )
+    db.add(row)
+    db.commit()
+    try:
+        # Counted with this row already in, so that uploads at the same moment cannot pass the limit.
+        waiting = db.scalar(
+            select(func.count()).select_from(PendingUpload).where(
+                PendingUpload.uploader_id == actor_id, PendingUpload.expires_at > utcnow()
+            )
+        )
+        if (waiting or 0) > MAX_PENDING_PER_PERSON:
+            raise Invalid(
+                f"you already have {MAX_PENDING_PER_PERSON} images waiting in reports you have not filed. "
+                f"File the report, or wait: unused images are deleted after "
+                f"{PENDING_TTL // timedelta(hours=1)} hours"
+            )
+        ref = _put(blobs, pending_id, head, stream, content_type=serve_as, max_bytes=max_bytes)
+        row.size, row.sha256, row.stored = ref.size, ref.sha256, True
+        db.commit()
+    except Exception:
+        # Expired at once: it stops counting towards the limit, and the next sweep removes it.
+        db.rollback()
+        db.execute(
+            update(PendingUpload).where(PendingUpload.id == pending_id)
+            .values(stored=False, expires_at=utcnow())
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        raise
+    return row
+
+
+def load_pending(
+    db: Session, pending_id: uuid.UUID, *, actor_id: uuid.UUID | None
+) -> PendingUpload | None:
+    """One pending image the caller may read, or ``None`` -> 404 for every reason (no oracle)."""
+    return db.scalar(select(PendingUpload).where(PendingUpload.id == pending_id, *_usable_by(actor_id)))
+
+
+def _attach_pending(db: Session, report: Report, images: set[str]) -> None:
+    """Turn the reporter's pending images named in ``images`` into attachments of ``report``.
+
+    The DELETE is the claim. Of two filings, or a filing and the sweep, only one gets the row. It is not
+    committed here, so the caller's rollback makes the images pending again."""
+    ids = [uuid.UUID(i) for i in images if artifact_id(i)]
+    claimed = db.execute(
+        delete(PendingUpload)
+        .where(PendingUpload.id.in_(ids), *_usable_by(report.reporter_id))
+        .returning(
+            PendingUpload.id, PendingUpload.uploader_id, PendingUpload.filename,
+            PendingUpload.content_type, PendingUpload.size, PendingUpload.sha256, PendingUpload.created_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    for row in claimed.all():
+        report.attachments.append(Attachment(
+            id=row.id, uploader_id=row.uploader_id, filename=row.filename, content_type=row.content_type,
+            size=row.size, sha256=row.sha256, created_at=row.created_at,
+        ))
+
+
+#: How often one process looks for expired pending images, and how many it removes at a time. The sweep
+#: runs inside somebody's page load, so one run has to stay short.
+PURGE_INTERVAL_SECONDS = 600.0
+PURGE_BATCH = 100
+_last_purge_at = float("-inf")
+_purge_lock = threading.Lock()
+
+
+def purge_pending(db: Session, blobs) -> int:
+    """Delete expired pending images, bytes first and then the row. Returns how many are gone."""
+    now = utcnow()
+    expired = db.scalars(
+        select(PendingUpload.id).where(PendingUpload.expires_at <= now)
+        .order_by(PendingUpload.expires_at).limit(PURGE_BATCH)
+    ).all()
+    gone = 0
+    for pending_id in expired:
+        # Claim the row before touching its bytes. If a filing took it a moment ago, this matches
+        # nothing. If this commits first, the filing finds `stored` false and attaches nothing.
+        claimed = db.scalar(
+            update(PendingUpload).where(PendingUpload.id == pending_id).values(stored=False)
+            .returning(PendingUpload.id).execution_options(synchronize_session=False)
+        )
+        db.commit()
+        if claimed is None:
+            continue
+        try:
+            blobs.delete(pending_id)
+        except Exception:  # noqa: BLE001 - the row stays, so a later run tries again
+            # Stop here: the store is down, and each further try could hold up this page load.
+            _log.warning("bugreport: could not delete pending image %s", pending_id, exc_info=True)
+            break
+        db.execute(
+            delete(PendingUpload).where(PendingUpload.id == pending_id)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        gone += 1
+    return gone
+
+
+def maybe_purge_pending(db: Session, blobs) -> int | None:
+    """:func:`purge_pending`, at most once per interval in each process. ``None`` when it did not run."""
+    global _last_purge_at
+    tick = time.monotonic()
+    with _purge_lock:
+        if tick - _last_purge_at < PURGE_INTERVAL_SECONDS:
+            return None
+        _last_purge_at = tick
+    return purge_pending(db, blobs)
+
+
+def claimed_blob_ids(db: Session, ids: set) -> set:
+    """Which of ``ids`` this extension still has an ``Attachment`` or ``PendingUpload`` row for.
+
+    Declared as `[host] blob_claims` in the manifest, for a host that deletes the bytes of anything we do
+    NOT return. Core does not read that key today, so nothing relies on this. It stays correct so that a
+    core sweep, once there is one, does not delete live files.
 
     Two deliberate properties, because the caller turns the answer into deletions:
 
@@ -576,4 +795,7 @@ def claimed_blob_ids(db: Session, ids: set) -> set:
     """
     if not ids:
         return set()
-    return set(db.scalars(select(Attachment.id).where(Attachment.id.in_(ids))))
+    return {
+        found for model in (Attachment, PendingUpload)
+        for found in db.scalars(select(model.id).where(model.id.in_(ids)))
+    }
