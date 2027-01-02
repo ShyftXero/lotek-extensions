@@ -1,0 +1,30 @@
+{% extends waiter_base %}
+{% import "waiter/_page.html" as page %}
+{% block title %}Interaction {{ item.seq }}{% endblock %}
+{% block head_extra %}{{ page.styles() }}{% endblock %}
+
+{% block content %}
+<div class="wt-page">
+  <p><a href="{{ url_for('waiter.session', session_id=session_id) }}">Back to the session</a></p>
+  {% if item.truncated %}<p class="wt-alert" role="alert">This interaction was larger than 4 MiB. Its end is missing.</p>{% endif %}
+  <section class="wt-card" aria-label="Fields">
+    <dl class="wt-facts">
+      {% for name, value in (("Protocol", item.protocol), ("DNS query type", item.q_type),
+          ("Source", item.remote_address), ("Received", item.occurred_at), ("Stored", item.stored_at),
+          ("Full id", item.full_id), ("Unique id", item.unique_id), ("SMTP sender", item.smtp_from),
+          ("Size (bytes)", item.size)) if value %}
+      <div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>
+      {% endfor %}
+    </dl>
+    <p class="wt-note">This is what the interaction server recorded. It is not a packet capture. Treat all of it as
+      hostile.</p>
+    <a class="btn" href="{{ url_for('waiter.raw', interaction_id=item.id) }}">Download raw record</a>
+  </section>
+  {% for name, text in (("Request", request_text), ("Response", response_text)) if text %}
+  <h2>{{ name }}</h2>
+  <pre class="wt-raw" tabindex="0">{{ text }}</pre>
+  {% endfor %}
+  <h2>Full record</h2>
+  <pre class="wt-raw" tabindex="0">{{ record }}</pre>
+</div>
+{% endblock %}

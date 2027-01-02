@@ -1,0 +1,39 @@
+{% extends waiter_base %}
+{% import "waiter/_page.html" as page %}
+{% block title %}Waiter{% endblock %}
+{% block head_extra %}{{ page.styles() }}{% endblock %}
+
+{% block content %}
+<div class="wt-page">
+  <h2>Start a capture</h2>
+  {% if error %}<p class="wt-alert" role="alert">{{ error }}</p>{% endif %}
+  <form class="wt-form" method="post" action="{{ url_for('waiter.start') }}">
+    {{ page.csrf(csrf_token) }}
+    <fieldset>
+      <legend>Hosting</legend>
+      <label><input type="radio" name="mode" value="public" checked> Public server of ProjectDiscovery</label>
+      <label class="wt-off"><input type="radio" name="mode" value="private" disabled
+             aria-describedby="wt-private-reason"> Private server</label>
+      <p class="wt-note" id="wt-private-reason">{{ private_reason }}</p>
+    </fieldset>
+    <label>Interaction server
+      <select name="server">
+        {% for server in servers %}<option{% if form.server == server %} selected{% endif %}>{{ server }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Label (optional)
+      <input type="text" name="label" maxlength="120" value="{{ form.label or '' }}" placeholder="What you are testing">
+    </label>
+    <button type="submit" class="btn">Start capture</button>
+  </form>
+  <p class="wt-note">The operator of a public server can see what reaches it. To use another service by hand, open
+    <a href="https://webhook.site/" target="_blank" rel="noopener noreferrer">webhook.site</a>. Waiter does not
+    collect from it.</p>
+
+  <h2>Sessions</h2>
+  <p class="wt-note">All operators see and control all sessions.</p>
+  <div id="wt-sessions" data-url="{{ url_for('waiter.sessions') }}"></div>
+  <noscript><p class="wt-alert">The session list needs JavaScript.</p></noscript>
+</div>
+{% endblock %}
+{% block body_extra %}{{ page.scripts() }}{% endblock %}

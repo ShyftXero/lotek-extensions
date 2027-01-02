@@ -1,0 +1,66 @@
+# How Waiter mounts into a host (lotek). Named [mount], not [extension]: a host may emit its own
+# [extension] table before this file, and a duplicate table makes discovery skip the extension in silence.
+[mount]
+name = "waiter"
+entrypoint = "waiter"
+url_prefix = "/waiter"
+
+[[nav]]
+label = "Out-of-band capture"
+path = "/"
+group = "utility"
+icon = "🛎️"
+
+[host]
+# No machine_prefix and no public_prefix: every route needs a signed-in operator.
+docs = "docs/WAITER.md"
+docs_title = "Waiter (out-of-band capture)"
+
+[audit]
+verbs = ["start_session", "stop_session", "delete_session"]
+
+# Limits. `waiter.deps.limit` clamps each value again to the range declared here.
+[[settings]]
+key = "max_active_sessions"
+label = "Active capture sessions"
+type = "int"
+default = 10
+min = 1
+max = 50
+group = "Limits"
+help = "How many sessions may capture at the same time. At the limit, a new start is refused."
+
+[[settings]]
+key = "max_session_mb"
+label = "Evidence per session (MB)"
+type = "int"
+default = 50
+min = 1
+max = 1000
+group = "Limits"
+help = """At the limit, new interactions of that session are not stored, and the session page shows how \
+many. Waiter never deletes stored evidence to make room."""
+
+[[settings]]
+key = "max_total_mb"
+label = "Evidence in total (MB)"
+type = "int"
+default = 1000
+min = 1
+max = 2000
+group = "Limits"
+help = """At the limit, new interactions of every session are not stored, and each session page shows how \
+many. Delete a stopped session to make room."""
+
+[db]
+base = "waiter.models:Base"
+table_prefix = "waiter_"
+
+# The host builds this image from the wheel at deploy and starts one container on loopback. `image` carries
+# a hash of the build folder, because the host builds only when the tag is absent.
+[[service_containers]]
+name = "waiter-collector"
+image = "lotek-waiter-collector:da1c551896eb"
+port = 8080
+build_context = "collector"
+healthcheck_path = "/health"

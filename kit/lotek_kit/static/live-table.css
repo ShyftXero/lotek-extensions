@@ -1,0 +1,23 @@
+/* live-table.js. Colours come from the host theme, with a fallback for a page without one. */
+.lk-table-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 16px; margin: 0 0 8px; }
+.lk-table-count { color: var(--muted, #6b7785); font-size: 13px; }
+.lk-table-scroll { overflow-x: auto; border: 1px solid var(--line, #ccd3da); border-radius: 6px; }
+.lk-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.lk-table th, .lk-table td { padding: 8px 10px; text-align: left; vertical-align: top; }
+.lk-table th { white-space: nowrap; border-bottom: 1px solid var(--line, #ccd3da); }
+.lk-table tbody tr + tr td { border-top: 1px solid var(--line, #ccd3da); }
+.lk-table td { max-width: 360px; overflow-wrap: anywhere; }
+.lk-table td.lk-nowrap { white-space: nowrap; }
+.lk-table td.lk-wide { min-width: 220px; }
+.lk-table-sort { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+.lk-table-sort::after { content: " \2195"; opacity: .4; }
+th[aria-sort="ascending"] .lk-table-sort::after { content: " \2191"; opacity: 1; }
+th[aria-sort="descending"] .lk-table-sort::after { content: " \2193"; opacity: 1; }
+.lk-table-message { padding: 20px 12px; text-align: center; color: var(--muted, #6b7785); }
+/* A host styles .btn with its own display, which would show a hidden button again. */
+.lk-table-message[hidden], .lk-table-more[hidden] { display: none !important; }
+.lk-table-more { margin-top: 8px; }
+.lk-columns summary { cursor: pointer; font-size: 13px; }
+.lk-columns ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.lk-columns li { display: flex; align-items: center; gap: 6px; padding: 3px 0; font-size: 13px; }
+.lk-columns label { flex: 1; min-width: 150px; }

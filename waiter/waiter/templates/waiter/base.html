@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Waiter{% endblock %}</title>
+<style>
+  :root{color-scheme:dark;--ink:#dfe9f0;--muted:#8fa2b1;--line:#26343f;--line-strong:#3a4c59;--card:#101820;
+        --bg2:#16212b;--accent:#3ad29a;--danger:#ff8a9b;--field-bg:#0c1319;--field-border:#3a4c59}
+  body{margin:0;background:#0a0f14;color:var(--ink);font-family:system-ui,sans-serif}
+  a{color:var(--accent)}
+</style>
+{% block head_extra %}{% endblock %}
+</head>
+<body>
+{% block content %}{% endblock %}
+{% block body_extra %}{% endblock %}
+</body>
+</html>
