@@ -66,14 +66,14 @@ def test_topology_a_posix_round_trip():
 
 
 def test_topology_a_ssh_exe_uses_NUL_known_hosts():
-    p = _profile("relay_reverse_socks", rendezvous_host="vps.example")
+    p = _profile("relay_reverse_socks", rendezvous_host="vps.example", rendezvous_port=22022)
     plan = render_plan(mint(p))
     assert "UserKnownHostsFile=NUL" in plan.anchor["ssh_exe"]
     assert "ssh.exe" in plan.anchor["ssh_exe"]
 
 
 def test_topology_a_powershell_encoded_decodes_back():
-    p = _profile("relay_reverse_socks", rendezvous_host="vps.example")
+    p = _profile("relay_reverse_socks", rendezvous_host="vps.example", rendezvous_port=22022)
     sess = mint(p)
     plan = render_plan(sess)
     cmd = plan.anchor["powershell_encoded"]
@@ -117,7 +117,8 @@ def test_topology_c_sshuttle_uses_proxyjump():
 
 
 def test_topology_c_sshuttle_auto_detects_when_no_cidr():
-    p = _profile("relay_sshuttle", rendezvous_host="vps.example", anchor_host="home-pi.local", cidr="")
+    p = _profile("relay_sshuttle", rendezvous_host="vps.example", rendezvous_port=22022,
+                 anchor_host="home-pi.local", cidr="")
     plan = render_plan(mint(p))
     assert " -N" in plan.operator["sshuttle"]
 
@@ -128,6 +129,18 @@ def test_relay_topology_without_rendezvous_rejected():
     # No rendezvous default ships, so a blank one must SAY what to do — not just name a field.
     with pytest.raises(ValueError, match="Rendezvous host is required"):
         render_plan(mint(_profile("relay_reverse_socks")))
+
+
+@pytest.mark.parametrize("topology", ["relay_reverse_socks", "relay_sshuttle"])
+def test_a_relay_plan_without_a_port_is_refused_and_never_dials_22(topology):
+    p = _profile(topology, rendezvous_host="vps.example", anchor_host="a.example")
+    assert p.rendezvous_port is None, "no port may be pinned by default"
+    with pytest.raises(ValueError, match="Rendezvous port is required"):
+        render_plan(mint(p))
+
+
+def test_the_direct_topology_needs_no_rendezvous_port():
+    assert render_plan(mint(_profile("direct_socks", anchor_host="a.example"))).operator
 
 
 def test_direct_topology_without_anchor_rejected():
@@ -149,7 +162,7 @@ def test_random_port_in_ephemeral_range():
 
 
 def test_password_never_on_any_command_line():
-    sess = mint(_profile("relay_reverse_socks", rendezvous_host="vps.example"))
+    sess = mint(_profile("relay_reverse_socks", rendezvous_host="vps.example", rendezvous_port=22022))
     plan = render_plan(sess)
     for cmd in [*plan.anchor.values(), *plan.operator.values()]:
         assert sess.ssh_password not in cmd
@@ -230,6 +243,10 @@ def test_risk_banner_is_silent_on_the_secure_default():
 def test_risk_banner_is_silent_until_a_rendezvous_is_named():
     # What the mint page renders before the operator types a host: nothing is pinned anywhere -> silent.
     assert deviation_risks(Profile(name="", topology="relay_reverse_socks", rendezvous_host=None)) == ()
+
+
+def test_risk_banner_is_silent_on_a_named_host_with_no_port_pinned():
+    assert deviation_risks(Profile(**{**_SECURE, "rendezvous_port": None})) == ()
 
 
 @pytest.mark.parametrize("port", [22, 443, 80, 2222])

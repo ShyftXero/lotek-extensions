@@ -21,6 +21,7 @@ from flask import Flask
 from sqlalchemy import create_engine
 
 import sshim
+from sshim import blueprint as BP
 from sshim.plan import WELL_KNOWN_SSH_PORTS, random_port
 
 BANNER = 'class="risk"'
@@ -146,20 +147,173 @@ def test_the_lotek_host_is_the_primary_profile(client):
 
 
 def test_the_primary_profile_mints_against_this_host(client):
-    """Submitting the sentinel profile uses the request host, even with JS off (blank rendezvous field)."""
-    from sshim import blueprint as BP
-
+    """The sentinel profile uses the request host, even with JS off, and keeps the port that was typed."""
     resp = client.post("/sshim/mint", data={
         "profile_id": BP.PRIMARY_PROFILE_ID,
         "topology": "relay_reverse_socks",
         "rendezvous_host": "",          # deliberately blank: the sentinel supplies it
-        "rendezvous_port": "22",
+        "rendezvous_port": "22022",
         "rendezvous_user": "sshim",
         "ttl_minutes": "5",
     })
     assert resp.status_code in (200, 201), resp.get_data(as_text=True)[:400]
     html = resp.get_data(as_text=True)
     assert "localhost" in html, "the plan should dial the request host"
+    assert "-p 22022" in html, "the typed port must not be replaced"
+
+
+# ── the rendezvous port: blank by default, pinned only when typed (#378) ─────
+
+
+def _port_field(html):
+    found = re.search(r'<input[^>]*name="rendezvous_port"[^>]*>', html)
+    assert found
+    return found.group(0)
+
+
+def _primary_option(html):
+    found = re.search(r'<option value="__lotek_host__".*?</option>', html, re.S)
+    assert found
+    return found.group(0)
+
+
+@pytest.fixture
+def relay(monkeypatch):
+    """The host offers a relay container. Returns the answer `acquire` gives; a test may change it."""
+    answer = {"got": {"handle_id": "h", "host": "relay.example", "port": 31047,
+                      "ssh_user": "pcore", "ssh_private_key": "fake-relay-key"}}
+    monkeypatch.setattr(BP, "exclusive_container_acquire", lambda: lambda name, **kw: answer["got"])
+    return answer
+
+
+def test_with_a_relay_the_form_says_random_and_shows_no_port(client, relay):
+    html = client.get("/sshim/mint").get_data(as_text=True)
+    assert 'value=""' in _port_field(html)
+    assert "blank = random per pivot" in _port_field(html)
+    assert "localhost · random port" in _primary_option(html)
+    assert ":22" not in _primary_option(html)
+    assert "A typed <b>Port</b> does not change it" in html
+    assert BANNER not in html
+
+
+def test_with_a_relay_a_typed_port_is_not_the_one_dialled(client, relay):
+    """The container's port is core's. So the page must not claim the typed one, nor warn about it."""
+    html = _mint_form(client, port=22).get_data(as_text=True)
+    assert "-p 31047" in html and "-p 22 " not in html
+    assert BANNER not in html
+
+
+def test_without_a_relay_the_form_asks_for_the_port_and_never_says_random(client):
+    html = client.get("/sshim/mint").get_data(as_text=True)
+    assert 'value=""' in _port_field(html)
+    assert "random" not in _port_field(html)
+    assert "enter its SSH port" in _primary_option(html)
+    assert ":22" not in _primary_option(html)
+
+
+@pytest.mark.parametrize("profile_id", ["", BP.PRIMARY_PROFILE_ID])
+def test_a_blank_port_rides_the_relay_port_without_a_banner(client, relay, profile_id):
+    resp = _mint_form(client, port="", profile_id=profile_id)
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 201
+    assert "-p 31047" in html
+    assert BANNER not in html
+
+
+@pytest.mark.parametrize("hook", ["absent", "returns None"])
+@pytest.mark.parametrize("profile_id", ["", BP.PRIMARY_PROFILE_ID])
+def test_a_blank_port_without_a_container_is_refused(client, request, hook, profile_id):
+    if hook == "returns None":
+        request.getfixturevalue("relay")["got"] = None
+    resp = _mint_form(client, port="", profile_id=profile_id)
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 400
+    assert "Rendezvous port is required" in html
+    assert BANNER not in html
+    assert "/kill" not in client.get("/sshim/").get_data(as_text=True).replace("bulk-kill", "")
+
+
+def test_a_rejected_mint_keeps_the_typed_port_host_and_profile_choice(client):
+    """The page script re-applies a profile on load. After a rejection that would swap in another host."""
+    html = _mint_form(client, port=22, profile_id="", rendezvous_user="bad user").get_data(as_text=True)
+    assert 'value="22"' in _port_field(html)
+    assert 'name="rendezvous_host" value="vps.example"' in html
+    assert BANNER in html, "an explicit 22 is a pin"
+    assert "selected" not in _primary_option(html)
+    assert re.search(r'<option value="" selected', html)
+    assert not re.search(r"^\s*applyProfile\(\);", html, re.M)
+    assert re.search(r"^\s*applyProfile\(\);", client.get("/sshim/mint").get_data(as_text=True), re.M)
+
+
+@pytest.mark.parametrize("typed,dialled", [("", 2200), ("2201", 2201)])
+def test_an_admin_port_is_used_until_another_is_typed(client, monkeypatch, typed, dialled):
+    monkeypatch.setattr(BP, "default_relay_host", lambda: "relay.example:2200")
+    page = client.get("/sshim/mint").get_data(as_text=True)
+    assert 'value="2200"' in _port_field(page)
+    assert "relay.example:2200" in _primary_option(page)
+    html = _mint_form(client, port=typed, profile_id=BP.PRIMARY_PROFILE_ID).get_data(as_text=True)
+    assert f"-p {dialled}" in html
+
+
+def _reject_primary_mint(client, monkeypatch, *, reason, port):
+    """Reject a mint on the primary profile, because the container fails or because of a bad user."""
+    if reason == "no container":
+        def acquire(name, **kw):
+            raise RuntimeError("no free port")
+        monkeypatch.setattr(BP, "exclusive_container_acquire", lambda: acquire)
+    user = "bad user" if reason == "bad user" else ""
+    resp = _mint_form(client, port=port, profile_id=BP.PRIMARY_PROFILE_ID, rendezvous_user=user)
+    assert resp.status_code == 400
+    return resp.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("reason", ["no container", "bad user"])
+@pytest.mark.parametrize("admin_port", [22, 443, 2200])
+def test_a_rejected_mint_with_a_relay_hides_the_admin_port(client, relay, monkeypatch, reason, admin_port):
+    """Nobody typed that port and the container would not use it, so it is neither shown nor a risk."""
+    monkeypatch.setattr(BP, "default_relay_host", lambda: f"relay.example:{admin_port}")
+    html = _reject_primary_mint(client, monkeypatch, reason=reason, port="")
+    assert 'value=""' in _port_field(html)
+    assert 'name="rendezvous_host" value="relay.example"' in html
+    assert BANNER not in html
+
+
+@pytest.mark.parametrize("reason", ["no container", "bad user"])
+def test_a_rejected_mint_with_a_relay_keeps_a_typed_port(client, relay, monkeypatch, reason):
+    monkeypatch.setattr(BP, "default_relay_host", lambda: "relay.example:2200")
+    html = _reject_primary_mint(client, monkeypatch, reason=reason, port=22)
+    assert 'value="22"' in _port_field(html)
+    assert BANNER in html
+
+
+def test_a_rejected_mint_without_a_relay_shows_the_admin_port_it_would_dial(client, monkeypatch):
+    monkeypatch.setattr(BP, "default_relay_host", lambda: "relay.example:22")
+    html = _reject_primary_mint(client, monkeypatch, reason="bad user", port="")
+    assert 'value="22"' in _port_field(html)
+    assert BANNER in html
+
+
+def test_a_profile_saved_without_a_port_stays_without_one(client):
+    page = client.get("/sshim/profiles").get_data(as_text=True)
+    assert "value=" not in _port_field(page)
+    resp = client.post("/sshim/profiles", data={
+        "name": "floating", "topology": "relay_reverse_socks",
+        "rendezvous_host": "vps.example", "rendezvous_port": "",
+    })
+    assert resp.status_code == 302
+    page = client.get("/sshim/profiles").get_data(as_text=True)
+    assert "vps.example · no fixed port" in page
+    option = re.search(r'data-rhost="vps.example"\s+data-rport="([^"]*)"',
+                       client.get("/sshim/mint").get_data(as_text=True))
+    assert option and option.group(1) == ""
+
+
+def test_a_direct_pivot_shows_no_made_up_rendezvous_port(client):
+    resp = _mint_form(client, host="", port="", topology="direct_socks",
+                      anchor_host="a.example", anchor_port="22022")
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 201
+    assert "—:22" not in html and ":None" not in html
 
 
 # ── kill needs a confirmation ───────────────────────────────────────────────
