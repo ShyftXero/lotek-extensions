@@ -154,3 +154,29 @@ def test_malicious_style_cannot_inject(browser, tmp_path):
     page.wait_for_selector("svg.map g.node", state="attached")
     assert page.evaluate("() => window.__pwned") in (None, False)
     assert page.locator("svg.map img").count() == 0  # no injected element survived
+
+
+def test_dataflow_mode_renders_all_flows_and_preserves_attack_path(server, browser, tmp_path):
+    page = browser.new_page()
+    page.goto(f"{server}/vector/")
+    page.click("table.vec-tbl tbody tr:first-child a")
+    page.wait_for_selector('.ved-preview svg.map g.node', state="attached")
+    page.select_option('[data-bind="meta.diagramType"]', "dataflow")
+    page.wait_for_selector('svg[aria-label="Data flow topology"]', state="attached")
+    page.wait_for_selector('.ved-preview svg.map path.edge', state="attached")
+    assert page.locator('.ved-preview [data-next]').is_hidden()
+    with page.expect_download() as download:
+        page.click('#ved-export-html')
+    path = tmp_path / "dataflow.html"
+    download.value.save_as(path)
+    exported = browser.new_page()
+    exported.goto(path.as_uri())
+    exported.wait_for_selector('svg[aria-label="Data flow topology"] path.edge', state="attached")
+    assert exported.locator('[data-next]').is_hidden()
+    page.select_option('[data-bind="meta.diagramType"]', "")
+    page.wait_for_selector('svg[aria-label="Attack path topology"]', state="attached")
+    assert page.locator('.ved-preview [data-next]').is_visible()
+    page.click('.ved-preview [data-next]')
+    page.wait_for_selector('.ved-preview svg.map path.edge', state="attached")
+    exported.close()
+    page.close()

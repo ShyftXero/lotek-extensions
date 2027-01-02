@@ -156,6 +156,8 @@
   function renderMeta() {
     var rail = (model.meta.railLabels || []).join(", ");
     return [
+      fSelect("Diagram mode", "meta.diagramType", [{ value: "", label: "Attack path" }, { value: "dataflow", label: "Data flow" }]),
+      hint([t("Data flow: zones are pipeline stages, nodes are producers/processors/stores/consumers, and edge labels name the data. All flows display together; phase and attack-state fields are ignored without deleting them.")]),
       fText("Title", "meta.title"),
       inline([fText("Subtitle", "meta.subtitle"), fText("Badge", "meta.badge")]),
       field("Rail labels (comma-separated)", el("input", { type: "text", "data-bind": "meta.railLabels", "data-type": "csv", value: rail })),
@@ -168,7 +170,7 @@
   }
 
   function renderZones() {
-    var out = [hint([t("Trust zones become the left→right columns (ordered). Nodes are placed into a zone + row.")])];
+    var out = [hint([t(model.meta.diagramType === "dataflow" ? "Zones are ordered pipeline stages (source → ingest → process → store → consume). Place each node in a stage + row." : "Trust zones become the left→right columns (ordered). Nodes are placed into a zone + row.")])];
     model.zones.forEach(function (z, i) {
       out.push(el("div", { "class": "ved-card", open: true }, [el("div", { "class": "ved-card-body" }, [
         inline([fText("id", "zones." + i + ".id"), fText("Title", "zones." + i + ".title")]),
@@ -193,7 +195,7 @@
   }
 
   function renderNodes() {
-    var out = [hint([t("Hosts/assets. A node's "), el("b", { text: "state timeline" }), t(" drives how it lights up per phase.")])];
+    var out = [hint([t(model.meta.diagramType === "dataflow" ? "Producers, processors, stores and consumers. Attack-state fields are retained but ignored in this mode. A node's " : "Hosts/assets. A node's "), el("b", { text: "state timeline" }), t(" drives how it lights up per phase.")])];
     model.nodes.forEach(function (n, i) {
       var zTitle = (model.zones.filter(function (z) { return z.id === n.zone; })[0] || {}).title || n.zone || "?";
       out.push(card(str(n.label || n.id), str(zTitle) + " · " + str(n.ip || ""), [
@@ -237,7 +239,7 @@
   }
 
   function renderEdges() {
-    var out = [hint([t("Attacker actions between nodes. "), el("b", { text: "Route" }),
+    var out = [hint([t(model.meta.diagramType === "dataflow" ? "Data flows between nodes. Label each flow with its data asset (events, records, feature vectors). Kind and phase are ignored; all flows use the cyan data style. " : "Attacker actions between nodes. "), el("b", { text: "Route" }),
       t(": flow (side curve), arcTop/arcBot (over/under), intra (same column).")])];
     var nOpts = nodeOptions();
     model.edges.forEach(function (e, i) {
@@ -383,7 +385,7 @@
     else if (a === "add-node-state") { model.nodes[i].states = model.nodes[i].states || []; model.nodes[i].states.push({ at: 1, state: "", label: "" }); }
     else if (a === "del-node-state") model.nodes[i].states.splice(j, 1);
     else if (a === "toggle-reip") { if (model.nodes[i].reIp) delete model.nodes[i].reIp; else model.nodes[i].reIp = { at: 1, ip: "", domain: "" }; }
-    else if (a === "add-edge") { var n0 = (model.nodes[0] || {}).id || "", n1 = (model.nodes[1] || model.nodes[0] || {}).id || ""; model.edges.push({ id: uid("edge"), from: n0, to: n1, kind: "attack", at: 1, route: "flow", label: "" }); }
+    else if (a === "add-edge") { var n0 = (model.nodes[0] || {}).id || "", n1 = (model.nodes[1] || model.nodes[0] || {}).id || ""; model.edges.push({ id: uid("edge"), from: n0, to: n1, kind: model.meta.diagramType === "dataflow" ? "data" : "attack", at: model.meta.diagramType === "dataflow" ? 0 : 1, route: "flow", label: "" }); }
     else if (a === "del-edge") model.edges.splice(i, 1);
     else if (a === "add-phase") { var maxN = model.phases.reduce(function (m, p) { return Math.max(m, p.n || 0); }, 0); model.phases.push({ n: maxN + 1, title: "New phase", tactics: [], mitre: "", desc: "", targets: [], watch: "" }); }
     else if (a === "del-phase") model.phases.splice(i, 1);

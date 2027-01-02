@@ -48,6 +48,7 @@
 
   var DEFAULT_STYLE = {
     edgeKinds: {
+      data:     { accent: "cyan",   width: 1.8, dash: null,     flow: true },
       attack:   { accent: "red",    width: 2,   dash: null,     flow: false },
       transfer: { accent: "red",    width: 1.6, dash: [5, 4],   flow: false, opacity: 0.9 },
       c2:       { accent: "orange", width: 1.8, dash: null,     flow: true },
@@ -174,6 +175,7 @@
   function svg(tag, attrs, kids) { return build(document.createElementNS(NS, tag), attrs, kids); }
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
   function fill(node, kids) { clear(node); return append(node, kids); }
+  function isDataflowModel(model) { return !!(model && model.meta && model.meta.diagramType === "dataflow"); }
   function isTourModel(model) { return !!(model && model.meta && model.meta.mode === "tour"); }
 
   function computeMax(model) {
@@ -549,10 +551,10 @@
       g._model = model;
       root.classList.toggle("vap-tour", tour);
       applyView(g.viewBox);
-      el.map.setAttribute("aria-label", tour ? "Walkthrough map" : "Attack path topology");
+      el.map.setAttribute("aria-label", isDataflowModel(model) ? "Data flow topology" : (tour ? "Walkthrough map" : "Attack path topology"));
       el.map.style.minWidth = Math.min(1288, g.width) + "px";
       fill(el.map, [defsSvg()].concat(bandsSvg(g), edgesSvg(model, g, p, style), nodesSvg(model, g, p, style, focusSet())));
-      fill(el.legend, tour ? tourLegendSvg(model, style) : legendSvg());
+      fill(el.legend, isDataflowModel(model) ? [] : (tour ? tourLegendSvg(model, style) : legendSvg()));
     }
 
     // Per-step image + links, built as DOM nodes (textContent / setAttribute) — never markup — and only
@@ -619,7 +621,7 @@
       var ph = pm[p];
       var meta = model.meta || {};
       var tour = isTourModel(model), word = tour ? "Step" : "Phase";
-      var fallbackTitle = tour ? "Walkthrough" : "Attack path";
+      var fallbackTitle = isDataflowModel(model) ? "Data flow" : (tour ? "Walkthrough" : "Attack path");
       if (tour) el.brand.textContent = meta.title || fallbackTitle;  // no ◤ brand glyph in a tour
       else fill(el.brand, [h("b", { text: "◤" }), txt(" " + str(meta.title || fallbackTitle))]);
       el.sub.textContent = meta.subtitle || "";
@@ -629,7 +631,7 @@
       if (p === 0 || (ph && ph.intro)) {
         var intro = meta.intro || {};
         fill(el.brief, [
-          h("div", { "class": "eyebrow", text: intro.eyebrow || (tour ? "Guided tour" : "Walkthrough") }),
+          h("div", { "class": "eyebrow", text: intro.eyebrow || (isDataflowModel(model) ? "Data flow" : (tour ? "Guided tour" : "Walkthrough")) }),
           h("div", { "class": "ph-title", text: meta.title || fallbackTitle }),
           intro.objective ? h("p", { "class": "intro-obj", text: intro.objective }) : null,
           intro.readingNotes ? blk("Reading the map", [h("p", { "class": "watch", text: intro.readingNotes })]) : null,
@@ -794,6 +796,19 @@
 
     function setModel(m) {
       state.model = m || {};
+      // Render-only projection: switching back restores every authored attack-path field.
+      if (isDataflowModel(state.model)) {
+        state.model = JSON.parse(JSON.stringify(state.model));
+        delete state.model.meta.mode;
+        state.model.phases = [{ n: 0, intro: true }];
+        state.model.edges.forEach(function (e) { e.at = 0; e.kind = "data"; });
+        state.model.nodes.forEach(function (n) {
+          n.states = []; delete n.role; delete n.reIp; delete n.activateAt; n.context = false;
+        });
+      }
+      [el.prev, el.next, el.play, el.reset, el.rail, el.railLabels].forEach(function (control) {
+        control.style.display = isDataflowModel(state.model) ? "none" : "";
+      });
       state.style = mergeStyle(state.model.style);
       state.g = geometry(state.model);
       state.MAX = computeMax(state.model);
