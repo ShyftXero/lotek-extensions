@@ -178,6 +178,14 @@ def verdicts_for_cves():
     return host_hook("verdicts_for_cves")
 
 
+def cve_details_for():
+    """The host's CVE-DETAIL hook: ``(cves: list[str]) -> (details, health)``, or None when this host has
+    none. ``details`` holds ``{CVE: {description, remediation, references, fixed_versions, cvss_score,
+    source, retrieved_at}}`` for the CVEs a source answered, and ``health`` names how each source did.
+    See ``app.host_contract.make_cve_details_for``."""
+    return host_hook("cve_details_for")
+
+
 def mark_job_promoted(job_id, actor_obj, *, extension: str, ref_id: int) -> bool:
     hook = host_hook("mark_job_promoted")
     if hook is None:

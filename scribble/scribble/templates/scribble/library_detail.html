@@ -45,6 +45,10 @@
     </label>
     <label>CVSS vector<br/><input type="text" name="cvss_vector" value="{{ template.cvss_vector or '' }}" /></label>
     <label>References (one per line)<br/><textarea name="references" rows="3">{{ references_text }}</textarea></label>
+    <label>CVE ids (comma-separated)<br/>
+      <input type="text" name="cve_ids" value="{{ (template.cve_ids or []) | join(', ') }}" placeholder="CVE-2024-3094" />
+      <span>A scan finding with one of these CVEs gets this template, ahead of the vuln-map.</span>
+    </label>
     <label>Tags (comma-separated)<br/>
       <input type="text" name="tags" list="fr-lib-tag-options" value="{{ tags_csv }}" />
       <datalist id="fr-lib-tag-options">
@@ -109,7 +113,7 @@
 <script>
 (function () {
   var API = "{{ scribble_api_prefix | default('/scribble/api') }}";
-  var TEMPLATE_ID = {{ template.id }};
+  var TEMPLATE_ID = {{ template.id | string | tojson }};
   var SAVE_DEBOUNCE_MS = 800;
 
   // ---------------------------------------------------------------- metadata form
@@ -126,6 +130,7 @@
       cvss_score: fd.get("cvss_score") || null,
       cvss_vector: fd.get("cvss_vector"),
       references: (fd.get("references") || "").split("\n"),
+      cve_ids: (fd.get("cve_ids") || "").split(","),
       tags: (fd.get("tags") || "").split(","),
       active: fd.get("active") === "on",
     };
