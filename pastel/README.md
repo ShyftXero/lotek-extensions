@@ -1,7 +1,7 @@
 # pastel
 
 Markdown pastes for lotek, behind unguessable GUID URLs — with optional per-paste **expiry**,
-**read-count limit**, and **password** (HTTP Basic auth). A paste is created in the browser editor or
+**read-count limit**, and **password** (HTTP Basic auth or the `X-Paste-Password` header). A paste is created in the browser editor or
 posted by a runner through the PAT machine API; readers open it by its GUID. The three access controls
 compose, and every gate fails closed.
 
@@ -28,7 +28,8 @@ compose, and every gate fails closed.
   The owner's own authed preview never counts.
 - **Password** — stored as a werkzeug hash, constant-time verified; the GUID URL challenges with
   `WWW-Authenticate: Basic`. A wrong password never consumes a read. Applies to the rendered view and
-  `/raw`. A runner can set a password at create time; a machine reader supplies it as HTTP Basic.
+  `/raw`. A runner can set a password at create time. A machine reader supplies it in the
+  `X-Paste-Password` header, which works beside an `Authorization: Bearer` header, or as HTTP Basic.
 
 A retirement (expiry, read-limit, or an explicit delete) is audited with its cause and never its content.
 

@@ -203,6 +203,55 @@ def test_wrong_password_does_not_consume_a_read(client, session_factory):
     assert client.get(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 404  # now spent
 
 
+# The X-Paste-Password header: the same gate, for a client whose Authorization header is taken.
+
+
+@pytest.mark.parametrize("url", [PW_URL, RAW_URL])
+def test_password_header_serves_beside_a_bearer_token(client, session_factory, url):
+    guid = _mk(session_factory, password="s3cret")
+    bearer = {"Authorization": "Bearer some-token"}
+    assert client.get(url.format(guid=guid), headers=bearer).status_code == 401
+    resp = client.get(url.format(guid=guid), headers={**bearer, "X-Paste-Password": "s3cret"})
+    assert resp.status_code == 200
+
+
+def test_wrong_password_header_is_401_and_does_not_consume_a_read(client, session_factory):
+    guid = _mk(session_factory, password="s3cret", max_reads=1)
+    url = RAW_URL.format(guid=guid)
+    assert client.get(url, headers={"X-Paste-Password": "wrong"}).status_code == 401
+    assert _row(session_factory, guid).read_count == 0
+    assert client.get(url, headers={"X-Paste-Password": "s3cret"}).status_code == 200
+    assert client.get(url, headers={"X-Paste-Password": "s3cret"}).status_code == 404  # cap still holds
+
+
+def test_password_header_wins_over_basic_and_empty_header_falls_back(client, session_factory):
+    guid = _mk(session_factory, password="s3cret")
+    url = RAW_URL.format(guid=guid)
+    assert client.get(url, headers={**_basic("nope"), "X-Paste-Password": "s3cret"}).status_code == 200
+    assert client.get(url, headers={**_basic("s3cret"), "X-Paste-Password": "nope"}).status_code == 401
+    assert client.get(url, headers={**_basic("s3cret"), "X-Paste-Password": ""}).status_code == 200
+    assert client.get(url, headers={"X-Paste-Password": ""}).status_code == 401
+
+
+def test_password_header_accepts_utf8(client, session_factory):
+    """A client sends UTF-8 bytes; WSGI hands them over as latin-1. Basic already accepts this password."""
+    guid = _mk(session_factory, password="pässwörd")
+    url = RAW_URL.format(guid=guid)
+    on_the_wire = "pässwörd".encode().decode("latin-1")
+    assert client.get(url, headers={"X-Paste-Password": on_the_wire}).status_code == 200
+    # Bytes that are not valid UTF-8 are a wrong password, not a 500.
+    assert client.get(url, headers={"X-Paste-Password": "p\xe4ss"}).status_code == 401
+
+
+@pytest.mark.parametrize("url", [PW_URL, RAW_URL])
+def test_password_header_response_is_not_cacheable(client, session_factory, url):
+    """A shared cache knows Authorization is private, but not this header."""
+    guid = _mk(session_factory, password="s3cret")
+    resp = client.get(url.format(guid=guid), headers={"X-Paste-Password": "s3cret"})
+    assert resp.status_code == 200
+    assert "no-store" in resp.headers["Cache-Control"]
+
+
 def test_password_hash_is_not_plaintext(session_factory):
     guid = _mk(session_factory, password="s3cret")
     row = _row(session_factory, guid)

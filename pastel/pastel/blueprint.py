@@ -63,6 +63,9 @@ from pastel.service import (
 
 _log = logging.getLogger(__name__)
 
+# Carries a paste password for a client whose Authorization header is already taken by a Bearer token.
+PASSWORD_HEADER = "X-Paste-Password"
+
 bp = Blueprint("pastel", __name__, template_folder="templates")
 
 
@@ -277,6 +280,17 @@ def bulk_delete():
 # --------------------------------------------------------------------------- public surface (GUID)
 
 
+@bp.after_request
+def _no_store_for_password_header(resp: Response) -> Response:
+    """Keep a response unlocked by ``X-Paste-Password`` out of shared caches.
+
+    HTTP caches treat a request with ``Authorization`` as private by default. They do not know this header.
+    """
+    if request.headers.get(PASSWORD_HEADER):
+        resp.headers.setdefault("Cache-Control", "private, no-store")
+    return resp
+
+
 def _challenge() -> Response:
     return Response(
         "password required\n",
@@ -286,7 +300,16 @@ def _challenge() -> Response:
     )
 
 
-def _basic_password() -> str | None:
+def _paste_password() -> str | None:
+    """The paste password this request carries: ``X-Paste-Password``, else HTTP Basic.
+
+    A machine client often sends ``Authorization: Bearer`` on every request, and a request has only one
+    ``Authorization`` header, so it cannot also send Basic. The dedicated header wins when both are set.
+    """
+    header = request.headers.get(PASSWORD_HEADER)
+    if header:
+        # WSGI decodes header bytes as latin-1. Clients send UTF-8, the charset the Basic path uses.
+        return header.encode("latin-1", "replace").decode("utf-8", "replace")
     auth = request.authorization
     if auth is not None and (auth.type or "").lower() == "basic":
         return auth.password
@@ -299,7 +322,7 @@ def public_view(guid: str):
     with get_config().session_factory() as db:
         try:
             paste = fetch_for_read(
-                db, guid, password=_basic_password(), host_audit=host_audit(),
+                db, guid, password=_paste_password(), host_audit=host_audit(),
                 blobs=host_blobs(),
             )
         except PasswordRequired:
@@ -331,7 +354,7 @@ def public_raw(guid: str):
     with get_config().session_factory() as db:
         try:
             paste = fetch_for_read(
-                db, guid, password=_basic_password(), host_audit=host_audit(),
+                db, guid, password=_paste_password(), host_audit=host_audit(),
                 blobs=host_blobs(), body_ok=False,
             )
         except PasswordRequired:
@@ -365,7 +388,7 @@ def public_file_upload_post(guid: str):
                 stream=file.stream,
                 display_name=file.filename,
                 claimed_type=file.content_type,
-                password=_basic_password(),
+                password=_paste_password(),
                 host_audit=host_audit(),
             )
         except PasteGone:
@@ -405,7 +428,7 @@ def public_file_upload_put(guid: str):
                 stream=request.stream,
                 display_name=display_name,
                 claimed_type=claimed_type,
-                password=_basic_password(),
+                password=_paste_password(),
                 host_audit=host_audit(),
             )
         except PasteGone:
@@ -441,7 +464,7 @@ def public_file_download(guid: str, file_id: uuid.UUID):
     with get_config().session_factory() as db:
         try:
             paste = fetch_for_read(
-                db, guid, password=_basic_password(), host_audit=host_audit(),
+                db, guid, password=_paste_password(), host_audit=host_audit(),
                 body_ok=False,
             )
         except PasswordRequired:

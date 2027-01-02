@@ -48,7 +48,18 @@ never served past the cap. The owner's authed preview (`/pastel/<id>`) never cou
 Stored as a werkzeug hash (salted, constant-time verified). Supplied as HTTP Basic — any username, the
 password in the password field. A wrong or missing password returns 401 and **never consumes a read**
 (the password gate runs before the counting update). Applies to both the rendered view and `/raw`. A
-runner sets it at create time; a machine reader supplies it as Basic auth on the GUID URL.
+runner sets it at create time.
+
+A machine reader can send the password in the `X-Paste-Password` header instead. Use it when the client
+already sends `Authorization: Bearer`, because a request carries only one `Authorization` header:
+
+```sh
+curl -H "X-Paste-Password: s3cret" https://lotek.example/pastel/p/<guid>/raw
+```
+
+Every GUID route that accepts Basic accepts this header. The header wins when both are present. A
+response to a request with this header is marked `Cache-Control: no-store`. Put the password in a header,
+never in the URL.
 
 ## Audit
 
