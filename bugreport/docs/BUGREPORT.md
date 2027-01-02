@@ -1,12 +1,13 @@
 # Bug reports
 
-A text box for anything that looks wrong. Reports are **captured here** — they are not filed into
+A place to report anything that looks wrong. Reports are **captured here** — they are not filed into
 GitHub, Jira or a ticket queue, and nothing leaves this instance.
 
 ## Filing one
 
-Open **Bug reports** in the sidebar, write a one-line title and as much detail as you like, and submit.
-That is the whole flow — there are no attachments, severities, labels or assignees to fill in.
+Open **Bug reports** in the sidebar, enter a title and a description, and submit. To attach a file or
+paste an inline image, edit the saved report — attachments belong to a report that already exists.
+Attachments are private unless you explicitly share them (see [Attaching files](#attaching-files)).
 
 Agents file the same way over the API:
 
@@ -39,8 +40,8 @@ only respond to it.
 
 ## Limits
 
-Text only: a 200-character title and a 20,000-character body, and nothing else — no files, no images,
-no links that get fetched. Lists show the newest 500 reports.
+Titles are limited to 200 characters and stored bodies to 20,000 characters. Lists show the newest
+500 reports. For file limits, see [Attaching files](#attaching-files).
 
 ## Read-only accounts
 
@@ -127,6 +128,11 @@ is ever allowed to execute there:
   `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
   `Referrer-Policy: no-referrer` (so a share token never leaks in a `Referer`) and `Cache-Control:
   no-store`.
+- An image in a report body loads only from that report's own files. Any other image address in the
+  body, including a path on lotek itself, shows as `[image]` text and is never fetched. Without this
+  rule, a reporter could make an admin's browser send a request to any page of lotek.
+- A report body that lotek cannot render shows as `This body cannot be shown.` The rest of the list
+  still loads, and the log names the report.
 - The uploaded filename is used only for the download name. The stored object key comes from the row's
   own UUID, so a filename containing path separators has nowhere to go.
 

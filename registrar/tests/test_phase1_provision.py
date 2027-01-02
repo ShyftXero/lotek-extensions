@@ -552,8 +552,8 @@ def test_ssh_page_404s_for_a_server_outside_the_principal_scope(client, session_
     visible = uuid.uuid4()
     hidden = uuid.uuid4()
     with session_factory() as db:
-        mine = Server(kind=ServerKind.transient, name="mine", engagement_id=visible, ip="203.0.113.10")
-        other = Server(kind=ServerKind.transient, name="other", engagement_id=hidden, ip="203.0.113.11")
+        mine = Server(kind=ServerKind.transient, name="mine", engagement_ids=[visible], ip="203.0.113.10")
+        other = Server(kind=ServerKind.transient, name="other", engagement_ids=[hidden], ip="203.0.113.11")
         db.add_all([mine, other])
         db.commit()
         mine_id, other_id = mine.id, other.id

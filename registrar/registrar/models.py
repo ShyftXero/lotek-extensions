@@ -1,8 +1,9 @@
 """Registrar data model — offensive infrastructure inventory, v2-native.
 
 Every surrogate PK is a UUIDv7 (``UuidPk``). ``engagement_id`` is a **UUID soft reference** to a core
-``Engagement`` (no cross-schema FK; Registrar may run standalone). No authorization data lives here —
-tenancy is core's; ``engagement_id`` merely records which engagement a piece of infra belongs to.
+``Engagement`` (no cross-schema FK; Registrar may run standalone). No authorization data lives here:
+tenancy is core's. A server or a domain belongs to any number of engagements, one link row for each
+(``ServerEngagement`` / ``DomainEngagement``). No link means org-level inventory.
 
 **Attribution is denormalised on purpose** (provider/ref/ip/timestamps live on the row) so a record
 outlives the provider it came from — mirrors the object-store attribution rule.
@@ -15,10 +16,11 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, Text, Uuid
+from sqlalchemy import DateTime, Enum, ForeignKey, String, Text, UniqueConstraint, Uuid
+from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from registrar.db import Base, TimestampMixin, UuidPk
+from registrar.db import Base, TimestampMixin, UuidPk, utcnow
 from registrar.enums import ServerKind, ServerState
 
 
@@ -35,27 +37,80 @@ class Server(Base, UuidPk, TimestampMixin):
     provider_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)  # e.g. DO droplet id
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     role: Mapped[str | None] = mapped_column(String(120), nullable=True)  # e.g. "redirector", "c2"
+    # The engagement tag (``eng-<id>``) the node was CREATED with. A provider firewall attaches by tag, so
+    # a node without one is never covered, whatever its engagement_id says.
+    firewall_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Soft ref to core (transient servers are engagement-bound; static ones float -> null).
-    engagement_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     destroyed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # Oldest link first. Transient servers are engagement-bound; static ones have no link.
+    engagement_links: Mapped[list[ServerEngagement]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin", order_by="ServerEngagement.id"
+    )
+    engagement_ids: AssociationProxy[list[uuid.UUID]] = association_proxy(
+        "engagement_links", "engagement_id", creator=lambda eid: ServerEngagement(engagement_id=eid)
+    )
+
+    def _bind_to(self, engagement_id: uuid.UUID | None) -> None:
+        self.engagement_ids = [] if engagement_id is None else [engagement_id]
+
+    # Write-only: a host may still construct ``Server(engagement_id=...)``. There is no getter on
+    # purpose, because one id cannot answer "who uses this server". Read ``engagement_ids``.
+    engagement_id = property(fset=_bind_to)
+
+
+class ServerEngagement(Base, UuidPk):
+    """One engagement a server is used for. ``engagement_id`` is a soft ref to core (no FK)."""
+
+    __tablename__ = "registrar_server_engagements"
+    __table_args__ = (
+        UniqueConstraint("server_id", "engagement_id", name="uq_registrar_server_engagement"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("registrar_servers.id", ondelete="CASCADE"))
+    engagement_id: Mapped[uuid.UUID] = mapped_column(Uuid, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Domain(Base, UuidPk, TimestampMixin):
-    """A domain in inventory, optionally checked out to an engagement."""
+    """A domain in inventory, checked out to any number of engagements (none = available)."""
 
     __tablename__ = "registrar_domains"
 
     name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     provider: Mapped[str] = mapped_column(String(64), default="null")  # registrar backend
     registered: Mapped[bool] = mapped_column(default=False)
-    # Checkout: which engagement currently holds this domain (soft ref; null = available).
-    checked_out_to: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     records: Mapped[list[DnsRecord]] = relationship(
         back_populates="domain", cascade="all, delete-orphan"
     )
+    engagement_links: Mapped[list[DomainEngagement]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin", order_by="DomainEngagement.id"
+    )
+    engagement_ids: AssociationProxy[list[uuid.UUID]] = association_proxy(
+        "engagement_links", "engagement_id", creator=lambda eid: DomainEngagement(engagement_id=eid)
+    )
+
+    def _check_out_to(self, engagement_id: uuid.UUID | None) -> None:
+        self.engagement_ids = [] if engagement_id is None else [engagement_id]
+
+    # Write-only: a host may still construct ``Domain(checked_out_to=...)``. There is no getter on
+    # purpose, because one id cannot answer "who holds this domain". Read ``engagement_ids``.
+    checked_out_to = property(fset=_check_out_to)
+
+
+class DomainEngagement(Base, UuidPk):
+    """One engagement a domain is checked out to. ``engagement_id`` is a soft ref to core (no FK)."""
+
+    __tablename__ = "registrar_domain_engagements"
+    __table_args__ = (
+        UniqueConstraint("domain_id", "engagement_id", name="uq_registrar_domain_engagement"),
+    )
+
+    domain_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("registrar_domains.id", ondelete="CASCADE"))
+    engagement_id: Mapped[uuid.UUID] = mapped_column(Uuid, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class DnsRecord(Base, UuidPk, TimestampMixin):

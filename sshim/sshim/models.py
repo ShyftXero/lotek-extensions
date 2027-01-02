@@ -21,8 +21,10 @@ and to nobody else, on any surface.**
   dir. This column deliberately REVERSES the old "the password is shown once and never stored" rule:
   the borrowed-box re-fetch case needs the credential back, so an owner/admin re-opening the session
   sees it again. It is **never plaintext in the row** — if the key is missing/corrupt the surfaces
-  refuse the secret (``service.reveal_password`` returns ``None``) and say so; they never print garbage.
+  refuse the secret (``service.reveal_secret`` returns ``None``) and say so; they never print garbage.
   The password is still never on any command, so commands regenerate byte-identically.
+* ``ssh_private_key``: the one-use key of a core-hosted relay, CIPHERTEXT by the same rule. Exactly one of
+  the two is set: a relay accepts no password, and every other rendezvous gets no key.
 
 ``status`` records only the explicit operator action — ``active`` or ``killed``. **``expired`` is
 DERIVED** from ``expires_at`` by ``plan.effective_status`` and is never stored: a stored expiry flag
@@ -37,7 +39,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sshim.db import Base, TimestampMixin, UuidPk
@@ -106,6 +108,8 @@ class Session(Base, UuidPk, TimestampMixin):
     # column is nullable because `db.create_all` adds columns additively to a pre-identity table.
     ssh_user: Mapped[str | None] = mapped_column(String(MAX_USER), nullable=True)
     ssh_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # CIPHERTEXT too. Text, because a sealed Ed25519 key is over 600 characters. NULL = a password pivot.
+    ssh_private_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     # OPT-IN kill date, an ADDITIONAL bound on top of the TTL (never a replacement). NULL = none.
     # A reached kill_at is the terminal `killed` status in plan.effective_status.
     kill_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

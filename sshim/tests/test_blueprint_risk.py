@@ -181,7 +181,7 @@ def _primary_option(html):
 def relay(monkeypatch):
     """The host offers a relay container. Returns the answer `acquire` gives; a test may change it."""
     answer = {"got": {"handle_id": "h", "host": "relay.example", "port": 31047,
-                      "ssh_user": "pcore", "ssh_password": "core-secret"}}
+                      "ssh_user": "pcore", "ssh_private_key": "fake-relay-key"}}
     monkeypatch.setattr(BP, "exclusive_container_acquire", lambda: lambda name, **kw: answer["got"])
     return answer
 
@@ -192,6 +192,14 @@ def test_with_a_relay_the_form_says_random_and_shows_no_port(client, relay):
     assert "blank = random per pivot" in _port_field(html)
     assert "localhost · random port" in _primary_option(html)
     assert ":22" not in _primary_option(html)
+    assert "A typed <b>Port</b> does not change it" in html
+    assert BANNER not in html
+
+
+def test_with_a_relay_a_typed_port_is_not_the_one_dialled(client, relay):
+    """The container's port is core's. So the page must not claim the typed one, nor warn about it."""
+    html = _mint_form(client, port=22).get_data(as_text=True)
+    assert "-p 31047" in html and "-p 22 " not in html
     assert BANNER not in html
 
 

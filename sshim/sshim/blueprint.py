@@ -4,9 +4,10 @@ Every route resolves authorization + liveness through ``sshim.service`` / ``sshi
 functions the PAT machine API uses, so the rules cannot drift between the two surfaces. A session/profile
 the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle).
 
-The pivot's SSH identity (user + password) is shown on the mint RESPONSE page, and again on the session
-DETAIL page for its owner/admin — the password is stored sealed (``sshim.secretbox``) precisely so the
-borrowed-box re-fetch works. Neither page puts it in a cookie, and a killed session refuses it.
+The pivot's SSH identity (user + password, or a relay's private key) is shown on the mint RESPONSE
+page, and again on the session DETAIL page for its owner/admin: the secret is stored sealed
+(``sshim.secretbox``) precisely so the borrowed-box re-fetch works. Neither page puts it in a cookie,
+and a killed session refuses it.
 
 There is no core reaper in Phase 1, so :func:`_sweep_hook` runs a throttled ``before_request`` sweep
 (``service.SWEEP_INTERVAL_SECONDS``) that notices sshim's own expiries on any page load.
@@ -361,7 +362,7 @@ def mint():
             # Phase 2: when the host provides exclusive_container_acquire, request a core-hosted single-use
             # relay here instead of emitting a command to an operator's own box (lotek#1747; the accessor
             # is deps.exclusive_container_acquire, and Phase 1 deliberately never calls it).
-            row, _ssh_password = mint_session(
+            row, _secret = mint_session(
                 db, prof,
                 owner_id=current_actor_id(), standalone=is_standalone(),
                 ttl_minutes=_int(form.get("ttl_minutes"), DEFAULT_TTL_MINUTES),
@@ -388,7 +389,7 @@ def mint():
 def session_detail(session_id: uuid.UUID):
     """Re-fetch surface: regenerate BOTH legs' full plan, plus this pivot's own identity.
 
-    The password is unsealed for the owner/admin here (``service.plan_for`` -> ``reveal_password``), which
+    The secret is unsealed for the owner/admin here (``service.plan_for``), which
     is the whole reason the row stores it sealed; a killed session renders its death instead."""
     with get_config().session_factory() as db:
         row = _load_session_or_404(db, session_id)

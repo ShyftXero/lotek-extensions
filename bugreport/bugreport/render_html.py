@@ -8,9 +8,10 @@ consumer needs it, per the kit's admission rule).
 
 This module renders that JSON back to HTML for the read view. It is a sanitizer **by construction**:
 it builds the markup from the trusted document, HTML-escaping every text and attribute value and
-emitting only a fixed allowlist of tags. So a hostile body cannot inject script or markup, an inline
-image can only resolve to one of THIS report's own artifacts (never an arbitrary external URL), and a
-link is dropped unless its scheme is http/https/mailto. Recursion is depth-bounded so a maliciously
+emitting only a fixed allowlist of tags. So a hostile body cannot inject script or markup, an image
+can only resolve to one of THIS report's own artifacts (never a URL the body names, same-origin or
+external, because the viewer's browser would GET it with the viewer's session), and a link is dropped
+unless its scheme is http/https/mailto. Recursion is depth-bounded so a maliciously
 nested document cannot exhaust the stack.
 """
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import html
 import json
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -38,6 +40,15 @@ _MAX_DEPTH = 40
 
 def _esc(value: Any) -> str:
     return html.escape("" if value is None else str(value), quote=True)
+
+
+def _artifact_id(value: Any) -> str | None:
+    """The canonical form of an artifact id, or ``None`` when it is not a UUID. The id goes into a URL
+    path, and ``url_for`` does not escape it there: ``../../admin/x`` would leave the artifact route."""
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return None
 
 
 def _render_inline(nodes: list[dict] | None, out: list[str], artifact_url: Callable[[Any], str] | None) -> None:
@@ -64,20 +75,16 @@ def _render_inline(nodes: list[dict] | None, out: list[str], artifact_url: Calla
             out.append(_esc("{{" + str((node.get("attrs") or {}).get("key", "")) + "}}"))
         elif t == "inlineImage":
             attrs = node.get("attrs") or {}
-            aid = attrs.get("artifactId")
+            aid = _artifact_id(attrs.get("artifactId"))
             if aid is not None and artifact_url is not None:
                 out.append(
                     f'<img class="br-inline-image" src="{_esc(artifact_url(aid))}" alt="{_esc(attrs.get("alt", ""))}">'
                 )
         elif t == "image":
-            # A generic image node is rendered only for a SAME-ORIGIN relative src (i.e. one of our own
-            # artifact URLs) — never an arbitrary external URL (tracking pixel / SSRF-adjacent).
-            attrs = node.get("attrs") or {}
-            src = str(attrs.get("src", ""))
-            # A same-origin absolute path only. `//host/x` also starts with "/" but is a
-            # PROTOCOL-RELATIVE url that loads from `host` — external, so it is rejected here.
-            if src.startswith("/") and not src.startswith("//"):
-                out.append(f'<img src="{_esc(src)}" alt="{_esc(attrs.get("alt", ""))}">')
+            # The body chooses this node's `src`, so it is never fetched. The reader sees that an image
+            # was here. Real uploads are `inlineImage` nodes.
+            alt = (node.get("attrs") or {}).get("alt")
+            out.append(_esc(f"[image: {alt}]" if alt else "[image]"))
         # any other inline node type -> dropped (never trusted verbatim)
 
 

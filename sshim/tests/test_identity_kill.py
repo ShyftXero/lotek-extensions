@@ -48,7 +48,7 @@ from sshim.service import (
     parse_kill_at,
     plan_for,
     profile_from_fields,
-    reveal_password,
+    reveal_secret,
     sweep_expired,
 )
 
@@ -156,7 +156,7 @@ def test_the_owner_recovers_the_password_on_refetch(db, key_path):
     # at rest it is CIPHERTEXT, not the cleartext secret
     assert row.ssh_password and row.ssh_password != secret and secret not in row.ssh_password
     # …and the owner gets it back, through the ONE reveal path the detail surfaces use
-    assert reveal_password(row, secret_key_path=key_path) == secret
+    assert reveal_secret(row, secret_key_path=key_path) == secret
     regenerated = plan_for(row, secret_key_path=key_path)
     assert regenerated.session.ssh_user == row.ssh_user
     assert regenerated.session.ssh_password == secret
@@ -164,10 +164,10 @@ def test_the_owner_recovers_the_password_on_refetch(db, key_path):
 
 def test_a_foreign_or_missing_key_fails_closed(tmp_path, key_path, db):
     row, secret = _mint(db, key_path)
-    assert reveal_password(row, secret_key_path=tmp_path / "other" / "k.key") is None
+    assert reveal_secret(row, secret_key_path=tmp_path / "other" / "k.key") is None
     tampered = row.ssh_password[:-4] + "AAAA"
     row.ssh_password = tampered
-    assert reveal_password(row, secret_key_path=key_path) is None
+    assert reveal_secret(row, secret_key_path=key_path) is None
     assert secret not in str(service.plan_to_dict(plan_for(row, secret_key_path=key_path)))
 
 
@@ -292,6 +292,23 @@ def test_the_single_session_detail_reveals_it_to_its_owner(client):
     assert detail["plan"]["ssh_password"] == minted["ssh_password"]
     assert detail["plan"]["secret_available"] is True
     assert detail["plan"]["ssh_user"] == minted["ssh_user"]
+
+
+def test_the_machine_api_returns_a_relay_key_on_mint_and_detail_but_never_in_the_list(client, monkeypatch):
+    from sshim import api_pat
+
+    monkeypatch.setattr(api_pat, "exclusive_container_acquire", lambda: lambda **kw: {
+        "handle_id": "h", "host": "relay.internal", "port": 22022, "ssh_user": "p-core",
+        "ssh_private_key": "fake-relay-key", "ssh_password": "unused-password",
+    })
+    minted = _mint_through_api(client)
+    assert minted["ssh_private_key"] == "fake-relay-key\n" and minted["ssh_password"] is None
+    detail = client.get(f"/sshim/machine/sessions/{minted['session']['id']}").get_json()["plan"]
+    assert detail["ssh_private_key"] == "fake-relay-key\n" and detail["ssh_password"] is None
+    assert detail["secret_available"] is True and detail["key_file"] == "~/.sshim-22022.key"
+    listing = client.get("/sshim/machine/sessions").get_data(as_text=True)
+    assert "fake-relay-key" not in listing and "ssh_private_key" not in listing
+    assert "unused-password" not in str(minted) + str(detail) + listing
 
 
 def test_the_cli_forces_a_reap(tmp_path):

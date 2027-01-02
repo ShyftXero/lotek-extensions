@@ -8,12 +8,13 @@ TENANCY: a machine request has no session, so identity comes from the PAT princi
 and is fed into the SAME ``sshim.service`` functions the browser surface uses — the visibility rule has
 exactly one implementation. A session a token may not see is **404, never 403** (INV-TENANCY-01).
 
-The pivot's password is returned in exactly two places and never in a list:
+The pivot's secret (a password, or a relay's private key) is returned in exactly two places, never in a
+list:
 
 * ``POST /sessions`` (the mint response) — the identity was just generated for this caller;
 * ``GET /sessions/<id>`` (the owner's/admin's re-fetch) — where ``service.plan_for`` unseals it.
 
-``service.session_to_dict`` (what ``GET /sessions`` serialises) has no ``ssh_password`` key at all, so
+``service.session_to_dict`` (what ``GET /sessions`` serialises) has no key for either secret, so
 the wide list surface cannot leak a credential it was never handed.
 """
 
@@ -110,7 +111,7 @@ def get_session(session_id: uuid.UUID):
 @machine_bp.post("/sessions")
 @host.require_scope("write")
 def create_session():
-    """Mint a pivot. Returns this session's OWN generated identity + the sealed-at-rest password."""
+    """Mint a pivot. Returns this session's OWN identity + its secret, which is sealed at rest."""
     actor_id, _is_admin = _principal()
     body = _body()
     with get_config().session_factory() as db:
@@ -126,7 +127,7 @@ def create_session():
                 anchor_user=body.get("anchor_user"),
                 cidr=body.get("cidr", ""),
             )
-            row, secret = mint_session(
+            row, _secret = mint_session(
                 db, prof,
                 owner_id=actor_id, standalone=is_standalone(),
                 ttl_minutes=int(body.get("ttl_minutes", 30) or 30),
@@ -145,14 +146,17 @@ def create_session():
             return jsonify({"error": "forbidden", "detail": str(exc)}), 403
         except (TypeError, ValueError):
             return jsonify({"error": "bad_request", "detail": "invalid request"}), 400
+        plan = plan_to_dict(plan_for(row, secret_key_path=secret_key_path()))
         return jsonify(
             session=session_to_dict(row),
-            plan=plan_to_dict(plan_for(row, secret_key_path=secret_key_path())),
+            plan=plan,
             ssh_user=row.ssh_user,
-            ssh_password=secret,
+            ssh_password=plan["ssh_password"],
+            ssh_private_key=plan["ssh_private_key"],
             secret_note=(
                 "Stored sealed on this instance so its owner can re-fetch it from another box. It is "
-                "never on the command line; paste it at the ssh prompt."
+                "never on the command line: paste a password at the ssh prompt, or save a private key "
+                "as plan.key_file with mode 0600."
             ),
         ), 201
 

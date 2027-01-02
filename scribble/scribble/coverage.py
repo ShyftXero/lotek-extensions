@@ -75,7 +75,7 @@ class CoverageRefused(Exception):
 
     ``engagement_ui._adopt_job_onto_board`` is the one body behind two routes that must answer
     differently: ``adopt_job`` replies to `board.js` with a JSON ``error`` code it branches on, while
-    ``adopt_job_by_core`` is a form POST whose operator reads a sentence. Raising instead of
+    ``adopt_job_by_core`` is a form POST whose operator gets a confirmation page. Raising instead of
     ``abort``-ing keeps the rule in one place and leaves only the wording to each route. Carries the job
     and id so either can rebuild its own body via ``refusal_body``/``refusal_message``.
 
@@ -177,21 +177,24 @@ def refusal_body(job: Any, job_id: str) -> dict[str, Any]:
     }
 
 
-def refusal_message(job: Any, job_id: str) -> str:
-    """The same refusal as prose, for the browser surface's ``abort(409, ...)``.
+def refusal_reason(job: Any) -> str:
+    """Why ``job`` was refused, as a clause. One home for the browser wording of the two verdicts."""
+    if job_assessed(job) is False:
+        return "it produced no tool evidence: every module ran and measured nothing"
+    return "its scan coverage was never measured, so whether anything was tested is unknown"
 
-    The UI has no flash channel (every refusal in ``engagement_ui`` is an ``abort`` with a sentence),
-    so this is what the operator actually reads. It names the modules for the same reason
+
+def refusal_message(job: Any, job_id: str) -> str:
+    """The same refusal as prose, for ``promote_job_ui``'s ``abort(409, ...)``.
+
+    The by-core routes that a core job page posts to render ``coverage_refusal.html`` instead, which
+    offers the override as a button. It names the modules for the same reason
     ``refusal_body`` does: the useful next step is fixing the scan, not overriding the guard.
     """
     modules = unassessed_modules(job)
-    if job_assessed(job) is False:
-        why = "it produced no tool evidence — every module ran and measured nothing"
-    else:
-        why = "its scan coverage was never measured, so whether anything was tested is unknown"
     listed = f" Modules with no evidence: {', '.join(modules)}." if modules else ""
     return (
-        f"Refusing to promote scan job {job_id} into this engagement: {why}.{listed} "
+        f"Refusing to promote scan job {job_id} into this engagement: {refusal_reason(job)}.{listed} "
         "Re-submit with 'acknowledge inconclusive coverage' to promote anyway — the engagement will "
         "record a coverage note naming the unassessed modules."
     )

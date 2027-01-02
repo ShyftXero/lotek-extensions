@@ -330,6 +330,10 @@ returns it, and a Report Board collecting a job's findings belongs to that job's
 Promotion behaviour worth relying on:
 
 - **Explicit and operator-triggered.** There is no automatic post-scan hook. The job Details tab's **Add to report** button (`adopt_job_by_core`) resolves or creates a Report Board and pours the job's findings in one step — nothing floods a Report Board without operator action. A job page surfaces the assigned Report Board's name after a promotion.
+- **Inconclusive coverage needs a confirmation.** When a job's scan coverage was never measured, or no
+  module produced evidence, **Add all findings to report** and **Add selected findings to report** add
+  nothing at first. A page explains why and offers **Add anyway (coverage inconclusive)**. Confirming adds
+  the findings and writes a coverage note, attributed to the operator, into the report.
 - **Idempotent.** Every promoted finding stamps `source_finding_id`, so a re-run skips exactly what it
   already promoted regardless of title collisions across hosts, and re-POSTing a single
   `lotek_finding_id` returns the existing finding with `"deduped": true` instead of a duplicate.
@@ -373,14 +377,17 @@ model in the loop.
 
 ## Deliverables
 
-Three outputs come off one Report Board (`ReportContext` — the single structure both renderers
-consume, so HTML and `.docx` cannot drift apart):
+The live HTML view and the downloadable exports use the same Report Board context (`ReportContext` —
+the single structure both renderers consume, so HTML and `.docx` cannot drift apart):
 
 | Route | Output |
 |---|---|
 | `GET /scribble/engagements/<id>/report` | Live self-contained HTML, assets embedded. |
 | `GET /scribble/engagements/<id>/report/export?format=html` | The same page as a downloaded `<name>-report.html`, artifacts inlined. |
 | `GET /scribble/engagements/<id>/report/export?format=zip` | `<name>-report.zip` — `report.html` beside an `artifacts/` folder it links into. |
+| `GET /scribble/engagements/<id>/report/export?format=pdf` | `<name>-report.pdf`, the DOCX output converted server-side; requires the configured converter (HTTP 503 when unavailable). |
+| `GET /scribble/engagements/<id>/report/export?format=csv` | `<name>-report.csv` — structured export. |
+| `GET /scribble/engagements/<id>/report/export?format=json` | `<name>-report.json` — structured export. |
 | `GET /scribble/engagements/<id>/report.docx` | `<name>-report.docx`, rendered via `docxtpl` from Scribble's own authored `default.docx`, evidence images embedded inline. Editable in Word. |
 
 What enters the report: groups in board order (a synthetic *Ungrouped* bucket last), findings ordered by
@@ -547,10 +554,10 @@ section links are derived from the anchors the blocks actually rendered, so a li
 section is structurally impossible (ext#42) — the toolbar also carries the back-links, leaving the
 masthead as the document's own title block (ext#45).
 
-There is **no server-side PDF renderer**. The HTML is a print-to-PDF deliverable; the `.docx` is the
-editable hand-off — and the cover page, the contents and the summary front matter are **HTML/PDF only**
-(Word owns pagination and has its own TOC field, so docx parity is a separate change against the authored
-`default.docx`).
+Scribble can export a PDF on the server using the configured Gotenberg converter. It converts the DOCX
+output, so it is not the same as printing the HTML view. If PDF conversion is unavailable, the export
+returns HTTP 503; browser print-to-PDF remains available from the HTML view. Choose DOCX when the
+recipient needs an editable copy.
 
 **The attack path reaches the `.docx` too** (ext#115). The HTML embeds vector's self-contained
 `export.html` in a sandboxed iframe and the animation plays; Word has no browser, so `render_docx`
@@ -650,6 +657,19 @@ seam. Three shapes, all live:
 Fail-closed specifics: a mounted host that exposes no `can_view_client` gets a refusal, not a fallback
 to a local rule. Standalone Scribble (no host bundle) has no authorization model at all and enforces
 nothing — that is the one permissive path, and it cannot occur inside lotek.
+
+**A browser write needs write access, also on the shared libraries.** The gate above refuses a read-only
+user's write (403) on every route with a Report Board or one of its children in the URL. Routes without
+one check for themselves: the vuln templates, the vuln-map, assessment types, checklist templates, the
+cover-logo and section-preset libraries, and the evidence upload. Operators may edit the shared libraries.
+Only administrators may change report Themes. A new JSON route of this kind calls
+`authz.deny_without_write` first, and `tests/test_shared_library_write_authz.py` turns red when it does not.
+
+**A cover logo belongs to a client.** It takes the client of the report it is uploaded for, and only
+people who may see that client can see it in the picker, open its image, or pick it for a report. A report
+that already uses it still shows it. Logos from before this rule got the client of the reports that used
+them, when that was exactly one client. The others are hidden from the picker, not deleted: upload them
+again on a report of their client.
 
 **A route that moves data between two tenancy domains checks both ends.** `promote-job` spans the
 source job (host-decided) and the destination Report Board (`can_view_engagement`). Until 2026-08-12 it
