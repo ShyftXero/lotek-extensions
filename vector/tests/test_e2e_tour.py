@@ -183,6 +183,7 @@ MODELS = {
     "badrail": _bad_rail_model,
     "hostile_tour": lambda: _everything_hostile("tour"),
     "hostile_attack": lambda: _everything_hostile("attack"),
+    "hostile_dataflow": lambda: _everything_hostile("dataflow"),
     "hostile": _hostile_model,
     "tour": lambda: normalize(load_example(TOUR_FILE)),
     "attack": lambda: normalize(_model()),
@@ -451,4 +452,16 @@ def test_pan_and_zoom_drive_the_viewbox(server, open_page):
 
     page.click("#vap [data-zfit]")
     assert page.get_attribute(m, "viewBox") == base, "reset should restore the fit-all view"
+    assert _violations(page) == []
+
+
+def test_dataflow_raw_strings_are_inert_under_strict_csp(server, open_page):
+    page = open_page(f"{server}/hostile_dataflow/")
+    _assert_inert(page)
+    assert page.text_content("#vap [data-brand]") == X
+    assert page.locator("#vap .detail-tab").count() == 0
+    assert page.locator("#vap .controls").is_hidden()
+    assert page.locator("#vap path.edge").count() == 3  # all flows, regardless of their at values
+    assert X in page.text_content("#vap svg.map")
+    assert X in page.text_content("#vap .brief-scroll")
     assert _violations(page) == []

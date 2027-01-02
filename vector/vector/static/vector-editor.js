@@ -33,6 +33,20 @@
   var scrub = rootEl.querySelector("[data-scrub]");
   var phaseNum = rootEl.querySelector("[data-phase-num]");
   var previewNote = rootEl.querySelector("[data-preview-note]");
+  var modeSelect = document.getElementById("ved-mode");
+  if (modeSelect) modeSelect.value = model.meta.mode || "";
+  function isDataflow() { return model.meta.mode === "dataflow"; }
+  function syncMode() {
+    var dataflow = isDataflow();
+    rootEl.querySelectorAll(".ved-tab").forEach(function (b) {
+      b.hidden = dataflow && b.dataset.tab === "phases";
+      if (b.dataset.tab === "zones") b.textContent = dataflow ? "Stages" : "Zones";
+      if (b.dataset.tab === "edges") b.textContent = dataflow ? "Flows" : "Edges";
+    });
+    scrub.hidden = dataflow;
+    var label = rootEl.querySelector(".ved-scrub-lbl");
+    if (label) label.hidden = dataflow;
+  }
   var currentTab = "meta";
   var viewer = VV.mount(previewEl, model, { captureKeys: false });
   viewer.onPhaseChange(function (p) { scrub.value = p; phaseNum.textContent = p; });
@@ -72,7 +86,7 @@
       viewer.goto(keep);
       scrub.value = keep; phaseNum.textContent = keep;
       var pc = model.phases.filter(function (p) { return !p.intro && p.n !== 0; }).length;
-      previewNote.textContent = model.nodes.length + " nodes · " + model.edges.length + " edges · " + pc + " phases";
+      previewNote.textContent = model.nodes.length + " nodes · " + model.edges.length + (isDataflow() ? " flows · " : " edges · ") + (isDataflow() ? "data flow" : pc + " phases");
       dirty = true;
     }, 90);
   }
@@ -137,6 +151,7 @@
   function fSelect(label, path, options, opts) {
     opts = opts || {};
     var v = getPath(model, path); v = v == null ? "" : String(v);
+    if (!v && opts.defaultValue) v = opts.defaultValue;
     var kids = opts.blank ? [option("", opts.blank)] : [];
     options.forEach(function (o) {
       var val = typeof o === "object" ? o.value : o, lbl = typeof o === "object" ? o.label : o;
@@ -154,6 +169,13 @@
 
   // ---- panels -------------------------------------------------------------
   function renderMeta() {
+    if (isDataflow()) return [
+      fText("Title", "meta.title"),
+      inline([fText("Subtitle", "meta.subtitle"), fText("Badge", "meta.badge")]),
+      fText("Objective", "meta.intro.objective", { textarea: true, rows: 3 }),
+      fText("Reading the map", "meta.intro.readingNotes", { textarea: true, rows: 3 }),
+      fText("Note", "meta.intro.note", { textarea: true, rows: 2 })
+    ];
     var rail = (model.meta.railLabels || []).join(", ");
     return [
       fText("Title", "meta.title"),
@@ -168,7 +190,7 @@
   }
 
   function renderZones() {
-    var out = [hint([t("Trust zones become the left→right columns (ordered). Nodes are placed into a zone + row.")])];
+    var out = [hint([t(isDataflow() ? "Stages are ordered pipeline columns. Place each node in a stage and row." : "Trust zones become the left→right columns (ordered). Nodes are placed into a zone + row.")])];
     model.zones.forEach(function (z, i) {
       out.push(el("div", { "class": "ved-card", open: true }, [el("div", { "class": "ved-card-body" }, [
         inline([fText("id", "zones." + i + ".id"), fText("Title", "zones." + i + ".title")]),
@@ -178,7 +200,7 @@
           btn("ved-btn sm danger", "del-zone", "Delete", i)])
       ])]));
     });
-    out.push(btn("ved-btn add", "add-zone", "＋ Add zone"));
+    out.push(btn("ved-btn add", "add-zone", isDataflow() ? "＋ Add stage" : "＋ Add zone"));
     return out;
   }
 
@@ -193,6 +215,7 @@
   }
 
   function renderNodes() {
+    if (isDataflow()) return renderDataNodes();
     var out = [hint([t("Hosts/assets. A node's "), el("b", { text: "state timeline" }), t(" drives how it lights up per phase.")])];
     model.nodes.forEach(function (n, i) {
       var zTitle = (model.zones.filter(function (z) { return z.id === n.zone; })[0] || {}).title || n.zone || "?";
@@ -204,6 +227,20 @@
         inline([fCheck("Context only (greyed)", "nodes." + i + ".context"), fNum("Activate at phase", "nodes." + i + ".activateAt")]),
         renderStates(n, i),
         renderReip(n, i),
+        rowTools([btn("ved-btn sm danger", "del-node", "Delete node", i)])
+      ]));
+    });
+    out.push(btn("ved-btn add", "add-node", "＋ Add node"));
+    return out;
+  }
+
+  function renderDataNodes() {
+    var out = [hint([t("Add sources, processes, stores and consumers. Layout is manual: choose a stage and row.")])];
+    model.nodes.forEach(function (n, i) {
+      out.push(card(str(n.label || n.id), str(n.dataType || "process"), [
+        inline([fText("id", "nodes." + i + ".id"), fText("Label", "nodes." + i + ".label")]),
+        fSelect("Type", "nodes." + i + ".dataType", ["source", "process", "store", "consumer"], { defaultValue: "process" }),
+        inline([fSelect("Stage", "nodes." + i + ".zone", zoneOptions()), fNum("Row", "nodes." + i + ".row", { min: 0 })]),
         rowTools([btn("ved-btn sm danger", "del-node", "Delete node", i)])
       ]));
     });
@@ -237,20 +274,23 @@
   }
 
   function renderEdges() {
-    var out = [hint([t("Attacker actions between nodes. "), el("b", { text: "Route" }),
+    var out = [hint([t(isDataflow() ? "Flows carry named data assets between nodes. " : "Attacker actions between nodes. "), el("b", { text: "Route" }),
       t(": flow (side curve), arcTop/arcBot (over/under), intra (same column).")])];
     var nOpts = nodeOptions();
     model.edges.forEach(function (e, i) {
-      out.push(card(str(e.from || "?") + " → " + str(e.to || "?"), str(e.kind || "") + " @" + str(e.at || 0), [
+      var kinds = isDataflow() ? Object.keys(VV.DATAFLOW_STYLE.edgeKinds) : EDGE_KINDS;
+      if (isDataflow() && e.kind && kinds.indexOf(e.kind) < 0) kinds.push(e.kind);
+      out.push(card(str(e.from || "?") + " → " + str(e.to || "?"), str(e.kind || "") + (isDataflow() ? "" : " @" + str(e.at || 0)), [
         fText("id", "edges." + i + ".id"),
         inline([fSelect("From", "edges." + i + ".from", nOpts), fSelect("To", "edges." + i + ".to", nOpts)]),
-        inline([fSelect("Kind", "edges." + i + ".kind", EDGE_KINDS), fNum("At phase", "edges." + i + ".at")]),
+        inline([fSelect("Kind", "edges." + i + ".kind", kinds),
+          isDataflow() ? null : fNum("At phase", "edges." + i + ".at")]),
         inline([fSelect("Route", "edges." + i + ".route", ROUTES), fNum("Offset / lane", "edges." + i + ".offset")]),
         fText("Label", "edges." + i + ".label"),
-        rowTools([btn("ved-btn sm danger", "del-edge", "Delete edge", i)])
+        rowTools([btn("ved-btn sm danger", "del-edge", isDataflow() ? "Delete flow" : "Delete edge", i)])
       ]));
     });
-    out.push(btn("ved-btn add", "add-edge", "＋ Add edge"));
+    out.push(btn("ved-btn add", "add-edge", isDataflow() ? "＋ Add flow" : "＋ Add edge"));
     return out;
   }
 
@@ -321,7 +361,7 @@
       hint([t("Optional style overrides (edge kinds, node states, roles, tactic colors). Leave blank to use the built-in theme. Must be valid JSON.")]),
       el("textarea", { "class": "ved-json", "data-bind": "style", "data-type": "json", placeholder: "{ }", text: cur }),
       sectionH("Defaults (reference)"),
-      el("div", { "class": "ved-ro", text: JSON.stringify(VV.DEFAULT_STYLE, null, 2) })
+      el("div", { "class": "ved-ro", text: JSON.stringify(isDataflow() ? VV.DATAFLOW_STYLE : VV.DEFAULT_STYLE, null, 2) })
     ];
   }
 
@@ -372,18 +412,18 @@
     if (!btn || !cfg.canWrite) return;
     var a = btn.getAttribute("data-action"), i = +btn.getAttribute("data-i"), j = +btn.getAttribute("data-j");
     var uid = function (p) { return p + Math.random().toString(36).slice(2, 7); };
-    if (a === "add-zone") model.zones.push({ id: uid("zone"), title: "New zone", subtitle: "", accent: "slate", order: model.zones.length });
+    if (a === "add-zone") model.zones.push({ id: uid("zone"), title: isDataflow() ? "New stage" : "New zone", subtitle: "", accent: "slate", order: model.zones.length });
     else if (a === "del-zone") model.zones.splice(i, 1);
     else if (a === "move-zone-up" || a === "move-zone-down") {
       var k = a === "move-zone-up" ? i - 1 : i + 1;
       if (k >= 0 && k < model.zones.length) { var tmp = model.zones[i]; model.zones[i] = model.zones[k]; model.zones[k] = tmp; model.zones.forEach(function (z, idx) { z.order = idx; }); }
     }
-    else if (a === "add-node") model.nodes.push({ id: uid("node"), label: "new-host", ip: "", zone: (model.zones[0] || {}).id || "", row: 0, states: [] });
+    else if (a === "add-node") { var node = { id: uid("node"), label: isDataflow() ? "New process" : "new-host", ip: "", zone: (model.zones[0] || {}).id || "", row: 0, states: [] }; if (isDataflow()) node.dataType = "process"; model.nodes.push(node); }
     else if (a === "del-node") model.nodes.splice(i, 1);
     else if (a === "add-node-state") { model.nodes[i].states = model.nodes[i].states || []; model.nodes[i].states.push({ at: 1, state: "", label: "" }); }
     else if (a === "del-node-state") model.nodes[i].states.splice(j, 1);
     else if (a === "toggle-reip") { if (model.nodes[i].reIp) delete model.nodes[i].reIp; else model.nodes[i].reIp = { at: 1, ip: "", domain: "" }; }
-    else if (a === "add-edge") { var n0 = (model.nodes[0] || {}).id || "", n1 = (model.nodes[1] || model.nodes[0] || {}).id || ""; model.edges.push({ id: uid("edge"), from: n0, to: n1, kind: "attack", at: 1, route: "flow", label: "" }); }
+    else if (a === "add-edge") { var n0 = (model.nodes[0] || {}).id || "", n1 = (model.nodes[1] || model.nodes[0] || {}).id || ""; model.edges.push({ id: uid("edge"), from: n0, to: n1, kind: isDataflow() ? "data" : "attack", at: 1, route: "flow", label: "" }); }
     else if (a === "del-edge") model.edges.splice(i, 1);
     else if (a === "add-phase") { var maxN = model.phases.reduce(function (m, p) { return Math.max(m, p.n || 0); }, 0); model.phases.push({ n: maxN + 1, title: "New phase", tactics: [], mitre: "", desc: "", targets: [], watch: "" }); }
     else if (a === "del-phase") model.phases.splice(i, 1);
@@ -391,6 +431,17 @@
     else if (a === "del-tactic") model.phases[i].tactics.splice(j, 1);
     else if (a === "toggle-blue") { if (model.phases[i].blue) delete model.phases[i].blue; else model.phases[i].blue = { tool: "", finding: "", query: "", seen: "", note: "", gap: false }; }
     else return;
+    renderPanel(currentTab);
+    refreshPreview();
+  });
+
+  if (modeSelect) modeSelect.addEventListener("change", function () {
+    if (!cfg.canWrite) return;
+    if (modeSelect.value) model.meta.mode = modeSelect.value;
+    else delete model.meta.mode;
+    // Switching mode changes presentation only. Keep attack phases, states and roles intact.
+    syncMode();
+    if (isDataflow() && currentTab === "phases") currentTab = "meta";
     renderPanel(currentTab);
     refreshPreview();
   });
@@ -496,6 +547,7 @@
   window.addEventListener("beforeunload", function (e) { if (dirty && cfg.canWrite) { e.preventDefault(); e.returnValue = ""; } });
 
   // boot
+  syncMode();
   renderPanel("meta");
   refreshPreview();
 })();

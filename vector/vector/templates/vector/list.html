@@ -1,7 +1,7 @@
 {% extends vector_base %}
 {% from "vector/_macros.html" import sortth, dt_filter, dt_pager %}
-{% block title %}Vector — Attack Paths{% endblock %}
-{% block appbar_title %}Attack Paths{% endblock %}
+{% block title %}Vector Diagrams{% endblock %}
+{% block appbar_title %}Diagrams{% endblock %}
 {% block appbar_actions %}
   {# The ⚙ cog (lotek#485 / lotek-extensions#111): MY Vector preferences, reached through Vector's own
      nav. Install-wide (admin) settings are not here — they are on the host's Extensions page. A link,
@@ -41,11 +41,12 @@
   .vec-muted{color:#7f93a3}
 </style>
 <div class="vec-list">
-  <h1>Attack Path Diagrams</h1>
-  <p class="lead">Author interactive kill-chain diagrams, then export a self-contained HTML deliverable.</p>
+  <h1>Vector Diagrams</h1>
+  <p class="lead">Hand-build attack paths or data flows, then export a self-contained HTML deliverable.</p>
   <div class="vec-toolbar">
     {% if vector_can_write %}
     <a class="vec-btn primary" href="{{ url_for('vector.new_diagram') }}">＋ New diagram</a>
+    <a class="vec-btn" href="{{ url_for('vector.new_diagram', mode='dataflow') }}">＋ New data flow</a>
     <button class="vec-btn" id="vec-import-btn">⇪ Import JSON</button>
     <input type="file" id="vec-import-file" accept="application/json,.json" style="display:none">
     {% endif %}
