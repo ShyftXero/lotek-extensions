@@ -1,0 +1,47 @@
+{# The script of every form that spends a read (`form[data-px-read]`). Without JavaScript the plain form
+   still works, with the token the page was loaded with.
+
+   Token: a host ties it to its session and lets it expire. A paste link opened from another site gets a new
+   session (a SameSite=Strict cookie is not sent along), which makes the token of an earlier tab invalid. So
+   a fresh one is fetched right before the form is sent. A GET of this page's own URL spends no read.
+
+   Guard: a double click would send two POSTs and spend two reads, so a second submit of the same form is
+   dropped while the token is on its way and for two seconds after the form was sent. The block ends by itself
+   (a stopped request gets no answer) and when the reader leaves the page, which Back may restore. #}
+<script>
+  (function () {
+    var last = null, sentAt = null, turn = 0, sending = false;
+
+    function onSubmit(e) {
+      if (sending) return;  // our own requestSubmit below
+      var form = e.target, button = e.submitter, field = form.elements.csrf_token;
+      if (form === last && (sentAt === null || performance.now() - sentAt < 2000)) {
+        e.preventDefault();
+        return;
+      }
+      var mine = ++turn;
+      last = form;
+      if (!field) { sentAt = performance.now(); return; }  // the host asks for no token
+      e.preventDefault();
+      sentAt = null;
+      fetch(location.href, {cache: 'no-store', signal: AbortSignal.timeout(5000)}).then(function (answer) {
+        return answer.text().then(function (html) {
+          var fresh = new DOMParser().parseFromString(html, 'text/html').querySelector('input[name=csrf_token]');
+          if (fresh) field.value = fresh.value;
+          return answer.status === 404;
+        });
+      }).catch(function () { return false; }).then(function (gone) {
+        if (mine !== turn) return;  // the reader left, or pressed another button
+        sentAt = performance.now();
+        if (gone) { location.assign(location.href); return; }  // show the 404, there is nothing to read
+        sending = true;
+        try { form.requestSubmit(button); } finally { sending = false; }
+      });
+    }
+
+    document.querySelectorAll('form[data-px-read]').forEach(function (form) {
+      form.addEventListener('submit', onSubmit);
+    });
+    window.addEventListener('pagehide', function () { turn++; last = null; });
+  })();
+</script>

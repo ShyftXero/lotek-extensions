@@ -24,6 +24,9 @@ from pastel.service import StorageError
 
 _log = logging.getLogger(__name__)
 
+# For every answer on a capability URL. The blueprint sets it on the whole public GUID surface.
+NO_STORE = "private, max-age=0, no-store"
+
 
 def _disposition(row: PasteFile) -> str:
     kind = "inline" if row.content_type in INLINE_SAFE_TYPES else "attachment"
@@ -71,5 +74,5 @@ def send_file(row: PasteFile, blobs, *, chunk_size: int = 65536) -> Response:
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Cache-Control"] = "private, max-age=0, no-store"
+    resp.headers["Cache-Control"] = NO_STORE
     return resp

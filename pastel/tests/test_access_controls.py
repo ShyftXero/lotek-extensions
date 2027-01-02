@@ -120,9 +120,9 @@ def test_sweep_expired_retires_due_rows(session_factory):
 
 def test_read_count_limit_exact(client, session_factory):
     guid = _mk(session_factory, max_reads=2)
-    assert client.get(PW_URL.format(guid=guid)).status_code == 200
-    assert client.get(PW_URL.format(guid=guid)).status_code == 200
-    assert client.get(PW_URL.format(guid=guid)).status_code == 404  # 3rd read refused
+    assert client.post(PW_URL.format(guid=guid)).status_code == 200
+    assert client.post(PW_URL.format(guid=guid)).status_code == 200
+    assert client.post(PW_URL.format(guid=guid)).status_code == 404  # 3rd read refused
     row = _row(session_factory, guid)
     assert row.read_count == 2
     assert row.retired_cause == CAUSE_READ_LIMIT
@@ -130,15 +130,15 @@ def test_read_count_limit_exact(client, session_factory):
 
 def test_read_count_one_is_single_use(client, session_factory):
     guid = _mk(session_factory, max_reads=1)
-    assert client.get(PW_URL.format(guid=guid)).status_code == 200
-    assert client.get(PW_URL.format(guid=guid)).status_code == 404
+    assert client.post(PW_URL.format(guid=guid)).status_code == 200
+    assert client.post(PW_URL.format(guid=guid)).status_code == 404
 
 
 def test_raw_fetch_counts_as_a_read(client, session_factory):
     guid = _mk(session_factory, max_reads=1)
-    assert client.get(RAW_URL.format(guid=guid)).status_code == 200
-    assert client.get(RAW_URL.format(guid=guid)).status_code == 404
-    assert client.get(PW_URL.format(guid=guid)).status_code == 404
+    assert client.post(RAW_URL.format(guid=guid)).status_code == 200
+    assert client.post(RAW_URL.format(guid=guid)).status_code == 404
+    assert client.post(PW_URL.format(guid=guid)).status_code == 404
 
 
 def test_read_count_atomic_under_interleave(session_factory):
@@ -164,6 +164,87 @@ def test_read_count_atomic_under_interleave(session_factory):
     s1.close()
     s2.close()
     assert _row(session_factory, guid).read_count == 1
+
+
+# --------------------------------------------------------------------------- a prefetch spends nothing (#458)
+
+
+@pytest.mark.parametrize("method", ["get", "head"])
+@pytest.mark.parametrize("url", [PW_URL, RAW_URL])
+def test_prefetch_never_spends_a_limited_read(client, session_factory, audit_log, method, url):
+    """A chat app's unfurl bot GETs the link, often more than once. The human must still get the read."""
+    guid = _mk(session_factory, max_reads=1, body="BODY-MARK")
+    for _ in range(3):
+        getattr(client, method)(url.format(guid=guid))
+    row = _row(session_factory, guid)
+    assert row.read_count == 0 and row.retired_at is None
+    assert "ext:pastel:retire" not in audit_log.actions()
+    opened = client.post(url.format(guid=guid))
+    assert opened.status_code == 200 and b"BODY-MARK" in opened.data
+    assert client.post(url.format(guid=guid)).status_code == 404
+
+
+def test_limited_get_offers_a_button_and_shows_nothing_of_the_paste(client, session_factory):
+    guid = _mk(session_factory, max_reads=1, title="TITLE-MARK", body="BODY-MARK")
+    resp = client.get(PW_URL.format(guid=guid))
+    html = resp.get_data(as_text=True)
+    assert resp.status_code == 200
+    assert 'method="post"' in html and f'action="{PW_URL.format(guid=guid)}"' in html
+    assert f'formaction="{RAW_URL.format(guid=guid)}"' in html
+    assert "TITLE-MARK" not in html and "BODY-MARK" not in html
+
+
+def test_limited_raw_get_is_a_405_that_says_how_to_read(client, session_factory):
+    """Not a 200: a script must fail instead of saving the notice as the paste."""
+    guid = _mk(session_factory, max_reads=1, body="BODY-MARK")
+    resp = client.get(RAW_URL.format(guid=guid))
+    assert resp.status_code == 405
+    assert resp.headers["Allow"] == "POST"
+    assert b"curl -X POST" in resp.data and b"BODY-MARK" not in resp.data
+
+
+def test_limited_get_asks_for_the_password_first(client, session_factory):
+    guid = _mk(session_factory, max_reads=1, password="s3cret")
+    assert client.get(PW_URL.format(guid=guid)).status_code == 401
+    assert client.get(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 200
+    assert client.post(PW_URL.format(guid=guid)).status_code == 401
+    assert _row(session_factory, guid).read_count == 0
+
+
+def test_limited_get_of_a_dead_paste_is_404(client, session_factory):
+    """No button for a paste that can't be opened: expired, or its budget used up but not yet retired."""
+    expired = _mk(session_factory, max_reads=1, expires_in="1h")
+    spent = _mk(session_factory, max_reads=1)
+    with session_factory() as db:
+        db.execute(
+            update(Paste).where(Paste.guid == expired)
+            .values(expires_at=utcnow().replace(tzinfo=None) - timedelta(seconds=1))
+        )
+        db.execute(update(Paste).where(Paste.guid == spent).values(read_count=1))
+        db.commit()
+    assert client.get(PW_URL.format(guid=expired)).status_code == 404
+    assert client.get(PW_URL.format(guid=spent)).status_code == 404
+
+
+def test_limited_view_reaches_raw_by_post_and_unlimited_by_link(client, session_factory):
+    limited, plain = _mk(session_factory, max_reads=5), _mk(session_factory)
+    raw = RAW_URL.format(guid=limited)
+    html = client.post(PW_URL.format(guid=limited)).get_data(as_text=True)
+    assert f'method="post" action="{raw}"' in html and f'href="{raw}"' not in html
+    html = client.get(PW_URL.format(guid=plain)).get_data(as_text=True)
+    assert f'href="{RAW_URL.format(guid=plain)}"' in html
+
+
+def test_every_public_answer_is_no_store(client, session_factory):
+    plain = _mk(session_factory)
+    limited = _mk(session_factory, max_reads=1)
+    locked = _mk(session_factory, password="s3cret")
+    for guid, status in ((plain, {200}), (limited, {200, 405}), (locked, {401}), ("unknown", {404})):
+        for url in (PW_URL, RAW_URL):
+            resp = client.get(url.format(guid=guid))
+            assert resp.status_code in status
+            assert "no-store" in resp.headers.get("Cache-Control", ""), (guid, url)
+    assert "no-store" in client.post(PW_URL.format(guid=limited)).headers["Cache-Control"]
 
 
 # --------------------------------------------------------------------------- password
@@ -197,10 +278,10 @@ def test_wrong_password_does_not_consume_a_read(client, session_factory):
     """The password gate precedes the counting update, so failed auth never burns a read."""
     guid = _mk(session_factory, password="s3cret", max_reads=1)
     for _ in range(3):
-        assert client.get(PW_URL.format(guid=guid), headers=_basic("wrong")).status_code == 401
+        assert client.post(PW_URL.format(guid=guid), headers=_basic("wrong")).status_code == 401
     assert _row(session_factory, guid).read_count == 0  # not spent
-    assert client.get(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 200
-    assert client.get(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 404  # now spent
+    assert client.post(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 200
+    assert client.post(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 404  # now spent
 
 
 def test_password_hash_is_not_plaintext(session_factory):
@@ -223,7 +304,7 @@ def test_all_three_compose_and_expiry_fails_closed(client, session_factory):
             .values(expires_at=utcnow().replace(tzinfo=None) - timedelta(seconds=1))
         )
         db.commit()
-    assert client.get(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 404
+    assert client.post(PW_URL.format(guid=guid), headers=_basic("s3cret")).status_code == 404
     assert _row(session_factory, guid).read_count == 0  # expiry gate ran before counting
 
 
@@ -248,7 +329,7 @@ def test_owner_preview_does_not_count_as_a_read(client, session_factory, hooks):
     assert client.get(f"/pastel/{pid}").status_code == 200
     assert client.get(f"/pastel/{pid}").status_code == 200
     assert _row(session_factory, guid).read_count == 0  # previews did not count
-    assert client.get(PW_URL.format(guid=guid)).status_code == 200  # the one public read still works
+    assert client.post(PW_URL.format(guid=guid)).status_code == 200  # the one public read still works
 
 
 # --------------------------------------------------------------------------- audit
@@ -256,7 +337,7 @@ def test_owner_preview_does_not_count_as_a_read(client, session_factory, hooks):
 
 def test_retirement_is_audited_with_cause_not_content(client, session_factory, audit_log):
     guid = _mk(session_factory, body="SECRET-BODY", max_reads=1)
-    client.get(PW_URL.format(guid=guid))  # consumes the one read -> retire(read_limit)
+    client.post(PW_URL.format(guid=guid))  # consumes the one read -> retire(read_limit)
     retire_events = [e for e in audit_log.events if e["action"] == "ext:pastel:retire"]
     assert retire_events, "a retirement must be audited"
     ev = retire_events[-1]
@@ -274,7 +355,7 @@ def test_adjust_access_on_retired_paste_is_refused(session_factory):
     guid = _mk(session_factory, max_reads=1)
     # Exhaust the read and retire the paste.
     with session_factory() as db:
-        fetch_for_read(db, guid)
+        fetch_for_read(db, guid, confirmed=True)
     # Now try to add reads to the retired paste.
     with session_factory() as db:
         from sqlalchemy import select

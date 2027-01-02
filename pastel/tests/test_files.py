@@ -195,8 +195,23 @@ def test_download_counts_as_read(client, session_factory, blobs):
     guid, pid = _mk(session_factory, allow_uploads=True, max_reads=1)
     _put(client, guid, data=b"x")
     fid = _file_rows(session_factory, pid)[0].id
-    assert _dl(client, guid, fid).status_code == 200
-    assert _dl(client, guid, fid).status_code == 404  # exhausted
+    url = f"/pastel/p/{guid}/files/{fid}"
+    assert client.post(url).data == b"x"
+    assert client.post(url).status_code == 404  # exhausted
+
+
+def test_prefetch_of_a_limited_file_spends_nothing(client, session_factory, blobs):
+    """#458: a GET of a file of a read-limited paste is refused, and the read is still there."""
+    guid, pid = _mk(session_factory, allow_uploads=True, max_reads=2)
+    _put(client, guid, data=b"payload")
+    fid = _file_rows(session_factory, pid)[0].id
+    url = f"/pastel/p/{guid}/files/{fid}"
+    for _ in range(3):
+        refused = _dl(client, guid, fid)
+        assert refused.status_code == 405 and b"payload" not in refused.data
+    page = client.post(f"/pastel/p/{guid}").get_data(as_text=True)  # first read
+    assert f'method="post" action="{url}"' in page and f'href="{url}"' not in page
+    assert client.post(url).data == b"payload"  # second read
 
 
 # ---------------------------------------------------------------------------
@@ -396,8 +411,8 @@ def test_read_limit_retire_cleans_blobs(client, session_factory, blobs):
     _put(client, guid, data=b"x")
     fid = _file_rows(session_factory, pid)[0].id
     assert fid in blobs.data
-    # First download retires the paste (read count hit).
-    client.get(f"/pastel/p/{guid}")
+    # First read retires the paste (read count hit).
+    client.post(f"/pastel/p/{guid}")
     assert fid not in blobs.data
 
 

@@ -4,6 +4,15 @@
 
 {% macro csrf() %}{% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}{% endmacro %}
 
+{# A link to content that counts as a read. A read-limited paste answers only a POST, so it gets a button. #}
+{% macro read_link(href, label, class='') %}
+{%- if paste.max_reads -%}
+<form class="px-inline" data-px-read method="post" action="{{ href }}">{{ csrf() }}<button type="submit" class="px-linkbtn {{ class }}" title="Uses one read">{{ label }}</button></form>
+{%- else -%}
+<a href="{{ href }}"{% if class %} class="{{ class }}"{% endif %}>{{ label }}</a>
+{%- endif -%}
+{% endmacro %}
+
 {% block head_extra %}
 {# #382: rich edit experience — CodeMirror 5 (line numbers + markdown highlighting). jsdelivr is
    CSP-allowlisted (script-src/style-src). Degrades to a plain textarea if the CDN or JS fails. #}
@@ -56,6 +65,9 @@
   button{background:#16313b;color:#9fe9d7;border:1px solid #2a5566;border-radius:4px;padding:6px 12px;font-size:13px;cursor:pointer}
   .px-danger{color:#e0796f;border-color:#e0796f;background:transparent}
   form.px-inline{display:inline}
+  .px-linkbtn{background:none;border:0;padding:0;font:inherit;font-size:13px;color:var(--accent,#37c9d6);text-decoration:underline;text-align:left;overflow-wrap:anywhere}
+  .px-linkbtn.px-filelink{color:#9fe9d7;text-decoration:none}
+  .px-linkbtn.px-filelink:hover{text-decoration:underline}
   .px-filelist{list-style:none;padding:0;margin:0 0 16px}
   .px-filelist li{display:flex;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid #1c2a35;font-size:13px}
   .px-filelist li:last-child{border-bottom:none}
@@ -79,12 +91,12 @@
       <div class="px-muted">Shareable link (the GUID is the credential):</div>
       <code id="px-share-url">{{ url_for('pastel.public_view', guid=paste.guid, _external=True) }}</code>
       <button type="button" class="px-copy" data-copy="#px-share-url">Copy</button>
-      <div class="px-muted" style="margin-top:8px">Raw link:</div>
+      <div class="px-muted" style="margin-top:8px">Raw link{% if paste.max_reads %} (for scripts, read with POST){% endif %}:</div>
       <code id="px-raw-url">{{ url_for('pastel.public_raw', guid=paste.guid, _external=True) }}</code>
       <button type="button" class="px-copy" data-copy="#px-raw-url">Copy raw</button>
     </div>
     <div class="px-tools">
-      <a href="{{ raw_url }}">raw</a>
+      {{ read_link(raw_url, 'raw') }}
       {% if paste.expires_at %}<span class="px-muted">· expires {{ paste.expires_at.strftime('%Y-%m-%d %H:%M') }}</span>{% endif %}
       {% if paste.max_reads %}<span class="px-muted">· {{ paste.read_count }}/{{ paste.max_reads }} reads</span>{% endif %}
       {% if paste.password_hash %}<span class="px-muted">· 🔒 password</span>{% endif %}
@@ -142,7 +154,7 @@
       <ul class="px-filelist">
         {% for f in files %}
         <li>
-          <a href="{{ url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id) }}" class="px-filelink">{{ f.display_name }}</a>
+          {{ read_link(url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id), f.display_name, 'px-filelink') }}
           <span class="px-muted">{{ f.size }} B &middot; {{ f.content_type }}</span>
         </li>
         {% endfor %}
@@ -161,7 +173,7 @@
     {% endif %}
   {% else %}
     {% if show_body %}
-    <div class="px-tools"><a href="{{ raw_url }}">view raw</a></div>
+    <div class="px-tools">{{ read_link(raw_url, 'view raw') }}</div>
     <div class="px-body">{{ body_html }}</div>
     {% endif %}
     {# file list hidden from public when upload_only (files will be []) #}
@@ -171,7 +183,7 @@
       <ul class="px-filelist">
         {% for f in files %}
         <li>
-          <a href="{{ url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id) }}" class="px-filelink">{{ f.display_name }}</a>
+          {{ read_link(url_for('pastel.public_file_download', guid=paste.guid, file_id=f.id), f.display_name, 'px-filelink') }}
           <span class="px-muted">{{ f.size }} B &middot; {{ f.content_type }}</span>
         </li>
         {% endfor %}
@@ -193,6 +205,7 @@
 {% endblock %}
 
 {% block body_extra %}
+{% if paste.max_reads %}{% include "pastel/_read_forms.html" %}{% endif %}
 <script>
   // #382: upgrade the edit textarea to CodeMirror (line numbers + markdown highlighting).
   // fromTextArea auto-syncs edited content back into the textarea on submit, so the plain-textarea

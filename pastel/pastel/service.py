@@ -9,10 +9,12 @@ in order:
   1. load by guid; unknown OR already retired -> None (caller renders 404)
   2. expiry: past ``expires_at`` -> retire(expired), None
   3. password: if set, the fetcher must present the right one -> else PasswordRequired
-  4. read-count: atomic conditional increment; cap already hit -> retire(read_limit), None
+  4. read-count: a read-limited paste needs ``confirmed=True`` -> else ReadConfirmationRequired;
+     then atomic conditional increment; cap already hit -> retire(read_limit), None
 
 Steps 2-4 fail CLOSED and are indistinguishable to the fetcher (a flat 404, no existence oracle), with
-ONE exception: a password-protected paste answers 401 so a legitimate reader can authenticate. ORDER
+TWO exceptions: a password-protected paste answers 401 so a legitimate reader can authenticate, and a
+read-limited paste asks for an explicit action so a link prefetch cannot spend a read (#458). ORDER
 matters: a wrong password must NOT consume a read, so the password gate precedes the counting update.
 
 File attachments (#398): one upload service function, three callers (browser POST, curl PUT, stdin
@@ -64,6 +66,10 @@ class Invalid(Exception):
 
 class PasswordRequired(Exception):
     """The paste is password-protected and the fetcher did not present the right password."""
+
+
+class ReadConfirmationRequired(Exception):
+    """The paste is read-limited and the fetcher did not explicitly ask to spend a read (#458)."""
 
 
 class StorageError(Exception):
@@ -408,9 +414,16 @@ def maybe_purge(db, *, interval: float = PURGE_INTERVAL_SECONDS, blobs=None) -> 
     return purge_expired(db, blobs=blobs)
 
 
-def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None, body_ok: bool = True) -> Paste | None:
+def fetch_for_read(
+    db, guid: str, *, password=None, host_audit=None, blobs=None, body_ok: bool = True,
+    confirmed: bool = False,
+) -> Paste | None:
     """Resolve a PUBLIC GUID fetch to a servable paste, applying every access gate, or raise
-    PasswordRequired, or return None (caller -> 404). This is the ONLY path that counts a read."""
+    PasswordRequired / ReadConfirmationRequired, or return None (caller -> 404). This is the ONLY path
+    that counts a read.
+
+    ``confirmed`` says the fetcher explicitly asked to spend a read (a POST). Link unfurlers and
+    prefetchers only send GET/HEAD, so without it a read-limited paste is neither served nor counted."""
     paste = db.scalar(select(Paste).where(Paste.guid == guid))
     if paste is None or paste.retired_at is not None:
         return None
@@ -431,6 +444,8 @@ def fetch_for_read(db, guid: str, *, password=None, host_audit=None, blobs=None,
 
     # 3. read-count, atomic conditional increment.
     if paste.max_reads is not None:
+        if not confirmed and paste.read_count < paste.max_reads:
+            raise ReadConfirmationRequired()
         res = db.execute(
             update(Paste)
             .where(

@@ -14,8 +14,10 @@ compose, and every gate fails closed.
 | `GET /pastel/<id>` | session, owner | Owner preview (does **not** count as a read) |
 | `POST /pastel/<id>/update` | session, owner | Edit title/body |
 | `POST /pastel/<id>/delete` | session, owner | Delete |
-| `GET /pastel/p/<guid>` | **none** (GUID is the credential) | Rendered public view — counts as a read |
-| `GET /pastel/p/<guid>/raw` | **none** | Raw markdown — counts as a read |
+| `GET /pastel/p/<guid>` | **none** (GUID is the credential) | Rendered public view, counts as a read. Read-limited paste: a page with an "Open paste" button, counts nothing |
+| `GET /pastel/p/<guid>/raw` | **none** | Raw markdown, counts as a read. Read-limited paste: 405, counts nothing |
+| `GET /pastel/p/<guid>/files/<id>` | **none** | One attached file, same rule as `/raw` |
+| `POST` to any of these three | **none** | Returns the content and counts as a read |
 | `… /pastel/machine/pastes` | PAT (Bearer) | Runner create / list / get / delete |
 
 ## Access controls (ShyftXero/lotek-extensions#369)
@@ -23,7 +25,8 @@ compose, and every gate fails closed.
 - **Expiry** — absolute or relative TTL (`1h`/`6h`/`1d`/`7d`/`30d` or seconds). Checked lazily on every
   read; a `sweep_expired()` helper exists for a periodic job but correctness does not depend on it. An
   expired paste is a flat 404 — indistinguishable from an unknown GUID (no existence oracle).
-- **Read-count limit** — after N successful GUID fetches (rendered *or* `/raw`) the paste retires.
+- **Read-count limit**: after N reads (rendered, `/raw`, or a file) the paste retires. Only a `POST`
+  reads a read-limited paste, so a link preview or a prefetch (`GET`, `HEAD`) never spends a read.
   Counting is a single atomic conditional `UPDATE`, so concurrent fetches cannot serve past the cap.
   The owner's own authed preview never counts.
 - **Password** — stored as a werkzeug hash, constant-time verified; the GUID URL challenges with
