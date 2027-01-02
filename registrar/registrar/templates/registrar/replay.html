@@ -1,0 +1,53 @@
+{% extends registrar_base %}
+{% block title %}Recording: {{ server_name }}{% endblock %}
+{% block appbar_title %}Recording {{ server_name }}{% endblock %}
+{% block content %}
+<div style="max-width:1200px;margin:0 auto;padding:20px;width:100%;box-sizing:border-box">
+  <p style="margin:0 0 12px;font-size:13px"><a href="{{ url_for('registrar_tunnel.recordings_page') }}">← Recordings</a></p>
+  <p style="margin:0 0 10px;font-size:13px"><strong>{{ server_name }}</strong>
+    <span style="color:#97abb9">{{ username }}, {{ at }} UTC</span></p>
+  <div id="rp-screen" style="background:#000;border:1px solid #1c2a35;overflow:hidden;min-height:200px"></div>
+  <div style="display:flex;gap:12px;align-items:center;margin:10px 0;font-size:13px">
+    <button type="button" id="rp-play" disabled
+            style="padding:7px 14px;border:1px solid #2f6b3f;background:#12341f;color:#8ff0b0;border-radius:5px;cursor:pointer">Play</button>
+    <input type="range" id="rp-seek" min="0" value="0" disabled aria-label="Position" style="flex:1;min-width:0;accent-color:#37c9d6">
+    <span id="rp-time" role="status">Loading…</span>
+  </div>
+</div>
+{% endblock %}
+{% block body_extra %}
+<script src="{{ url_for('registrar_tunnel.static', filename='lib/guacamole-common.min.js') }}"></script>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const screen = $('rp-screen'), play = $('rp-play'), seek = $('rp-seek'), time = $('rp-time');
+  const clock = (ms) => Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0');
+  fetch({{ url_for('registrar_tunnel.recording_data', connection_id=connection_id)|tojson }}).then(function (r) {
+    if (!r.ok) throw new Error(r.status);
+    return r.blob();
+  }).then(function (blob) {
+    const recording = new Guacamole.SessionRecording(blob), display = recording.getDisplay();
+    const show = (ms) => { seek.value = ms; time.textContent = clock(ms) + ' / ' + clock(recording.getDuration()); };
+    const fit = () => { if (display.getWidth()) display.scale(Math.min(1, screen.clientWidth / display.getWidth())); };
+    screen.replaceChildren(display.getElement());
+    display.onresize = fit;
+    window.addEventListener('resize', fit);
+    recording.onload = function () {
+      seek.max = recording.getDuration();
+      play.disabled = seek.disabled = false;
+      recording.seek(0, () => show(0));
+    };
+    recording.onerror = function () { time.textContent = 'This recording cannot be played.'; };
+    recording.onplay = () => { play.textContent = 'Pause'; };
+    recording.onpause = () => { play.textContent = 'Play'; };
+    recording.onseek = show;
+    play.addEventListener('click', function () {
+      if (recording.isPlaying()) { recording.pause(); return; }
+      if (recording.getPosition() >= recording.getDuration()) recording.seek(0, () => recording.play());
+      else recording.play();
+    });
+    seek.addEventListener('change', () => recording.seek(Number(seek.value), () => show(Number(seek.value))));
+  }).catch(function () { time.textContent = 'The recording could not be loaded.'; });
+})();
+</script>
+{% endblock %}

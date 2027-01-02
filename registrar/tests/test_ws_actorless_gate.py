@@ -30,6 +30,7 @@ from sqlalchemy import select
 from registrar.access import AccessDenied, resolve_server
 from registrar.deps import current_actor_is_admin, host_visible_engagement_ids
 from registrar.enums import ServerKind
+from registrar.guac import encode
 from registrar.models import AuditRecord, Server
 
 # ── (a) UNIT: the access gate denies every server for an actorless principal ──────────────────────────
@@ -88,9 +89,12 @@ class _FakeWS:
     def send(self, data):
         self.sent.append(data)
 
-    def receive(self, timeout=None):  # the bridge loop would call this; the deny path must not
+    def receive(self, timeout=None):  # the page says hello, and hangs up when it reads a refusal
+        from simple_websocket import ConnectionClosed
         self.received += 1
-        return None
+        if self.sent:
+            raise ConnectionClosed(1000, "")
+        return "{}"
 
 
 class _GuacdTripwire:
@@ -128,7 +132,8 @@ def open_ws(app, monkeypatch):
         # The flask-sock wrapper constructs its ws via ``flask_sock.Server(request.environ, ...)``.
         monkeypatch.setattr(flask_sock, "Server", lambda environ, **kw: fake_ws)
         monkeypatch.setattr("registrar.tunnel.GuacdSocket", guacd)
-        with app.test_request_context(f"/registrar/ws/ssh/{server_id}"):
+        with app.test_request_context(f"/registrar/ws/ssh/{server_id}",
+                                      headers={"Origin": "http://localhost"}):
             app.view_functions[rule.endpoint](server_id=server_id)
         return fake_ws
 
@@ -151,10 +156,11 @@ def _connect_audits(session_factory):
 
 
 def _assert_refused(fake_ws, session_factory):
-    """Closed, never in the bridge loop, no byte sent, and no ``connect`` recorded."""
+    """Closed after one wait for the page to hang up. The refusal is all that was sent, and no
+    ``connect`` is recorded."""
     assert fake_ws.closed is True
-    assert fake_ws.received == 0
-    assert fake_ws.sent == []
+    assert fake_ws.received == 1
+    assert fake_ws.sent == [encode("error", "you may not open a session to this server", "771")]
     assert _connect_audits(session_factory) == []
 
 
@@ -164,7 +170,7 @@ def _guacd_down(*a, **k):
 
 
 def _assert_reached_guacd(fake_ws, session_factory):
-    assert fake_ws.sent == ["guacd unreachable"]
+    assert fake_ws.sent == [encode("error", "guacd could not open the session", "512")]
     assert len(_connect_audits(session_factory)) == 1
 
 

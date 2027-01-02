@@ -1,0 +1,38 @@
+{% extends registrar_base %}
+{% from "registrar/_macros.html" import sortth, dt_filter, dt_pager %}
+{% block title %}Registrar: Recordings{% endblock %}
+{% block appbar_title %}Session recordings{% endblock %}
+{% block content %}
+<div style="max-width:1000px;margin:0 auto;padding:28px 20px;width:100%;box-sizing:border-box">
+  <p style="margin:0 0 12px;font-size:13px"><a href="{{ url_for('registrar.dashboard') }}">← Infrastructure</a></p>
+  <h1 style="font-size:20px;margin:0 0 4px">Session recordings</h1>
+  <p style="color:#97abb9;margin:0 0 20px;font-size:13px">
+    The screen as each participant saw it. Recording is {{ 'on' if recording_on else 'off' }}.
+    {% if not recording_on %}An admin turns it on in the extension settings.{% endif %}
+  </p>
+  {% if recordings %}
+  {{ dt_filter("recordings-table", "filter recordings by server, operator…") }}
+  <div class="table-scroll" style="overflow-x:auto">
+    <table id="recordings-table" class="table data-table" data-dt data-dt-page-size="25"
+           data-dt-colfilter data-dt-empty="No recordings match this filter.">
+      <thead><tr>
+        <th></th>{{ sortth("When (UTC)") }}{{ sortth("Server") }}{{ sortth("Opened by") }}{{ sortth("Seen by") }}
+        {{ sortth("Mode") }}{{ sortth("KB", true) }}{{ sortth("Stored") }}
+      </tr></thead>
+      <tbody>
+      {% for r in recordings %}
+        <tr>
+          <td><a href="{{ url_for('registrar_tunnel.recording_page', connection_id=r.id) }}" aria-label="Play {{ r.server }}, {{ r.at }}">Play</a></td>
+          <td style="white-space:nowrap">{{ r.at }}</td><td>{{ r.server }}</td><td>{{ r.opened_by }}</td><td>{{ r.username }}</td>
+          <td>{{ r.mode }}</td><td>{{ (r.size / 1024)|round|int if r.size is not none else '?' }}</td><td>{{ r.where }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ dt_pager("recordings-table") }}
+  {% else %}
+  <p style="color:#97abb9;font-size:13px">No recordings yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

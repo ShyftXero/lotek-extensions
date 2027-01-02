@@ -34,10 +34,10 @@ host provides PAT authentication.
 
 ## UI surface
 
-Registrar declares a single nav entry (`⌘ Registrar`) pointing at the dashboard:
+Registrar declares a single nav entry (`⌘ Registrar`) pointing at the dashboard. The dashboard links to
+the provision form, to a [remote session](#remote-sessions) for each server, and to the recordings.
 
-**`/registrar/` — Infrastructure dashboard.** Four tables — three read-only, plus the staged-action
-approval queue:
+**`/registrar/`, the infrastructure dashboard.** Four tables:
 
 - **Staged actions** — confirm-tier actions an agent staged, awaiting a human. Each row shows verb,
   provider, args, initiator and age, with **Approve** and **Reject** buttons (plain form POSTs — no
@@ -47,16 +47,18 @@ approval queue:
   admin-only when unbound to an engagement, engagement-scoped otherwise.
 - **Servers** — name, kind (`static`/`transient`), state (`planned`/`active`/`missing`/`destroyed`),
   provider, IP, role, engagements. Scoped by the read rule below. A server with no provider firewall after
-  30 minutes shows **no firewall** and its provider ref (see *Servers without a firewall*).
+  30 minutes shows **no firewall** and its provider ref (see *Servers without a firewall*). An active server
+  has **SSH**, **Reboot** and **Destroy**. Reboot and Destroy ask once, then run for an interactive operator
+  of every engagement the server is linked to. For an operator on the provisioning deny-list they stage the
+  action instead.
 - **Domains** — name, provider, registered (yes/no), engagements.
 - **Recent actions** — the last 10 audit rows (time, verb, tier, result).
 
 The **Manage** link in a server or domain row opens the page that links it to more engagements or
 takes one off. See [Several engagements](#several-engagements).
 
-There is still no create/destroy *button* — an outward change is STAGED through the API's tiered
-`action` flow (below) and only ever executed by a second human clicking **Approve** here. A `can_write`
-host signal gates the Approve/Reject controls; `service.approve`/`service.reject` are the enforcement
+What a token or a deny-listed operator asks for is STAGED (below), and only a second human clicking
+**Approve** here executes it. A `can_write` host signal gates the Approve/Reject controls; `service.approve`/`service.reject` are the enforcement
 (interactive session, confirmer ≠ initiator for approve, live write authz, engagement-operator
 re-check). Approval remains **absent from the machine surface** on purpose (INV-EXT-02): a PAT stages,
 a human approves.
@@ -79,6 +81,8 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 | `registrar_domain_engagements` | The engagements a domain is checked out to, one row each (none = available) | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `engagement_id` (soft ref), unique together |
 | `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl` |
 | `registrar_staged_actions` | Confirm-tier actions awaiting human approval | `verb`, `provider`, `args_json` (real args, needed to execute — never in the audit), `engagement_id`, `initiator_id`, `status` (pending/executed/rejected), `confirmed_by`, `confirmed_at` |
+| `registrar_sessions` | Remote sessions | `server_id` (FK), `server_name` (copied from the server when the session opens), `engagement_id` (the engagement it was opened for), `protocol`, `guacd_ref`, `share` (off/view/control), `opened_by` |
+| `registrar_session_connections` | Who was in a session, and when | `session_id` (FK), `username`, `mode` (view/control), `joined_at`, `left_at`, `recording` (disk/s3, or null), `recording_bytes` |
 | `registrar_audit` | Append-only local trail | `at`, `actor`, `verb`, `provider`, `tier`, `detail` (secret-free projection), `result` (executed/staged/error) — **insert-only**, never updated or deleted |
 
 **Attribution is denormalised on purpose** (provider/ref/ip/timestamps live on the row) so a record
@@ -105,6 +109,8 @@ linked from the dashboard. Each change is audited (`link_engagement` / `unlink_e
   the one whose firewall covers the server, until the server is destroyed.
 - **Act on a shared item** (destroy, start, stop, restart, change DNS): the human who executes it operates
   on every engagement it is linked to.
+- **Connect to a shared server:** an operator on one of its engagements may. The session and its recording
+  belong to that engagement alone (see [Remote sessions](#remote-sessions)).
 - **Firewall:** a link does not retag the server. It stays under the firewall of the engagement it was
   provisioned for. To change that firewall, you operate on every engagement of every server under it. So
   sharing one server also limits who changes the firewall for the others. To move a server to another
@@ -140,6 +146,8 @@ staged, never executed.
 | `get_node` | compute | direct | *declared direct in the driver contract but not currently wired into the action dispatcher — returns `bad_request`* |
 | `create_node` | compute | confirm | staged only (202) |
 | `destroy_node` | compute | confirm | staged only (202) |
+| `start_node`, `stop_node`, `restart_node` | compute | confirm | staged only (202) |
+| `set_firewall_rules` | compute | confirm | staged only (202); `provider_ref` is the engagement tag `eng-<id>` |
 | `list_records` | dns | direct | runs inline (200) |
 | `upsert_record` | dns | confirm | staged only — a record write takes effect at third-party resolvers and is TTL-cached, so its effect is outward |
 | `register_domain` | dns | confirm | staged only (202) |
@@ -158,11 +166,13 @@ on the dashboard, and as `firewall_overdue: true` in both server lists.
 - A node that is created under the ref of a destroyed or missing one is a new node. It takes over the
   inventory row with its own engagement, role, IP and 30 minutes. Every other link is dropped. Of the old
   node, the audit log keeps the ref and when it was created and destroyed, not its role or IP.
-- A node created without the tag stays flagged, because no engagement firewall can reach it.
-- Registrar never destroys a flagged node by itself. To tear it down, stage `destroy_node` with
-  `{"provider_ref": "<ref>"}`. A human approves it.
-- Only the `null` driver applies a firewall today. A node on a real provider stays flagged until its
-  driver can apply one.
+- An AWS server of an engagement is not flagged. Its security group is there from the launch.
+- A node created without the tag stays flagged, because no engagement firewall can reach it. A create that
+  is bound to an engagement always carries the tag.
+- Registrar never destroys a flagged node by itself. To tear it down, use **Destroy** on the dashboard, or
+  stage `destroy_node` with `{"provider_ref": "<ref>"}`, which a human approves.
+- Only the `null` and `aws` drivers apply a firewall today. A node on another provider stays flagged until
+  its driver can apply one.
 
 ### The two-person approval gate
 
@@ -190,7 +200,7 @@ authenticates in `before_request` and is gated by a required scope; identity com
 
 | Method | Path | Scope | Purpose |
 |---|---|---|---|
-| GET | `/registrar/machine/servers` | `read` | List servers visible to the token's principal (transient engagement-scoped; admin sees all). Each row carries `provider_ref` and `firewall_overdue`. |
+| GET | `/registrar/machine/servers` | `read` | List servers visible to the token's principal (transient engagement-scoped; admin sees all). Each row carries `firewall_overdue` and `provider_ref`, which is what a reboot or destroy needs. |
 | GET | `/registrar/machine/domains` | `read` | List all domains (name, provider, registered, checkout). |
 | POST | `/registrar/machine/action` | `write` | Run a **direct**-tier verb inline (200); **stage** a confirm-tier verb (202). Never executes a confirm-tier verb. |
 | GET | `/registrar/machine/staged` | `read` | List pending staged (confirm-tier) actions awaiting a human approval. |
@@ -200,6 +210,16 @@ authenticates in `before_request` and is gated by a required scope; identity com
 
 ```json
 { "verb": "list_nodes", "provider": "null", "args": {} }
+```
+
+A server for an engagement on AWS, and its end (`size`, `region` and `image` may be left out):
+
+```json
+{ "verb": "create_node", "provider": "aws", "engagement_id": "<uuid>",
+  "args": { "name": "quiet-raven", "size": "t3.micro", "image": "ubuntu-22-04-x64",
+            "username": "operator", "ssh_public_key": "ssh-ed25519 AAAA..." } }
+{ "verb": "destroy_node", "provider": "aws", "engagement_id": "<uuid>",
+  "args": { "provider_ref": "i-0123456789abcdef0" } }
 ```
 
 - Direct-tier verb → `200 {"status":"executed","detail":{...}}`.
@@ -243,13 +263,29 @@ Registrar does not render a client report (that is Scribble's job). Its operator
 
 ## Providers / drivers
 
-Three pluggable axes, each an ABC: `ComputeDriver`, `DnsDriver`, `SmsDriver`. The MVP ships one in-memory
-`null` backend per axis (no egress, no credentials) so the gate/audit/staging machinery runs end-to-end
-before any provider is wired. Real backends implement the same ABCs and are opt-in:
+Three pluggable axes, each an ABC: `ComputeDriver`, `DnsDriver`, `SmsDriver`. An in-memory `null` backend
+per axis (no egress, no credentials) runs the gate/audit/staging machinery end-to-end before any provider
+is wired. The provision form offers `digitalocean`, `aws` and `null`. Compute and DNS use apache-libcloud,
+which is installed with Registrar. SMS is opt-in (`pip install .[providers]`).
 
-```sh
-pip install .[providers]   # apache-libcloud (compute + DNS) + twilio (SMS)
-```
+### AWS
+
+Set the access key, the secret and the region in the extension settings. The IAM user needs
+`ec2:Describe*`, `RunInstances`, `StartInstances`, `StopInstances`, `RebootInstances`,
+`TerminateInstances`, `CreateTags`, `CreateSecurityGroup`, `AuthorizeSecurityGroup*`,
+`RevokeSecurityGroup*` and, to upload a key pair, `ImportKeyPair`. Servers go into the region's default VPC.
+
+- **Firewall.** Each engagement has one security group, `registrar-eng-<id>`. The first launch creates it:
+  inbound 22/80/443 from the relay and from the guacd source, egress as the settings say. Its last step
+  tags the group `registrar-finished`. A group without that tag was left halfway: the next launch finishes it
+  first, and no server starts behind it until then. Later launches join the group, and `set_firewall_rules`
+  edits it for every server at once. Rules take IPv4 addresses.
+- **Image.** `ubuntu-22-04-x64`, `ubuntu-24-04-x64` and `debian-12-x64` mean the publisher's newest AMI.
+  An AMI id of the region works too.
+- **Address.** EC2 takes the public address back when a server stops. Registrar then shows none, and asks EC2
+  for the current one each time somebody opens a session.
+- **Nothing is replaced silently.** An unknown size, image or region is refused, never swapped for another.
+- **Region.** Registrar works in the one configured region. Destroy its servers before you change it.
 
 The provider is chosen per action (`"provider"` in the request body); `"null"` is the default no-op
 backend. An unknown provider slug falls back to the `null` backend.
@@ -259,6 +295,60 @@ digits or hyphens, with no hyphen at either end. The driver refuses any other na
 A create succeeds only after Incus creates and starts the instance. If the start fails, the driver deletes
 the new instance, and the inventory gets no row. A destroy of an instance that Incus no longer has succeeds,
 so its row is marked destroyed.
+
+---
+
+## Remote sessions
+
+**SSH** on a server opens its terminal in the browser. Registrar bridges a WebSocket to `guacd` (the
+Guacamole daemon, 1.6), which you run next to lotek. Sessions work on lotek's default single-process server,
+where each one holds a thread. They do not work with `[app].workers` above 1: the gunicorn worker class lotek
+then uses answers the WebSocket handshake a second time, and every session ends with "the connection was
+lost". Leave it at 1 until lotek-core changes that worker class.
+
+- **Open.** Needs write access and the operator capability on an engagement of the server. The session
+  belongs to that engagement: nobody on another one the server is linked to sees it, joins it or plays its
+  recording. Who operates on several of them opens it for the one that was linked first. Paste or load the
+  private key, or leave it empty and type the password in the terminal. The key travels in the first
+  message, goes to guacd, and is not stored or logged.
+- **Share.** A session starts private. Its opener can let others in the engagement **watch** or **control**
+  it, and take that back at any time: whoever it no longer covers is cut off within seconds. Who drives a
+  shared session acts with the opener's login. Driving needs the operator capability, watching the read
+  scope. Every participant sees who else is there.
+- **Revoke.** Somebody who is demoted, deactivated or taken off the engagement is out of their open sessions
+  too. So is everybody when the server is taken off the engagement. Nothing they type, click, paste or
+  upload after that reaches the server: lotek is asked before each message that drives. Their screen, and a
+  download that is already running, end within seconds.
+- **Clipboard.** Text copied in the session reaches the operator's clipboard, where the browser allows it
+  (that needs HTTPS), and always the Clipboard drawer. Theirs stays with them: they paste it into the drawer
+  and send it, then Ctrl+Shift+V pastes it in the terminal. Everybody who controls the session can paste what
+  was sent, so the page that opened the session refuses to send the key and passphrase it was opened with.
+- **Files.** The drawer browses the server over SFTP, downloads on click and uploads into the open folder.
+  Only the opener has it, with the opener's rights on the server. A file sent from inside the terminal is
+  refused.
+- **Keyboard.** The terminal takes every key. Ctrl+Alt+Shift gives the keyboard back to the page.
+- **End.** The session lives in guacd until the last participant leaves. Reloading the page leaves it.
+
+### Recordings
+
+The setting **Record remote sessions** is `off`, `disk` or `s3` (lotek's object store). With it on, the page
+says so before anyone connects, and a session that cannot be recorded does not open.
+
+- Each participant's screen is one recording, so none is missing when the opener leaves first.
+- It holds the screen only. Clipboard, files and keystrokes are left out, but a secret printed on the
+  screen is on the recording.
+- **Session recordings** on the dashboard lists and plays them. Who may read the engagement the session
+  belonged to may play it, also after the server moved or is gone. Each replay is audited.
+- On disk they are in `registrar-recordings/` of the instance folder, readable by lotek's user only. With
+  `s3` the file moves there when the participant leaves. If the store does not take it (over 100 MB, or
+  down), it stays on disk. One recording ends its connection at 1 GiB.
+- Nothing deletes recordings. Plan for that before you switch it on.
+
+### What is audited
+
+`connect` (open, close, failed, with the mode), `share_session`, `file_upload` and `file_download` (the path,
+never the content, cut after 200 characters with a note) and `play_recording`, each with the session, locally
+and in the core trail.
 
 ---
 
@@ -277,8 +367,9 @@ so its row is marked destroyed.
 - **Tenancy is the host's.** Registrar stores no authorization data. Transient servers are
   engagement-scoped through the host seam; static org infra is admin-only. A mounted host-hook failure
   fails **closed** (empty visibility, no operate capability); standalone degrades to a single local admin.
-- **The SSH WebSocket authenticates for itself.** When mounted, it closes before any lookup unless the
-  host names a user. It then applies the same read rule as the SSH page.
+- **The session WebSockets authenticate for themselves.** When mounted, the one that opens a session and
+  the one that joins it close before any lookup unless the host names a user. They ask again while the
+  session runs, each time before they apply the rules for opening or joining.
 - **`registrar_audit` is insert-only** — no UPDATE, no DELETE path exists in code.
 - **Reconcile flags drift, it does not reconcile destructively.** A transient server missing from the
   provider is marked `missing`; it is never auto-destroyed on an unreachable provider.

@@ -4,7 +4,8 @@ A driver is an ABC; concrete backends implement it. The MVP ships one **in-memor
 (``null``) so the whole gate/audit/staging machinery is exercised without any egress or credentials.
 
 Real backends:
-- ``LibcloudCompute``: DigitalOcean, Vultr, AWS, Azure via apache-libcloud (a hard dependency).
+- ``LibcloudCompute``: DigitalOcean, Vultr, Azure via apache-libcloud (a hard dependency).
+- ``registrar.aws.AwsCompute``: AWS EC2, on top of ``LibcloudCompute``.
 - ``IncusCompute``: Incus VMs via the Incus REST API over a Unix socket (no extra dep).
 - ``LibcloudDns``: DigitalOcean DNS, GoDaddy, Namecheap via apache-libcloud DNS module.
 - ``NameComDns``: name.com REST API (no libcloud driver exists for name.com).
@@ -70,7 +71,8 @@ def _size_label(s) -> str:
     carries only ``id``)."""
     sid = str(getattr(s, "id", "") or getattr(s, "name", "") or "")
     bits = []
-    vcpus = (getattr(s, "extra", {}) or {}).get("vcpus")
+    extra = getattr(s, "extra", {}) or {}
+    vcpus = extra.get("vcpus") or extra.get("vcpu")  # DigitalOcean / EC2
     if vcpus:
         bits.append(f"{vcpus} vCPU")
     ram = getattr(s, "ram", None)
@@ -122,6 +124,17 @@ class ComputeDriver(ABC):
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict: ...
     @abstractmethod
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict: ...
+
+    # True when a node gets its provider firewall at launch (EC2 security groups) instead of by tag. The
+    # service then calls ``ensure_firewall`` before ``create_node``, so no node starts without one.
+    firewall_at_boot = False
+
+    # False when the provider may give a node's address to somebody else once the node stops. The service
+    # then forgets the address on a stop and asks the provider before it connects anybody.
+    address_survives_stop = True
+
+    def ensure_firewall(self, tag: str, *, rules: list[dict]) -> None:  # noqa: B027 - a no-op by default
+        """Create the engagement firewall with ``rules`` if there is none. Never edits an existing one."""
 
     # Catalog probes for the provision form's dropdowns (slice 3). Default empty so a backend that cannot
     # enumerate (e.g. Incus) simply contributes nothing; the null + libcloud backends override.
@@ -192,7 +205,8 @@ class NullCompute(ComputeDriver):
         return info
 
     def destroy_node(self, provider_ref: str) -> bool:
-        return self._nodes.pop(provider_ref, None) is not None
+        self._nodes.pop(provider_ref, None)  # kept per process, so an older dry-run node is gone already
+        return True
 
     def start_node(self, provider_ref: str) -> NodeInfo:
         n = self._nodes.get(provider_ref)
@@ -322,6 +336,7 @@ class IncusCompute(ComputeDriver):
     """
 
     name: str = "incus"
+    address_survives_stop = False  # a DHCP lease
 
     def __init__(self):
         self._socket = os.environ.get("REGISTRAR_INCUS_SOCKET", "/var/lib/incus/unix.socket")
@@ -480,11 +495,12 @@ class LibcloudCompute(ComputeDriver):
             raise ValueError(f"unsupported libcloud provider: {provider!r}")
         key = _provider_secret(provider, "key", secrets)
         secret = _provider_secret(provider, "secret", secrets)
-        region = _provider_secret(provider, "region", secrets) or "nyc1"
+        self._region = _provider_secret(provider, "region", secrets) or "us-east-1"  # only AWS reads it
         cls = _lc_compute_driver(getattr(_LC_Compute, lc_name))
         kw: dict = {}
         if provider == "aws":
-            kw["region"] = region
+            kw["region"] = self._region
+            kw["signature_version"] = "4"  # libcloud still signs the older regions with version 2
         elif provider == "azure":
             kw["subscription_id"] = secret
             secret = os.environ.get("REGISTRAR_AZURE_APP_SECRET", "")
@@ -526,11 +542,7 @@ class LibcloudCompute(ComputeDriver):
         if ssh_key_ids:
             kw["ex_ssh_key_ids"] = ssh_key_ids
         if user_data:
-            # DigitalOcean takes ex_user_data; EC2 takes ex_userdata. Pass the one the driver has.
-            if self._provider == "aws":
-                kw["ex_userdata"] = user_data
-            else:
-                kw["ex_user_data"] = user_data
+            kw["ex_user_data"] = user_data
         if tags:
             kw["ex_tags"] = list(tags)
         node = self._driver.create_node(name=name, size=sz, image=img, location=loc, **kw)
@@ -555,21 +567,17 @@ class LibcloudCompute(ComputeDriver):
         return self._to_info(node)
 
     def upload_ssh_key(self, *, name: str, public_key: str) -> dict:
-        # libcloud exposes ex_import_keypair_from_string on EC2; DO uses ex_create_ssh_key
         if hasattr(self._driver, "ex_create_ssh_key"):
             key = self._driver.ex_create_ssh_key(name=name, ssh_key_pub=public_key)
             return {"id": str(key.id), "name": key.name}
-        if hasattr(self._driver, "ex_import_keypair_from_string"):
-            key = self._driver.ex_import_keypair_from_string(name=name, key_material=public_key)
-            return {"name": key.name}
         raise NotImplementedError(f"SSH key upload not supported for provider {self._provider!r}")
 
     def set_firewall_rules(self, provider_ref: str, *, rules: list[dict]) -> dict:
         """Apply an engagement firewall.
 
         ``provider_ref`` is the engagement tag (``eng-<id>``), not a droplet id: DigitalOcean
-        firewalls attach by tag, so one update covers every droplet the engagement owns. EC2
-        security groups stay unimplemented until phase 4.
+        firewalls attach by tag, so one update covers every droplet the engagement owns. EC2 does
+        the same through a security group (``registrar.aws``).
         """
         if self._provider != "digitalocean":
             raise NotImplementedError(
@@ -798,12 +806,24 @@ for _p in ("godaddy", "namecheap"):
 _DNS["digitalocean"] = lambda: LibcloudDns("digitalocean")  # type: ignore[assignment]
 
 
+def firewall_at_boot(provider: str) -> bool:
+    """Whether the provider's driver gives a tagged node its firewall at launch. Asked of the class, because
+    a page that only lists servers has no credentials to build the driver with."""
+    if provider == "aws":
+        from registrar.aws import AwsCompute  # imports this module
+        return AwsCompute.firewall_at_boot
+    return _COMPUTE.get(provider, ComputeDriver).firewall_at_boot
+
+
 def get_compute(provider: str = "null", secrets: dict | None = None) -> ComputeDriver:
     """Resolve a compute driver. ``secrets`` (host settings) is forwarded to drivers that take it.
 
     The null and incus backends ignore it. A libcloud backend reads its token from ``secrets`` first
     and falls back to the environment.
     """
+    if provider == "aws":
+        from registrar.aws import AwsCompute  # imports this module
+        return AwsCompute(secrets=secrets)
     if provider in _LC_PROVIDER_MAP:
         return LibcloudCompute(provider, secrets=secrets)
     fac = _COMPUTE.get(provider, NullCompute)

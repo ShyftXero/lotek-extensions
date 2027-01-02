@@ -61,7 +61,7 @@ What #415 adds to this seam, in order of how little it disturbs the ABC:
 2. **`set_firewall_rules` gets a real DigitalOcean implementation.** The verb and ABC method already
    exist; `LibcloudCompute.set_firewall_rules` currently raises `NotImplementedError`. DigitalOcean's
    libcloud driver exposes `ex_create_firewall` / `ex_get_firewall` / `ex_update_firewall`. See the
-   tag-based model in section 4. EC2 (security groups) stays `NotImplementedError` until phase 4.
+   tag-based model in section 4. EC2 uses a security group (section 11).
 3. **IP rotation is two existing-shaped verbs, not a new axis.** `rotate_ip` on `ComputeDriver`
    (confirm-tier): release the droplet's current public IP / reserved IP and assign a fresh one via
    the DigitalOcean reserved-IP API (`ex_create_floating_ip` / `ex_attach_floating_ip` in libcloud),
@@ -170,9 +170,9 @@ This is the one genuinely new surface and the one real integration risk. The dec
   exact shape this needs. Reuse the pattern; do not introduce SocketIO for this (SocketIO is for the
   fan-out emit bus, not a raw byte bridge). `flask-sock` must be added to Registrar's own
   dependencies (see risk 2: it is in the host venv but not the extension's).
-- **The session lives on guacd, not the browser.** A browser reload or a slept laptop reconnects to
-  the same guacd-side connection, so the session does not drop. This is a guacd property we get for
-  free by keeping guacd stateful and the Flask side a thin bridge.
+- **The session lives on guacd, not the browser,** until its LAST participant leaves (corrected in
+  phase 4, checked against guacd 1.6.0). A reload of the only open page therefore ends it. A session with
+  somebody else in it goes on.
 - **Frontend:** `guacamole-common-js` on a canvas in the Registrar server-detail view. Attach mouse
   and keyboard, map resize to a guacd `size` instruction, and reuse the core runner **Pop Out** and
   **Fullscreen** pattern (`runner_detail.html`) rather than inventing one.
@@ -288,6 +288,10 @@ sequenceDiagram
   thread pool and starve HTTP on a dev box. **Decision:** the guac tunnel is a gevent-deployment
   feature; document that embedded remote access requires the gunicorn/gevent entrypoint, and cap
   concurrent sessions defensively. This is not a blocker for production, it is a dev-mode caveat.
+- **Corrected in phase 4: it is the other way round.** With `[app].workers` above 1, lotek starts gunicorn with
+  `geventwebsocket.gunicorn.workers.GeventWebSocketWorker`. That worker answers the WebSocket handshake
+  itself, and `flask-sock` answers it again, so no session connects. The default single-process server works,
+  with one thread per session. Plain `gunicorn -k gevent` works too, but lotek does not start that.
 
 *How verified:* read `src/app/wsgi.py`, `src/app/sockets.py`, `src/app/terminal_ws.py`; listed the
 host venv site-packages for `flask_sock` / `gevent` / `simple_websocket`.
@@ -360,4 +364,20 @@ listed both venvs' site-packages; read the extension `pyproject.toml`.
 3. **Network and DNS:** A-record set/swap and public IP rotation through the libcloud `DnsDriver` and
    the provider IP APIs.
 4. **Breadth:** AWS driver (libcloud), multi-user view/control sharing, session recording, clipboard
-   and file transfer.
+   and file transfer. Section 11 says how it was built.
+
+---
+
+## 11. Phase 4 as built
+
+- **The ABC held, with one addition.** DigitalOcean attaches a firewall by tag, before or after a launch.
+  EC2 wants the security group AT launch. So a driver may say `firewall_at_boot`, and the service then calls
+  `ensure_firewall` before `create_node`. The default is a no-op, so no other driver changed.
+- **Sharing is guacd's own join.** `select <connection id>` joins a live connection, from any worker.
+  Registrar stores the id, whom the opener lets in, and who is there. It keeps no registry of sockets.
+- **Sharing is the opener's decision**, not a right of every operator, because a participant acts with the
+  opener's login.
+- **The bridge parses, it does not pass bytes.** It lets only known instructions through to guacd, strips
+  clipboard and files from what a watcher and a recording get, and audits each file by its path.
+- **Recording happens in the bridge,** in the format guacamole-common-js replays. guacd can record too, but
+  only to its own disk, out of reach of the tenancy rule and of the object store.

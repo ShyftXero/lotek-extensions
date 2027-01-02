@@ -1,91 +1,140 @@
 {% extends registrar_base %}
-{% block title %}SSH — {{ server_name }}{% endblock %}
-{% block appbar_title %}SSH {{ server_name }}{% endblock %}
+{% block title %}SSH: {{ server.name }}{% endblock %}
+{% block appbar_title %}SSH {{ server.name }}{% endblock %}
 {% block head_extra %}
 <style>
-  .ssh-wrap{max-width:1100px;margin:0 auto;padding:20px}
-  .ssh-bar{display:flex;gap:8px;align-items:center;margin:0 0 10px}
-  .ssh-bar button{padding:5px 12px;border:1px solid #24505a;background:#102028;color:#dfe9f0;border-radius:4px;cursor:pointer}
-  #ssh-screen{background:#000;border:1px solid #1c2a35;width:100%;height:70vh;position:relative;overflow:hidden}
-  #ssh-screen canvas{display:block}
-  body.popout .cr-appbar{display:none}
-  body.popout .ssh-wrap{max-width:none;padding:0}
-  body.popout #ssh-screen{height:100vh;border:0}
+  .rs{max-width:1200px;margin:0 auto;padding:20px;box-sizing:border-box;width:100%}
+  .rs [hidden]{display:none !important}
+  .rs-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 10px;font-size:13px}
+  .rs-bar .grow{flex:1 1 120px;min-width:0;color:#9fb2c0;overflow-wrap:anywhere}
+  .rs button,.rs select{padding:7px 12px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;cursor:pointer;font-size:13px}
+  .rs button.go{border-color:#2f6b3f;background:#12341f;color:#8ff0b0}
+  .rs :focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
+  #rs-status{color:#8ff0b0}#rs-status.bad,#rs-note.bad,#rs-clip-note.bad{color:#ff9db0}
+  .rs-rec{color:#ff9db0;font-size:12px;border:1px solid #6b2f3a;border-radius:4px;padding:2px 7px}
+  .rs-main{display:none;gap:12px;height:70vh;min-height:320px}
+  .rs.active .rs-main{display:flex}.rs.active .rs-start{display:none}
+  .rs-tools{display:none}.rs.live .rs-tools{display:contents}
+  #rs-files-open{display:none}.rs.files #rs-files-open{display:inline-block}
+  #rs-screen{flex:1 1 auto;min-width:0;background:#000;border:1px solid #1c2a35;overflow:hidden;position:relative}
+  #rs-side{flex:0 0 280px;overflow:auto;border:1px solid #1d3346;border-radius:6px;background:#0b141d;padding:12px;box-sizing:border-box;font-size:13px}
+  #rs-side h2,.rs-start h2{font-size:14px;margin:0 0 8px}
+  .rs textarea,.rs input[type=text],.rs input[type=password]{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px}
+  .rs textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  .rs-list{list-style:none;margin:8px 0;padding:0}
+  .rs-list button{width:100%;text-align:left;border:0;background:none;padding:6px 4px;overflow-wrap:anywhere}
+  .rs-list button:hover{background:#12283a}.rs-list .dir{color:#8fd0f0}
+  .rs-start{max-width:640px}.rs-start section{margin:0 0 26px}
+  .rs-start label{display:block;margin:0 0 12px;color:#9fb2c0;font-size:12px}
+  .rs-start label input,.rs-start label textarea{margin-top:4px}
+  .rs-help{color:#97abb9;font-size:12px;line-height:1.5;margin:0 0 12px}
+  .rs-live{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid #16293a;font-size:13px}
+  .rs-live a{margin-left:12px}
+  .rs-file{display:inline-block;position:relative;overflow:hidden}
+  .rs-file span{display:inline-block;padding:7px 12px;border:1px solid #27455c;background:#0d1a26;color:#dfe9f0;border-radius:5px;font-size:13px;cursor:pointer}
+  .rs-file input{position:absolute;inset:0;opacity:0;cursor:pointer}
+  .rs-file input:focus-visible+span{outline:2px solid #37c9d6}
+  .rs:fullscreen{max-width:none;background:#0a0f14;display:flex;flex-direction:column}
+  .rs:fullscreen .rs-main{flex:1 1 auto;height:auto}
+  body.popout .cr-appbar{display:none}body.popout .rs{max-width:none;padding:8px}
+  body.popout .rs-main{height:calc(100vh - 70px)}
+  @media(max-width:700px){.rs{padding:12px}.rs-main{flex-direction:column;height:78vh}#rs-side{flex:0 1 45%}}
 </style>
 {% endblock %}
 {% block content %}
-<div class="ssh-wrap">
-  <div class="ssh-bar">
-    <strong>{{ server_name }}</strong>
-    <span style="color:#7f93a3;font-size:12px">{{ server_ip }}</span>
-    <button type="button" id="ssh-popout">{{ 'Open main' if popout else 'Pop out' }}</button>
-    <button type="button" id="ssh-full">Fullscreen</button>
+<div class="rs" id="remote" data-config='{{ config|tojson }}' data-csrf="{{ csrf_token() if csrf_token is defined else '' }}">
+  <div class="rs-bar">
+    <strong>{{ server.name }}</strong>
+    <span style="color:#97abb9">{{ server.ip or '' }}</span>
+    {% if recorded %}<span class="rs-rec">Recorded</span>{% endif %}
+    <span id="rs-status" role="status"></span>
+    <button type="button" id="rs-again" hidden>{{ 'Join again' if config.join else 'Start over' }}</button>
+    <span class="rs-tools">
+      <span class="grow">In session: <span id="rs-people">you</span></span>
+      {% if config.opener %}
+      <label>Sharing
+        <select id="rs-share">
+          <option value="off">Only me</option>
+          <option value="view">Others can watch</option>
+          <option value="control">Others can control</option>
+        </select>
+      </label>
+      {% endif %}
+      {% if mode == 'control' %}
+      <button type="button" id="rs-clip-open">Clipboard</button>
+      <button type="button" id="rs-files-open">Files</button>
+      {% endif %}
+      {% if not popout %}<button type="button" id="rs-popout">Pop out</button>{% endif %}
+      <button type="button" id="rs-full">Fullscreen</button>
+      <button type="button" id="rs-leave">Leave</button>
+    </span>
   </div>
-  <div id="ssh-screen" tabindex="0" role="application" aria-label="SSH session to {{ server_name }}">
-    <canvas id="ssh-canvas"></canvas>
+
+  {% if not config.join %}
+  <div class="rs-start">
+    {% if live %}
+    <section>
+      <h2>Live sessions</h2>
+      {% for s in live %}
+      <div class="rs-live">
+        <span>{{ s.opened_by }}, since {{ s.at }} UTC<br>
+          <span style="color:#97abb9;font-size:12px">In session: {{ s.people|map(attribute='name')|join(', ') }}</span></span>
+        <span>
+          {% if s.can_view %}<a href="{{ url_for('registrar_tunnel.session_page', session_id=s.id, mode='view') }}">Watch</a>{% endif %}
+          {% if s.can_control %}<a href="{{ url_for('registrar_tunnel.session_page', session_id=s.id, mode='control') }}">Take control</a>{% endif %}
+          {% if not s.can_view %}<span style="color:#97abb9">not shared</span>{% endif %}
+        </span>
+      </div>
+      {% endfor %}
+    </section>
+    {% endif %}
+    <section>
+      <h2>New session</h2>
+      {% if not can_open %}
+      <p class="rs-help">You can see this server but not operate it, so you cannot open a session. You can watch one that its opener shares.</p>
+      {% elif not server.ip %}
+      <p class="rs-help">This server has no address now. It is still booting, or it is stopped. Reload the page when it runs.</p>
+      {% else %}
+      <form id="rs-open" autocomplete="off">
+        <label>Username <input type="text" name="username" value="operator" required></label>
+        <label>Private key <textarea name="private_key" rows="4" spellcheck="false" placeholder="Paste the whole key file, first and last line included"></textarea></label>
+        <span class="rs-file"><input type="file" id="rs-keyfile" aria-label="Load the key from a file"><span>Load key from file</span></span>
+        <p class="rs-help" style="margin-top:8px">
+          Leave it empty to type a password in the session instead. The key is used for this session only and is not stored.
+        </p>
+        <label>Key passphrase <input type="password" name="passphrase" autocomplete="off"></label>
+        {% if recorded %}<p class="rs-help">The screen of this session is recorded.</p>{% endif %}
+        <button type="submit" class="go">Connect</button>
+      </form>
+      {% endif %}
+    </section>
   </div>
-  <p style="color:#7f93a3;font-size:12px">
-    The session is bridged to guacd. A reload reconnects. Credentials never leave the handshake.
-  </p>
+  {% endif %}
+
+  <div class="rs-main">
+    <div id="rs-screen" tabindex="0" role="application"
+         aria-label="Remote screen of {{ server.name }}. Press Ctrl, Alt and Shift together to leave it."></div>
+    <aside id="rs-side" hidden>
+      <div id="rs-clip-panel" hidden>
+        <h2><label for="rs-clip">Clipboard</label></h2>
+        <textarea id="rs-clip" rows="8" spellcheck="false"></textarea>
+        <p class="rs-help">Text copied in the session shows up here and in your own clipboard. Yours stays with you until you paste it here and send it. Everybody who controls the session can then paste it.</p>
+        <button type="button" id="rs-clip-send" class="go" disabled>Send to session</button>
+        <p class="rs-help" id="rs-clip-note" role="status"></p>
+      </div>
+      <div id="rs-files-panel" hidden>
+        <h2>Files</h2>
+        <code id="rs-path" style="overflow-wrap:anywhere">/</code>
+        <ul class="rs-list" id="rs-files"></ul>
+        <p class="rs-help" id="rs-note" role="status"></p>
+        <span class="rs-file"><input type="file" id="rs-upload" multiple aria-label="Upload to this folder"><span>Upload here</span></span>
+      </div>
+    </aside>
+  </div>
 </div>
 {% endblock %}
 {% block body_extra %}
-<script>
-(function () {
-  const popout = {{ 'true' if popout else 'false' }};
-  if (popout) document.body.classList.add('popout');
-  const screen = document.getElementById('ssh-screen');
-  const canvas = document.getElementById('ssh-canvas');
-  const ctx = canvas.getContext('2d');
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = proto + '//' + location.host + {{ ws_path|tojson }};
-
-  function fit() {
-    canvas.width = screen.clientWidth;
-    canvas.height = screen.clientHeight;
-  }
-  fit();
-  window.addEventListener('resize', fit);
-
-  // Phase 1 draws the stream as text the tunnel forwards. guacamole-common-js replaces this canvas
-  // once the guacd display stream is wired; the socket, the pop out and the fullscreen stay.
-  const term = [];
-  function paint(line) {
-    term.push(line);
-    if (term.length > 200) term.shift();
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#dfe9f0';
-    ctx.font = '14px ui-monospace, monospace';
-    term.slice(-40).forEach((row, i) => ctx.fillText(row, 8, 20 + i * 16));
-  }
-
-  let socket = null;
-  function connect() {
-    const url = wsUrl + '?w=' + canvas.width + '&h=' + canvas.height;
-    socket = new WebSocket(url);
-    socket.addEventListener('open', () => paint('connected'));
-    socket.addEventListener('message', (ev) => paint(String(ev.data)));
-    socket.addEventListener('close', () => paint('disconnected'));
-  }
-  connect();
-
-  screen.addEventListener('keydown', (ev) => {
-    if (!socket || socket.readyState !== 1) return;
-    socket.send(ev.key.length === 1 ? ev.key : '');
-    ev.preventDefault();
-  });
-
-  document.getElementById('ssh-popout').addEventListener('click', () => {
-    const url = new URL(location.href);
-    if (popout) { url.searchParams.delete('popout'); location.href = url.toString(); return; }
-    url.searchParams.set('popout', '1');
-    window.open(url.toString(), 'registrar-ssh-' + {{ server_id|tojson }}, 'width=1100,height=760');
-  });
-  document.getElementById('ssh-full').addEventListener('click', () => {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else screen.requestFullscreen();
-  });
-})();
-</script>
+{% if popout %}<script>document.body.classList.add('popout');</script>{% endif %}
+<script src="{{ url_for('registrar_tunnel.static', filename='lib/guacamole-common.min.js') }}"></script>
+<script src="{{ url_for('registrar_tunnel.static', filename='remote.js') }}"></script>
 {% endblock %}

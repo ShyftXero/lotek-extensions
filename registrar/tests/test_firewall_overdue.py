@@ -90,12 +90,22 @@ def test_self_served_firewall_clears_the_flag(session_factory):
 
 
 def test_untagged_node_stays_flagged_after_the_engagement_firewall(session_factory):
-    # Bound to the engagement, but created without its tag: the firewall never reaches this node.
+    # Bound to the engagement, but its node has no tag (a row from before every bound create got one): the
+    # firewall never reaches this node.
     with session_factory() as db:
-        _run(db, "create_node", {"name": "box"})
-        _age_all(db)
+        _server(db, firewall_tag=None)
         _run(db, "set_firewall_rules", {"provider_ref": f"eng-{ENG}", "source": "10.0.0.1/32"})
         assert len(_overdue(db)) == 1
+
+
+def test_a_bound_create_is_covered_without_naming_its_engagement_in_the_args(session_factory):
+    # The machine API names the engagement next to the args. The caller's own tags do not displace the tag.
+    with session_factory() as db:
+        _run(db, "create_node", {"name": "box", "tags": ["c2"]})
+        _age_all(db)
+        assert len(_overdue(db)) == 1
+        _run(db, "set_firewall_rules", {"provider_ref": f"eng-{ENG}", "source": "10.0.0.1/32"})
+        assert _overdue(db) == set()
 
 
 @pytest.mark.parametrize("outcome", ["pending", "rejected", "failed"])
