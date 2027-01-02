@@ -365,6 +365,10 @@ class VulnerabilityTemplate(Base, TimestampMixin):
     # access to the destination engagement, against a template they named. Authoring stays available to
     # agents; silent cross-tenant adoption does not.
     machine_authored: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # The CVEs this write-up is about (``CVE-YYYY-NNNN``, normalized). Promotion matches a finding's CVE
+    # here BEFORE it consults ``ScribbleVulnMap`` -- see ``promote._matched_template``. Nullable: a row
+    # from before this column reads NULL, so every read uses ``template.cve_ids or []``.
+    cve_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=True)
 
     tags: Mapped[list[Tag]] = relationship(secondary="scribble_template_tags")
 
@@ -530,6 +534,13 @@ class BoardFinding(Base, TimestampMixin):
     # reads NULL -- every read uses ``finding.source_facts or {}``, never this column bare.
     source_facts: Mapped[dict] = mapped_column(JSON, default=dict, nullable=True)
 
+    # Every scan finding this row stands for, ``[{"title": …, "cves": ["CVE-…"]}]``, the one that made it
+    # first. Two findings on one host that resolve to one template share a row, and ``source_facts`` keeps
+    # only the last of them: without this, a repeat scan whose template has changed since could not find the
+    # row. Written by ``promote.py`` alone. NULL on a row from before the column: read it through
+    # ``promote.observations``, never bare.
+    observed_as: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
     # Structured references (#624): a JSON list of ``{label, url, source, suppressed}`` VALUE OBJECTS (not
     # a child entity -- references have no lifecycle/evidence of their own). Promote UNIONS the matched
     # library template's ``references`` + the scan ``DTO.references``, deduped by normalized url,
@@ -570,10 +581,18 @@ class BoardFinding(Base, TimestampMixin):
     # exploiteer extension, and standalone scribble may run with no exploiteer at all -- so a stored
     # ``kev=true`` with no ``as_of`` is a lie the moment the catalog moves (#495 / standing-prose honesty).
     # Shape: ``{"as_of": <iso>, "source": "exploiteer|cisa-kev|first-epss", "cves": {"CVE-…": {"kev":
-    # bool, "kev_date_added": …, "epss": 0.0-1.0, "epss_percentile": …}}}``. Built by the enrichment seam
+    # bool | null, "kev_date_added": …, "epss": 0.0-1.0, "epss_percentile": …}}}``. A null ``kev`` means that
+    # the KEV feed did not answer, never "not in KEV". Built by the enrichment seam
     # (``scribble.metadata.build_threat_intel``) from exploiteer's verdict feed when mounted; degrades to
     # NULL when absent. Nullable; every read uses ``finding.threat_intel`` guarded.
     threat_intel: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # What the host's CVE-detail sources said about this finding's CVEs, as ONE DATED SNAPSHOT like
+    # ``threat_intel`` above: ``{"as_of": <iso date>, "health": {source: status}, "cves": {"CVE-…":
+    # {description, remediation, references, fixed_versions, cvss_score, source, retrieved_at}}}``.
+    # Present whenever a lookup was MADE, even one that found nothing: ``health`` is how the finding page
+    # tells "no source knows this CVE" from "the source was down". NULL means nobody looked.
+    cve_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     engagement: Mapped[ReportBoard] = relationship(back_populates="findings")
     group: Mapped[FindingGroup | None] = relationship(back_populates="findings")

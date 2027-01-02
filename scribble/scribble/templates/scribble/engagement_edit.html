@@ -94,8 +94,8 @@
       <label class="scribble-consent-toggle">
         <input type="checkbox" name="threat_intel_egress_consent"
                {% if engagement.threat_intel_egress_consent %}checked{% endif %} />
-        Enrich findings with KEV / EPSS threat intel
-        <span class="muted">(sends each CVE to public feeds — off by default)</span>
+        Enrich findings with KEV / EPSS threat intel and CVE details
+        <span class="muted">(sends each CVE to public feeds and the configured CVE-detail sources, off by default)</span>
       </label>
     </div>
 

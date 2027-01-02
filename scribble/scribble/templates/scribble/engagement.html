@@ -229,6 +229,8 @@
   {% endif %}
 </div>
 
+{% with back = "board" %}{% include "scribble/_severity_proposals.html" %}{% endwith %}
+
 {# View toggle: the SAME findings grouped three ways. "Group by:" names the axis so the section
    placement (Section / No section) reads as ONE grouping and the derived pivots (Vulnerability / Host)
    as the others — they no longer compete as unrelated terms. Shown only when there are findings to
@@ -313,7 +315,8 @@
     </div>
     <ul class="scribble-board-findings" data-group-id="{{ group.id }}">
       {% for f in entry.findings %}
-      <li class="scribble-board-finding{% if not f.include_in_report %} is-excluded{% endif %}"
+      <li class="scribble-board-finding{% if not f.include_in_report %} is-excluded{% endif %}{% if f.id in flagged %} has-proposal{% endif %}"
+          {% if f.id in flagged %}title="Severity may be too low: {{ flagged[f.id] }}"{% endif %}
           draggable="true" data-finding-id="{{ f.id }}"
           data-move-url="{{ url_for('scribble_api.move_finding', finding_id=f.id) }}">
         {% if scribble_can_write %}<input type="checkbox" class="scribble-finding-check" aria-label="Select finding for bulk move" />{% endif %}
@@ -349,7 +352,8 @@
     </div>
     <ul class="scribble-board-findings" data-group-id="">
       {% for f in ungrouped %}
-      <li class="scribble-board-finding{% if not f.include_in_report %} is-excluded{% endif %}"
+      <li class="scribble-board-finding{% if not f.include_in_report %} is-excluded{% endif %}{% if f.id in flagged %} has-proposal{% endif %}"
+          {% if f.id in flagged %}title="Severity may be too low: {{ flagged[f.id] }}"{% endif %}
           draggable="true" data-finding-id="{{ f.id }}"
           data-move-url="{{ url_for('scribble_api.move_finding', finding_id=f.id) }}">
         {% if scribble_can_write %}<input type="checkbox" class="scribble-finding-check" aria-label="Select finding for bulk move" />{% endif %}
@@ -539,6 +543,7 @@
   }
   .scribble-board-finding.is-dragging { opacity: .3; border-style: dashed; }
   .scribble-board-finding.is-excluded { opacity: .6; }
+  .scribble-board-finding.has-proposal { border-color: var(--danger, #ff6b6b); box-shadow: 0 0 0 1px var(--danger, #ff6b6b); }
   .scribble-board-finding-delete-form { margin: 0 0 0 auto; }
   .scribble-board-finding-delete {
     padding: 2px 9px; line-height: 1; font-size: 14px; color: var(--muted);
