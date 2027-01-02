@@ -1,6 +1,6 @@
 """Serving a file we did not write — the ONE place download responses are built.
 
-Both the authenticated route and the anonymous share route come through here, deliberately. Two
+Every route that serves a file comes through here, deliberately. Two
 builders would be two chances to forget a header, and the headers ARE the security control: this
 extension accepts arbitrary bytes, so the rule is that nothing user-supplied ever gets to run in
 lotek's origin.
@@ -27,13 +27,13 @@ from urllib.parse import quote
 
 from flask import Response
 
-from bugreport.models import INLINE_SAFE_TYPES, Attachment
+from bugreport.models import INLINE_SAFE_TYPES, Attachment, PendingUpload
 from bugreport.service import StorageError
 
 _log = logging.getLogger(__name__)
 
 
-def _disposition(row: Attachment) -> str:
+def _disposition(row: Attachment | PendingUpload) -> str:
     kind = "inline" if row.content_type in INLINE_SAFE_TYPES else "attachment"
     # RFC 6266/5987: a plain `filename=` for ASCII plus `filename*=` for everything else, so a
     # non-ASCII name survives without smuggling quotes or newlines into the header. `filename` was
@@ -47,7 +47,7 @@ def _disposition(row: Attachment) -> str:
     return f"{kind}; filename=\"{quoted}\"; filename*=UTF-8''{utf8}"
 
 
-def send_attachment(row: Attachment, blobs, *, chunk_size: int = 65536) -> Response:
+def send_attachment(row: Attachment | PendingUpload, blobs, *, chunk_size: int = 65536) -> Response:
     """Stream one attachment back with the full header set. Raises ``KeyError`` if the bytes are gone.
 
     Every value the response needs is read from ``row`` EAGERLY, before returning. The body is a

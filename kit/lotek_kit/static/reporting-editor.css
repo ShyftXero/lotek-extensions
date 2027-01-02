@@ -25,3 +25,11 @@
 .fr-editor-status { font-size: 12px; min-height: 14px; }
 .fr-editor-status-error { color: var(--danger); }
 .fr-editor-presence { font-size: 12px; }
+.fr-editor-dialog {
+  width: min(480px, calc(100vw - 24px)); box-sizing: border-box; padding: 14px 16px;
+  border: 1px solid var(--danger); border-radius: 12px; background: var(--card); color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.fr-editor-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.fr-editor-dialog h3 { margin: 0 0 8px; color: var(--danger); }
+.fr-editor-dialog p { margin: 0 0 12px; }

@@ -51,14 +51,15 @@
       "unshared": "Sharing stopped.", "removed": "File deleted."} %}
   {% set _errors = {"invalid": "Something in that form couldn’t be saved — check your input and try again.",
       "no_file": "No file was supplied.",
-      "upload": "That file couldn’t be attached — it may be too large, or the report may have too many files."} %}
+      "upload": "That file couldn’t be attached: it may be too large, or the report may have too many files.",
+      "image_missing": "An image in that report could not be attached. It may have waited too long. Open “Edit / delete” on the report and add the image again."} %}
   {% set _n = _notices.get(request.args.get('notice')) %}
   {% set _e = _errors.get(request.args.get('error')) %}
   {% if _n %}<p class="br-banner br-banner-ok">{{ _n }}</p>{% endif %}
   {% if _e %}<p class="br-banner br-banner-err">{{ _e }}</p>{% endif %}
   <h1>Bug reports</h1>
   <p class="br-muted">
-    Text-only capture. Nothing here is filed anywhere else — it lands in this list, an admin responds,
+    Nothing here is filed anywhere else. It lands in this list, an admin responds,
     and you see what they did.
     {% if standalone %} (standalone: no host identity, so every report is yours){% endif %}
   </p>
@@ -67,9 +68,11 @@
   <h2>File a report</h2>
   <form method="post" action="{{ url_for('bugreport.file_report') }}">
     {{ csrf() }}
+    <input type="hidden" name="submission" value="{{ bugreport_new_submission() }}">
     <input type="text" name="title" placeholder="What is broken, in one line" required
            maxlength="{{ bugreport_max_title }}">
-    <div class="lotek-reporting-editor-wrap br-editor" data-br-editor data-api-base="">
+    <div class="lotek-reporting-editor-wrap br-editor" data-br-editor
+         data-api-base="{{ bugreport_editor_api_base() }}">
       <script type="application/json" class="lotek-reporting-editor-doc-data">{"type":"doc","content":[]}</script>
     </div>
     {#- Progressive enhancement: this textarea IS the body field. With JS the editor mounts and hides
@@ -77,8 +80,9 @@
         so a no-JS client can still file (and never submits an empty body). #}
     <textarea name="body" data-br-body class="br-fallback" rows="5" maxlength="{{ bugreport_max_body }}"
               placeholder="What you did, what happened, what you expected."></textarea>
-    <p class="br-muted" style="font-size:12px;margin:4px 0 0">Rich text supported. To paste an image
-      into the body, file the report first, then edit it (images attach to a saved report).</p>
+    {#- Shown by the script below: without JavaScript there is no editor to paste an image into. #}
+    <p class="br-muted" data-br-hint hidden style="font-size:12px;margin:4px 0 8px">Paste, drop or pick
+      images: PNG, JPEG, GIF or WebP, up to {{ bugreport_max_attachment_mb }} MB each.</p>
     <button type="submit">File it</button>
   </form>
   {% else %}
@@ -212,13 +216,14 @@
   {% endif %}
 
   {% if bugreport_can_write %}
-  {#- Kit reporting editor: mount every create/edit body field and serialize its ProseMirror-JSON into
-      the form's hidden `body` on submit. Assets come from the host's /_kit (core registers lotek_kit;
+  {#- Kit reporting editor: mount every create/edit body field. On submit, wait for running image
+      uploads, serialize the ProseMirror-JSON into the form's hidden `body`, and send the form by `fetch`,
+      so that a failure leaves the draft on the screen. Assets come from the host's /_kit (core registers lotek_kit;
       bugreport's own tests register a shim). A body field mounts WITHOUT a finding-id, so the editor's
       per-finding autosave loop stays off — the form submit is the only persistence. #}
   <style>
     .br-editor { margin: 6px 0; }
-    .br-body img { max-width: 100%; height: auto; }
+    .br-body img { display: block; max-width: 100%; height: auto; margin: 8px 0; }
     .br-body pre { white-space: pre-wrap; word-break: break-word; }
     .br-body blockquote { border-left: 3px solid var(--line, #ccc); margin: 6px 0; padding-left: 10px; }
   </style>
@@ -232,15 +237,69 @@
         el.dataset.brMounted = "1";
         var handle = window.LotekReportingEditor.mount(el);
         var form = el.closest("form");
-        if (!form) return;
-        var hidden = form.querySelector("[data-br-body]");
-        if (hidden) {
-          hidden.style.display = "none";   // JS present: the rich editor is the input; hide the fallback
-          form.addEventListener("submit", function () {
-            hidden.value = JSON.stringify(handle.getDoc());
-          });
-        }
+        var body = form && form.querySelector("[data-br-body]");
+        if (!body) return;
+        body.style.display = "none";   // JS present: the rich editor is the input; hide the fallback
+        var hint = form.querySelector("[data-br-hint]");
+        if (hint) hint.hidden = false;
+        form.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          send(form, body, handle);
+        });
       });
+
+      function send(form, body, handle) {
+        var button = form.querySelector('button[type="submit"]');
+        if (button.disabled) return;
+        button.disabled = true;
+        say(form, "Saving. This waits for images that are still uploading.");
+        // An older kit has no uploadsDone(): the host pins the two packages separately.
+        var uploads = handle.uploadsDone ? handle.uploadsDone() : Promise.resolve(true);
+        uploads.then(function (allAdded) {
+          if (!allAdded) {
+            throw new Error("Not saved yet: an image was not added. Add it again, or save without it.");
+          }
+          body.value = JSON.stringify(handle.getDoc());
+          return fetch(form.action, {
+            method: "POST", credentials: "same-origin", headers: { Accept: "application/json" },
+            body: new FormData(form)
+          }).catch(function () {
+            throw new Error("The connection was lost. Check it, then try again. Your text is still here.");
+          });
+        }).then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (!res.ok || !data.location) throw new Error(reason(res, data));
+            window.location.assign(data.location);
+          });
+        }).catch(function (err) {
+          say(form, err.message, true);
+        }).then(function () {
+          button.disabled = false;
+        });
+      }
+
+      function reason(res, data) {
+        // Our own reasons are sentences. A single word is a code of the host, not for people.
+        if (data.error && data.error.indexOf(" ") > 0) {
+          return "Not saved: " + data.error + ". Your text is still here.";
+        }
+        if (res.status === 403) return "Not saved: you do not have permission.";
+        if (res.status === 404) return "Not saved: this report no longer exists. Copy your text to keep it.";
+        if (res.status >= 500) return "The server could not save this. Wait a moment, then try again. Your text is still here.";
+        return "Not saved: you may no longer be signed in. Copy your text, reload the page and sign in.";
+      }
+
+      function say(form, text, isError) {
+        var el = form.querySelector("[data-br-status]");
+        if (!el) {
+          el = document.createElement("p");
+          el.dataset.brStatus = "";
+          form.insertBefore(el, form.querySelector('button[type="submit"]'));
+        }
+        el.setAttribute("role", isError ? "alert" : "status");
+        el.className = "br-banner " + (isError ? "br-banner-err" : "br-banner-ok");
+        el.textContent = text;
+      }
     })();
   </script>
   {% endif %}
