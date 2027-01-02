@@ -299,7 +299,7 @@ def test_successful_create_gives_a_row_that_its_engagement_may_destroy(incus, se
     with session_factory() as db:
         _self_serve(db, "create_node", {"name": "web"}, engagement)
         row = db.scalars(select(Server)).one()
-        assert (row.provider, row.provider_ref, row.engagement_id) == ("incus", "web", engagement)
+        assert (row.provider, row.provider_ref, row.engagement_ids) == ("incus", "web", [engagement])
         _self_serve(db, "destroy_node", {"provider_ref": "web"}, engagement)
     assert incus.instances == {}
 

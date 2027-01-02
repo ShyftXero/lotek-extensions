@@ -75,7 +75,12 @@ from sqlalchemy.exc import IntegrityError
 
 from scribble import coverage, finding_grouping_adapter, findings_service, host
 from scribble.artifacts_storage import delete_file, guess_content_type
-from scribble.authz import can_view_client_id, can_view_engagement, host_is_mounted
+from scribble.authz import (
+    can_view_client_id,
+    can_view_engagement,
+    filter_visible_engagements,
+    host_is_mounted,
+)
 from scribble.content import schema
 from scribble.deps import (
     client_model,
@@ -827,10 +832,12 @@ def register(api_bp, bp) -> None:
                 {"label": p.name, "builtin": False, "id": str(p.id), "specs_json": json.dumps(p.specs)}
                 for p in saved_presets
             ]
-            # Cover-logo library (org-wide) + this report's current pick, for the cover-logo picker.
-            cover_logos = db.scalars(
-                select(ScribbleReportLogo).order_by(ScribbleReportLogo.created_at.desc())
-            ).all()
+            # The cover logos this actor may see + this report's current pick, for the cover-logo picker.
+            # The filter reads only `client_id`, which a logo has just like a Report Board.
+            cover_logos = filter_visible_engagements(
+                db.scalars(select(ScribbleReportLogo).order_by(ScribbleReportLogo.created_at.desc())).all(),
+                current_actor(),
+            )
             current_logo_id = engagement.cover_logo_id
             # Rephrase-with-AI is offered only when the host provides an AI hook (off by default).
             ai_available = host.host_hook("ai_complete") is not None
@@ -1569,8 +1576,11 @@ def register(api_bp, bp) -> None:
 
     @bp.post("/engagements/<uuid:engagement_id>/report/logo", endpoint="set_report_logo")
     def set_report_logo(engagement_id: int):
-        """Pick this report's cover LOGO from the org-wide library — a plain form POST (``logo_id`` field;
-        empty or ``"default"`` => the stock lotek mark). The pick only changes this report's own cover."""
+        """Pick this report's cover LOGO from the library: a plain form POST (``logo_id`` field; empty or
+        ``"default"`` => the stock lotek mark). The pick only changes this report's own cover.
+
+        A logo of a client the actor may not see gets the same 404 as a missing one: a pick would render it
+        into a report the actor can read. Sending the CURRENT pick again is allowed and changes nothing."""
         raw = (request.form.get("logo_id") or "").strip()
         clear = raw in ("", "default")
         logo_id = None if clear else _as_uuid(raw)
@@ -1580,25 +1590,27 @@ def register(api_bp, bp) -> None:
             eng = db.get(ReportBoard, engagement_id)
             if eng is None:
                 abort(404)
-            if logo_id is not None and db.get(ScribbleReportLogo, logo_id) is None:
-                abort(404)
+            if logo_id is not None and logo_id != eng.cover_logo_id:
+                logo = db.get(ScribbleReportLogo, logo_id)
+                if logo is None or not can_view_client_id(logo.client_id, current_actor()):
+                    abort(404)
             eng.cover_logo_id = logo_id
             db.commit()
         return redirect(url_for("scribble.engagement_board", engagement_id=engagement_id))
 
     @bp.post("/report/logos", endpoint="upload_report_logo")
     def upload_report_logo():
-        """Add an image to the ORG-WIDE cover-logo library (every operator can then pick it) and, when the
-        form names an engagement, set it as that report's cover in the same step (upload-and-use). Raster
-        images only, bounded by ``_MAX_LOGO_BYTES``.
+        """Add an image to the cover-logo library and set it as the cover of the report the form names
+        (upload-and-use). The logo belongs to that report's client, so ``engagement_id`` is required: without
+        it nobody could say who may see the logo. Raster images only, bounded by ``_MAX_LOGO_BYTES``.
 
         SELF-GATED (INV-TENANCY-05/06). This route carries no engagement id in its URL, so the
-        blueprint-wide tenancy gate (``authz._gate``) skips it entirely — both the write-capability check
-        AND, when the body names an engagement, the view check its ``set_report_logo`` sibling gets for
-        free from the URL. Both are re-applied here by hand: (1) writing the shared library requires write
-        capability; (2) the ``engagement_id`` arrives in the FORM BODY, so it is authorized directly via
-        ``can_view_engagement`` — matching the body-scoped ``create_artifact``/``templating_preview``
-        pattern — before its ``cover_logo_id`` is touched, or a viewer could set any tenant's cover."""
+        blueprint-wide tenancy gate (``authz._gate``) skips it entirely: both the write-capability check AND
+        the view check its ``set_report_logo`` sibling gets for free from the URL. Both are re-applied here
+        by hand: (1) writing the shared library requires write capability; (2) the ``engagement_id`` arrives
+        in the FORM BODY, so it is authorized directly via ``can_view_engagement`` — matching the
+        body-scoped ``create_artifact``/``templating_preview`` pattern — before its ``cover_logo_id`` is
+        touched, or a viewer could set any tenant's cover."""
         if not host_can_write():
             abort(403)
         upload = request.files.get("file")
@@ -1614,25 +1626,22 @@ def register(api_bp, bp) -> None:
         if content_type not in _LOGO_TYPES:
             abort(400)  # raster images only (no SVG: it serves inline and can carry script)
         label = ((request.form.get("label") or "").strip() or filename)[:120]
-        raw_eng = (request.form.get("engagement_id") or "").strip()
-        eng_id = _as_uuid(raw_eng) if raw_eng else None
+        eng_id = _as_uuid((request.form.get("engagement_id") or "").strip())
+        if eng_id is None:
+            abort(400)
         with open_session() as db:
-            logo = ScribbleReportLogo(label=label, content_type=content_type, data=data,
-                                      created_by=current_actor_username())
+            eng = db.get(ReportBoard, eng_id)
+            # Fail closed like the gate: a foreign-but-real engagement gets the same 404 as a nonexistent
+            # one (no cross-tenant existence oracle), before anything is stored.
+            if eng is None or not can_view_engagement(eng, current_actor()):
+                abort(404)
+            logo = ScribbleReportLogo(label=label, client_id=eng.client_id, content_type=content_type,
+                                      data=data, created_by=current_actor_username())
             db.add(logo)
             db.flush()
-            if eng_id is not None:
-                eng = db.get(ReportBoard, eng_id)
-                # Fail closed like the gate: a foreign-but-real engagement gets the same 404 as a
-                # nonexistent one (no cross-tenant existence oracle), and the cover is only set once the
-                # caller is proven able to view it.
-                if eng is None or not can_view_engagement(eng, current_actor()):
-                    abort(404)
-                eng.cover_logo_id = logo.id  # upload-and-use on this report
+            eng.cover_logo_id = logo.id  # upload-and-use on this report
             db.commit()
-        if eng_id is not None:
-            return redirect(url_for("scribble.engagement_board", engagement_id=eng_id))
-        return redirect(request.referrer or url_for("scribble.dashboard"))
+        return redirect(url_for("scribble.engagement_board", engagement_id=eng_id))
 
     @bp.get("/report/logos/default/raw", endpoint="report_logo_default_raw")
     def report_logo_default_raw():
@@ -1646,14 +1655,19 @@ def register(api_bp, bp) -> None:
 
     @bp.get("/report/logos/<uuid:logo_id>/raw", endpoint="report_logo_raw")
     def report_logo_raw(logo_id: int):
-        """Serve a library logo's bytes — the cover image and the picker thumbnail. Inline (raster only, so
-        no inline-script surface) with nosniff."""
+        """Serve a library logo's bytes, the picker thumbnail. Inline (raster only, so no inline-script
+        surface) with nosniff.
+
+        SELF-GATED: no engagement in the URL, so ``authz._gate`` skips it. One 404 for a missing logo and for
+        one of a client the actor may not see. Cached by the browser only, never by a shared proxy."""
         with open_session() as db:
             logo = db.get(ScribbleReportLogo, logo_id)
-            if logo is None:
+            if logo is None or not can_view_client_id(logo.client_id, current_actor()):
                 abort(404)
             resp = send_file(io.BytesIO(logo.data), mimetype=logo.content_type or "image/png",
                              max_age=3600, download_name=f"{logo.label or 'logo'}")
+        resp.cache_control.public = None  # `send_file` sets it whenever `max_age` is given
+        resp.cache_control.private = True
         resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
 

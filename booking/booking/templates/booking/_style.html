@@ -38,6 +38,9 @@
   .bk .lane ul{list-style:none;margin:0;padding:0}
   .bk .lane .actions{margin-top:8px}
   .bk .name{overflow-wrap:anywhere}
+  .bk time{white-space:nowrap}
+  /* Else a long URL squeezes the names beside it until ordinary words break. */
+  .bk .stack .name{min-width:150px}
   .bk .level{display:inline-block;border-radius:4px;padding:2px 8px;font-size:13px;font-weight:600;white-space:nowrap}
   .bk .green{background:#86efac;color:#052e16}
   .bk .yellow{background:#fde047;color:#422006}
@@ -80,7 +83,10 @@
   .bk [id]{scroll-margin-top:72px}
   .bk :target:not(section){outline:2px solid var(--accent,#22c55e);outline-offset:4px;border-radius:4px}
   .bk .legend{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 8px}
-  @media(max-width:600px){.bk{padding:12px}.bk section{padding:12px}
+  @media(max-width:600px){.bk{padding:12px}.bk section{padding:12px}}
+  /* The page's own width counts and not the window's: the host's sidebar takes a part of that. */
+  .bk{container-type:inline-size}
+  @container(max-width:680px){
     .bk .stack,.bk .stack tbody,.bk .stack tr,.bk .stack td{display:block}
     .bk .stack thead{display:none}
     .bk .stack td{border:0;padding:2px 0}

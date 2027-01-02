@@ -37,8 +37,10 @@ from registrar.enums import Tier
 from registrar.models import AuditRecord
 from registrar.service import (
     ConfirmationRequired,
+    domain_json,
     execute_direct,
     firewall_overdue_ids,
+    server_json,
     stage,
     tier_of,
     visible_domains,
@@ -60,16 +62,11 @@ def list_servers():
     """List infrastructure servers visible to the token's user (engagement-scoped; admin sees all)."""
     actor = host.actor()
     with get_config().session_factory() as db:
-        rows = visible_servers(db, visible_engagement_ids=host_visible_engagement_ids(),
+        visible = host_visible_engagement_ids()
+        rows = visible_servers(db, visible_engagement_ids=visible,
                                is_admin=_is_admin(actor))
         overdue = firewall_overdue_ids(db, rows)
-        return jsonify(servers=[
-            {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
-             "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip, "role": s.role,
-             "firewall_overdue": s.id in overdue,
-             "engagement_id": str(s.engagement_id) if s.engagement_id else None}
-            for s in rows
-        ])
+        return jsonify(servers=[server_json(s, visible, overdue) for s in rows])
 
 
 @machine_bp.get("/domains")
@@ -77,13 +74,10 @@ def list_servers():
 def list_domains():
     """List domains visible to the token's user (engagement-scoped by checkout; admin sees all)."""
     with get_config().session_factory() as db:
-        rows = visible_domains(db, visible_engagement_ids=host_visible_engagement_ids(),
+        visible = host_visible_engagement_ids()
+        rows = visible_domains(db, visible_engagement_ids=visible,
                                is_admin=_is_admin(host.actor()))
-        return jsonify(domains=[
-            {"id": str(d.id), "name": d.name, "provider": d.provider, "registered": d.registered,
-             "checked_out_to": str(d.checked_out_to) if d.checked_out_to else None}
-            for d in rows
-        ])
+        return jsonify(domains=[domain_json(d, visible) for d in rows])
 
 
 @machine_bp.post("/action")

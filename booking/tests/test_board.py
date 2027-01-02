@@ -121,6 +121,19 @@ def test_what_a_link_jumps_to_stays_clear_of_the_hosts_fixed_top_bar(host):
     assert margin and int(margin[1]) >= 67
 
 
+def test_a_long_url_as_client_breaks_no_name_and_no_date_in_the_table(host):
+    """``anywhere`` lets a column shrink to one letter, so a long URL beside it split the operator's name."""
+    css = host.page().split("<style>")[2].split("</style>")[0]
+    assert ".bk .name{overflow-wrap:anywhere}" in css
+    width = re.search(r"\.bk \.stack \.name\{min-width:(\d+)px\}", css)
+    assert width and int(width[1]) >= 140
+    assert ".bk time{white-space:nowrap}" in css
+    # The columns need about 620 pixels then. With less room, also beside a sidebar, the rows are stacked.
+    assert ".bk{container-type:inline-size}" in css
+    room = re.search(r"@container\(max-width:(\d+)px\)\{\s*\.bk \.stack,", css)
+    assert room and int(room[1]) >= 660
+
+
 def test_an_inactive_operator_is_gray_and_cannot_be_picked(host):
     op = host.operator(active=False)
     html = host.page(f"/booking/?operator={op.id}")

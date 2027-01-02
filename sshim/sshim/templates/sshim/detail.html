@@ -1,7 +1,7 @@
 {% extends sshim_base %}
 {% from "sshim/_macros.html" import side_badge %}
 {% block title %}sshim — {{ row.profile_name or row.topology }}{% endblock %}
-{% block content %}{% include "sshim/_style.html" %}
+{% block content %}{% set _port = (row.params or {}).get('rendezvous_port') %}{% include "sshim/_style.html" %}
 <div class="sshim" id="sshim-detail"
      data-expires="{{ row.expires_at.isoformat() }}" data-created="{{ row.created_at.isoformat() if row.created_at else '' }}"
      data-socks="{{ row.socks_port }}" data-jump="{{ row.jump_port }}" data-status="{{ status }}">
@@ -11,7 +11,7 @@
     <span class="mono">Session lifetime:</span>
     <span class="status-{{ status }} mono"><span class="dot {{ 'dot-active' if status == 'active' else 'dot-dead' }}"></span>{{ status }}</span>
   </div>
-  <p class="sub mono">{{ row.topology }} · rendezvous {{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }} · SOCKS {{ row.socks_port }} · TTL {{ row.ttl_minutes }}min{% if row.kill_at %} · kill at {{ row.kill_at.strftime('%Y-%m-%d %H:%M') }} UTC{% endif %}</p>
+  <p class="sub mono">{{ row.topology }} · rendezvous {{ row.rendezvous_host or '—' }}{% if _port %}:{{ _port }}{% endif %} · SOCKS {{ row.socks_port }} · TTL {{ row.ttl_minutes }}min{% if row.kill_at %} · kill at {{ row.kill_at.strftime('%Y-%m-%d %H:%M') }} UTC{% endif %}</p>
 
   <div class="ttlbar"><span id="ttlfill"></span></div>
 
@@ -20,7 +20,7 @@
     Relay mode:
     {% if _mode == 'container' %}<strong style="color:var(--lime-soft)">core-hosted single-use container</strong>
       <span class="sub">(this pivot's user &amp; credential are installed by that container)</span>
-    {% else %}<strong>{{ row.rendezvous_host or '—' }}:{{ (row.params or {}).get('rendezvous_port', 22) }}</strong>
+    {% else %}<strong>{{ row.rendezvous_host or '—' }}{% if _port %}:{{ _port }}{% endif %}</strong>
       <span class="sub">— external; this session's account must already exist there</span>
     {% endif %}
   </p>

@@ -162,6 +162,21 @@ def test_bad_topology_is_invalid():
         profile_from_fields(name="t", topology="nope", rendezvous_host="x")
 
 
+def test_an_unpinned_port_survives_saving_a_profile(db, owner):
+    prof = profile_from_fields(name="t", topology="relay_reverse_socks", rendezvous_host="vps.example")
+    row = service.create_profile(db, prof, owner_id=owner, standalone=False)
+    assert row.rendezvous_port == 0
+    assert service.profile_to_dataclass(row).rendezvous_port is None
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "ssh"])
+def test_an_unusable_rendezvous_port_is_rejected(port):
+    with pytest.raises(Invalid, match="rendezvous_port"):
+        profile_from_fields(
+            name="t", topology="relay_reverse_socks", rendezvous_host="v", rendezvous_port=port,
+        )
+
+
 def test_relay_without_rendezvous_is_invalid():
     # No rendezvous default ships, so the message must tell the operator what to DO.
     with pytest.raises(Invalid, match="Rendezvous host is required"):

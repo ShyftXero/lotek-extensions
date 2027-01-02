@@ -1,10 +1,11 @@
-{# Cover logo picker: choose this report's cover logo from the ORG-WIDE library (or the stock lotek mark),
+{# Cover logo picker: choose this report's cover logo from the library (or the stock lotek mark),
    or upload a new one (upload-and-use). Persists to ReportBoard.cover_logo_id; NULL = the lotek mark.
-   Expects: engagement, cover_logos (ScribbleReportLogo list), current_logo_id. #}
+   Expects: engagement, cover_logos (the ScribbleReportLogos this user may see), current_logo_id. A current
+   pick that is not among them shows without its image and label. #}
 <details class="card scribble-cover-logo">
   <summary><strong>Cover Logo</strong> <span class="muted">— the mark on the report's title page</span></summary>
-  <p class="muted">Pick the logo for this report's cover — the stock lotek mark, or a client logo from the
-    shared library. Uploads go into the library, so you can reuse them next time.</p>
+  <p class="muted">Pick the logo for this report's cover: the stock lotek mark or an uploaded
+    client logo. Only people who may see a client can see its logos here.</p>
   <form method="post" action="{{ url_for('scribble.set_report_logo', engagement_id=engagement.id) }}">
     <div class="cl-grid">
       <label class="cl-option{% if not current_logo_id %} cl-current{% endif %}">
@@ -12,6 +13,12 @@
         <img class="cl-thumb" src="{{ url_for('scribble.report_logo_default_raw') }}" alt="Default lotek mark" />
         <span class="cl-name">Default (lotek)</span>
       </label>
+      {% if current_logo_id and current_logo_id not in cover_logos | map(attribute="id") | list %}
+      <label class="cl-option cl-current">
+        <input type="radio" name="logo_id" value="{{ current_logo_id }}" checked />
+        <span class="cl-name">Current logo (belongs to a client you can't see, or to none)</span>
+      </label>
+      {% endif %}
       {% for logo in cover_logos %}
       <label class="cl-option{% if logo.id == current_logo_id %} cl-current{% endif %}">
         <input type="radio" name="logo_id" value="{{ logo.id }}"{% if logo.id == current_logo_id %} checked{% endif %} />
