@@ -46,8 +46,10 @@ approval queue:
   Reject are scoped by the read rule below and are audited (`executed` / `rejected`). Rows are
   admin-only when unbound to an engagement, engagement-scoped otherwise.
 - **Servers** — name, kind (`static`/`transient`), state (`planned`/`active`/`missing`/`destroyed`),
-  provider, IP, role, engagements. Scoped by the read rule below. A server with no provider firewall after
-  30 minutes shows **no firewall** and its provider ref (see *Servers without a firewall*).
+  provider, IP, role, engagements. Scoped by the read rule below. Each row links to an **SSH**, **RDP** and
+  **VNC** session for whoever may operate on one of its engagements (see
+  [Remote sessions](#remote-sessions)). A server with no provider firewall after 30 minutes shows
+  **no firewall** and its provider ref (see *Servers without a firewall*).
 - **Domains** — name, provider, registered (yes/no), engagements.
 - **Recent actions** — the last 10 audit rows (time, verb, tier, result).
 
@@ -60,6 +62,67 @@ host signal gates the Approve/Reject controls; `service.approve`/`service.reject
 (interactive session, confirmer ≠ initiator for approve, live write authz, engagement-operator
 re-check). Approval remains **absent from the machine surface** on purpose (INV-EXT-02): a PAT stages,
 a human approves.
+
+---
+
+## Provisioning
+
+The form at `/registrar/provision` and a `create_node` action take the same arguments.
+
+- **`image`** is an OS name or the provider's own image id, slug or name. The OS names are `ubuntu-lts`,
+  `debian`, `kali` and `windows-server`: each finds the newest image of that system in the provider
+  account. An image that is not there is an error, never a different system. No image at all means
+  Ubuntu 22.04. On DigitalOcean only public and imported custom images count. A **snapshot or backup is
+  refused, also by its id**: it holds the whole disk of the box it was taken from.
+- **`desktop: true`** installs XFCE on a Linux box and serves it over RDP (xrdp, port 3389) and VNC
+  (TigerVNC, port 5901). Choose 2 GB RAM or more. Windows brings its own desktop, over RDP only.
+- **`is_windows: true`** is for a Windows image named by an id that does not say so.
+
+What each provider has:
+
+| Provider | Ubuntu LTS, Debian | Kali | Windows Server |
+|---|---|---|---|
+| DigitalOcean | yes | import it as a custom image with "kali" in its name | no: DigitalOcean does not run Windows |
+| Vultr (API only) | yes | no stock image | yes |
+| AWS (API only) | by AMI id | by AMI id | by AMI id, with `is_windows` |
+
+AWS takes an AMI id only, because anyone can publish an AMI under any name.
+
+Every box gets the engagement user with the injected SSH key, and a host firewall that admits the
+configured guacd source only. Without a source it admits nobody.
+
+**The desktop password is made on the box.** It is not in the user data, the staged action, the audit or
+the database. Read it over SSH: `cat ~/desktop-password` on Linux,
+`type C:\ProgramData\registrar\desktop-password.txt` on Windows. VNC uses its first 8 characters, which
+is all that VNC authentication reads, so the same password opens both.
+
+---
+
+## Remote sessions
+
+`/registrar/server/<id>/ssh`, `/rdp` and `/vnc` open a session in the page. It can pop out into a window
+of its own or go fullscreen, and the remote screen follows the size of the window. **Ctrl+Alt+Shift**
+moves the keyboard out of the session.
+
+- The browser talks to Registrar over a WebSocket, and Registrar to **guacd** (settings `guacd_host` and
+  `guacd_port`). Run only the guacd daemon, version 1.6: an older one does not resize a VNC desktop, the page
+  then shows it scaled to fit. Keep the port private: guacd has no login of its own.
+- Opening a session takes the operator capability on one of the server's engagements. A read-only member
+  sees the server and gets no session. A server without an engagement is for admins.
+- A running session is checked again, as if it were being opened: before every key, mouse, clipboard or
+  resize message goes to the server, and every two seconds otherwise. It ends when the operator loses
+  access, is signed out by a change to the account, or the server is destroyed. No input passes after that.
+  The picture may go on for up to two seconds.
+- Private key and password go from the form to guacd for that one session. They are never in a URL, a row
+  or a log. Opening and closing are audited as `connect`, with server and protocol.
+- What runs on the box outlives the window: SSH attaches to the shared tmux session, and RDP and VNC
+  return to the same desktop. RDP and VNC are two separate desktops.
+- guacd does not check who the server is: neither the SSH host key nor the certificate a new box signs
+  for itself. **VNC is not encrypted** between guacd and the server. Prefer RDP or SSH where that path is
+  not private.
+- Inside lotek, sessions work on the default single-process server (`[app].workers = 1`), where each open
+  session holds a thread. **They do not open with `[app].workers` above 1:** that server answers the
+  WebSocket handshake twice, and the browser drops the connection. The fix belongs in lotek core.
 
 ---
 

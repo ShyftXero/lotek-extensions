@@ -33,7 +33,7 @@ class _Img:
     def __init__(self, id, name, type_=None):
         self.id = id
         self.name = name
-        self.extra = {"type": type_} if type_ else {}
+        self.extra = {"type": type_, "public": type_ == "base"}
 
 
 class _Loc:
@@ -53,14 +53,14 @@ class _Driver:
         return [_Loc("nyc1", "New York 1"), _Loc("sfo3")]
 
     def list_images(self):
-        return [_Img("ubuntu-22-04-x64", "Ubuntu 22.04", "distribution"),
+        return [_Img("ubuntu-22-04-x64", "Ubuntu 22.04", "base"),
                 _Img("snap-123", "my snapshot", "snapshot")]
 
 
 def _lc(monkeypatch):
     monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Driver)
-    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}))
+    monkeypatch.setattr("registrar.drivers._LC_Compute", type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}))
     return LibcloudCompute("digitalocean")
 
 
@@ -70,7 +70,7 @@ def test_libcloud_list_sizes_builds_a_human_label(monkeypatch):
     assert "1 vCPU" in sizes[0].label and "1 GB RAM" in sizes[0].label and "25 GB disk" in sizes[0].label
 
 
-def test_libcloud_list_images_keeps_only_distributions_on_do(monkeypatch):
+def test_libcloud_list_images_leaves_snapshots_out_on_do(monkeypatch):
     imgs = _lc(monkeypatch).list_images()
     assert [i.id for i in imgs] == ["ubuntu-22-04-x64"]  # the snapshot is filtered out
 

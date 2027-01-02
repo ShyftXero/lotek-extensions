@@ -100,11 +100,10 @@ security_stance   ─┘        guacd_source_ip)  ─►  user_data string  ─�
   concatenated under a single `#cloud-config` with merged `packages:`, `runcmd:`, and `users:`
   blocks. A Jinja template per fragment is the obvious fit (Jinja is already a Registrar dependency);
   do not reach for a cloud-init DSL library.
-- **Secrets never land in the rendered text at rest.** The injected SSH *public* key is fine in
-  user_data. The ephemeral per-engagement credential (if a password is set for xrdp/vnc) is generated
-  per provision, passed into the render in memory, and is the same value the reveal policy guards.
-  The rendered user_data is not persisted to a `registrar_` row; only the fact of the provision and
-  its redacted detail are audited.
+- **Secrets never land in the rendered text.** The injected SSH *public* key is fine in user_data. The
+  password that xrdp and VNC need is made **on the box** at first boot and kept in a file its user reads
+  over SSH (decided in phase 2). A password in user_data would be readable by every process on the box,
+  and the args of a staged provision are a `registrar_` row.
 - **Host-level ufw as defense in depth.** A `runcmd:` fragment sets `ufw default deny incoming`, then
   allows only the guacd source IP to 22/3389/5901. This is belt-and-suspenders behind the provider
   firewall (section 4), not a replacement for it.
@@ -156,23 +155,27 @@ This is the one genuinely new surface and the one real integration risk. The dec
 - **Run only `guacd` (the C daemon, in Docker) on the relay host.** No Tomcat web app, no Postgres.
   Registrar (Flask) is the entire control plane. This matches the issue and keeps the moving parts
   to: guacd container + one Flask WebSocket route + `guacamole-common-js` on a canvas.
-- **One WebSocket route per connection,** on its own blueprint. For each connection Registrar:
-  1. closes unless the host names a user (standalone has one local user), then resolves the target
-     server for that principal through the **existing tenancy scope** (`visible_servers` / the
-     engagement read rule), refusing a server the principal cannot see;
-  2. assembles host/user/credential **in memory** (never logged, never in a `registrar_` row), the
-     same reveal-guarded ephemeral credential from the provision;
+- **One WebSocket route per protocol,** on its own blueprint. For each connection Registrar:
+  1. refuses an upgrade from another origin and a caller the host does not name (standalone has one local
+     user), then resolves the target server through the **existing tenancy scope** and the **operator
+     capability** on one of its engagements (a session types into the box, so read access is not enough);
+  2. assembles host/user/credential **in memory** (never logged, never in a `registrar_` row). The
+     browser sends the credential as its first message, never in the URL;
   3. opens a TCP socket to guacd, performs the guacamole protocol handshake for the requested
      protocol (`ssh` / `rdp` / `vnc`), passing viewport width/height/dpi from the client;
-  4. bridges bytes both ways between the browser WebSocket and the guacd socket until either closes.
+  4. bridges bytes both ways between the browser WebSocket and the guacd socket until either closes, and
+     repeats the check of step 1 before it forwards any message that drives the box (all but `sync` and
+     `nop`), and every two seconds for the rest. Access that ended stops the next key (core's
+     INV-AUTHN-02), and the picture within two seconds. For the check, the upgrade request passes the
+     host's gates again in a context of its own, and anything but a yes ends the session.
 - **Transport decision: `flask-sock`, matching the existing runner terminal.** Core already ships a
   long-lived `flask_sock.Sock` bridge at `src/app/terminal_ws.py` (`/ws/runner-terminal/<id>`), the
   exact shape this needs. Reuse the pattern; do not introduce SocketIO for this (SocketIO is for the
   fan-out emit bus, not a raw byte bridge). `flask-sock` must be added to Registrar's own
   dependencies (see risk 2: it is in the host venv but not the extension's).
-- **The session lives on guacd, not the browser.** A browser reload or a slept laptop reconnects to
-  the same guacd-side connection, so the session does not drop. This is a guacd property we get for
-  free by keeping guacd stateful and the Flask side a thin bridge.
+- **The session lives on the box, not on guacd.** guacd ends a connection when its last browser leaves.
+  A new one finds the work where it was: SSH attaches to the shared tmux session, xrdp and TigerVNC keep
+  their desktops.
 - **Frontend:** `guacamole-common-js` on a canvas in the Registrar server-detail view. Attach mouse
   and keyboard, map resize to a guacd `size` instruction, and reuse the core runner **Pop Out** and
   **Fullscreen** pattern (`runner_detail.html`) rather than inventing one.
@@ -270,27 +273,24 @@ sequenceDiagram
 
 ## 9. Seam risks, with evidence
 
-### Risk 1: can the parent worker carry a long-lived WebSocket without starving HTTP? VERIFIED (mostly holds)
+### Risk 1: can the parent worker carry a long-lived WebSocket without starving HTTP? VERIFIED (on the default server only)
 
-- **Production holds.** The gunicorn entrypoint `src/app/wsgi.py` runs **gevent**: its first statement
-  is `from gevent import monkey; monkey.patch_all()`, and the module comment states it is loaded per
-  worker as `gunicorn app.wsgi:application`. gevent cooperatively multiplexes greenlets, so a
-  long-lived WebSocket yields on I/O and does not block HTTP in the same worker.
-- **The pattern already exists in-tree.** `src/app/terminal_ws.py` runs two long-lived
-  `flask_sock.Sock` endpoints (`/ws/runner-terminal/<id>`) under this same deployment. The guac
-  tunnel is the same shape. `flask_sock` (0.7.0), `gevent` (26.8.0), `simple_websocket` (1.1.0), and
-  `gevent_websocket` are all installed in the host venv (confirmed by listing
-  `lotek/.venv/.../site-packages`).
-- **The dev server does not hold, and that is the real exposure.** `sockets.py` defaults
-  `LOTEK_SOCKETIO_ASYNC_MODE` to `threading`, and `wsgi.py` says `lotek serve` (single-process dev)
-  "never imports it, so it keeps the threading async mode and an un-patched stdlib." Under threading,
-  each live WebSocket consumes a worker thread; a handful of concurrent guac sessions can exhaust the
-  thread pool and starve HTTP on a dev box. **Decision:** the guac tunnel is a gevent-deployment
-  feature; document that embedded remote access requires the gunicorn/gevent entrypoint, and cap
-  concurrent sessions defensively. This is not a blocker for production, it is a dev-mode caveat.
+- **The default server holds.** With `[app].workers = 1`, `lotek serve` runs one threaded process. It
+  starts a thread per connection, without a fixed pool, so an open session holds one thread and HTTP
+  goes on beside it. Nothing limits the number of sessions yet.
+- **More than one worker does not hold.** With `[app].workers` above 1, `lotek serve` starts gunicorn
+  with `geventwebsocket.gunicorn.workers.GeventWebSocketWorker`. That worker answers the WebSocket
+  handshake itself and `flask-sock` answers it again. The browser reads the second answer as a broken
+  frame and closes, so no SSH, RDP or VNC session opens. gevent is not the cause: gunicorn's plain
+  `gevent` worker answers once.
+- **The fault is in core, not in the tunnel.** Every `flask-sock` route gets two answers on that worker,
+  core's own runner terminal (`src/app/terminal_ws.py`) included.
+- **Decision:** embedded remote access is supported on the default single-process server. It needs a fix
+  in core before it can run with more workers.
 
-*How verified:* read `src/app/wsgi.py`, `src/app/sockets.py`, `src/app/terminal_ws.py`; listed the
-host venv site-packages for `flask_sock` / `gevent` / `simple_websocket`.
+*How verified:* sent one WebSocket upgrade to a minimal `flask-sock` app under each worker class and
+counted the `101` answers: two under `GeventWebSocketWorker`, one under `gevent`. Read how `lotek serve`
+picks its server, and the threaded server it starts by default.
 
 ### Risk 2: is a guacd protocol client package importable in the extension environment? VERIFIED (it is not)
 
@@ -345,8 +345,7 @@ listed both venvs' site-packages; read the extension `pyproject.toml`.
 - DigitalOcean's exact libcloud firewall/reserved-IP method names and behavior at runtime (read from
   the libcloud driver surface described in `drivers.py` comments, not exercised against a live token).
 - cloud-init idempotency and the readiness webhook end to end (no droplet was booted).
-- That gevent holds under N concurrent guac sessions at the byte-bridge layer (the pattern is proven
-  for the runner terminal; guac framing was not load-tested).
+- That the server holds under N concurrent guac sessions (not load-tested).
 
 ---
 

@@ -129,10 +129,23 @@
           <select class="pv-select" name="image" id="pv-image">
             {% set cur = form.get('image') or defaults.image %}
             <option value="" {{ 'selected' if not cur }}>(default — Ubuntu 22.04)</option>
-            {% for o in catalog.images %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+            <optgroup label="Newest of">
+              {% for o in os_images %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }} {{ 'disabled' if not o.offered }}>{{ o.label }}{{ ' (not in this provider account)' if not o.offered }}</option>{% endfor %}
+            </optgroup>
+            <optgroup label="All images of the provider">
+              {% for o in catalog.images %}<option value="{{ o.id }}" {{ 'selected' if o.id == cur }}>{{ o.label }}</option>{% endfor %}
+            </optgroup>
           </select>
-          <span class="pv-help">A Windows image closes RDP:3389 to the world — it is opened only to lotek (and your IP, if added).</span>
+          <span class="pv-help">Windows comes with RDP, closed to the world: only lotek (and your IP, if added) reaches it. It needs 2 vCPU and 4 GB RAM.</span>
         </label>
+
+        <div class="pv-field">
+          <label class="pv-row" style="font-size:13px;color:#dfe9f0">
+            <input type="checkbox" name="desktop" id="pv-desktop" value="1" style="accent-color:#37c9d6" {{ 'checked' if form.get('desktop') }}>
+            Install a desktop (Linux): XFCE over RDP and VNC
+          </label>
+          <span class="pv-help">Adds about 5 minutes to the first boot. Pick a size with 2 GB RAM or more.</span>
+        </div>
       </fieldset>
 
       {# ---------- Access ---------- #}
@@ -149,7 +162,7 @@
           <span class="lab">SSH public key</span>
           <textarea class="pv-area" name="ssh_public_key" rows="3"
                     placeholder="ssh-ed25519 AAAA... you@host">{{ form.get('ssh_public_key', '') }}</textarea>
-          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Its private key stays on your machine. <em>(Picking from saved keys / adding 0-or-more needs a core hook — planned.)</em></span>
+          <span class="pv-help">A single-line public key — how you SSH in, and what arms the locked-down cloud-init/ufw baseline. Registrar never stores its private key; a session you open in the page asks you for it. <em>(Picking from saved keys / adding 0-or-more needs a core hook — planned.)</em></span>
           {% if errors.get('ssh_public_key') %}<span class="pv-err">{{ errors['ssh_public_key'] }}</span>{% endif %}
         </label>
 
@@ -204,6 +217,7 @@
         <li><span class="k">size</span><span class="v" id="sum-size">{{ form.get('size') or defaults.size }}</span></li>
         <li><span class="k">region</span><span class="v" id="sum-region">{{ form.get('region') or defaults.region }}</span></li>
         <li><span class="k">image</span><span class="v" id="sum-image">{{ form.get('image') or defaults.image or 'ubuntu 22.04' }}</span></li>
+        <li><span class="k">desktop</span><span class="v" id="sum-desktop">{{ 'xfce, rdp + vnc' if form.get('desktop') else 'no' }}</span></li>
         <li><span class="k">user</span><span class="v" id="sum-user">{{ form.get('username') or defaults.username }}</span></li>
         <li><span class="k">inbound (target)</span><span class="v">{{ fw_preview.relay_ip or fw.relay_host }} only</span></li>
         <li><span class="k">outbound (target)</span><span class="v">{{ 'open' if fw.outbound_open else 'restricted' }}</span></li>
@@ -228,10 +242,12 @@
     var r=document.getElementById('pv-region'); if(r) set('sum-region',r.value);
     var i=document.getElementById('pv-image'); if(i) set('sum-image',i.value||'ubuntu 22.04');
     var p=document.getElementById('pv-provider'); if(p) set('sum-provider',p.value);
+    var d=document.getElementById('pv-desktop');
+    if(d) set('sum-desktop',i&&/windows/i.test(i.options[i.selectedIndex].text)?'windows, rdp':d.checked?'xfce, rdp + vnc':'no');
     var u=document.querySelector('[name=username]'); if(u) set('sum-user',u.value);
   }
   if(regen&&nameEl){regen.addEventListener('click',function(){nameEl.value=rnd(adj)+'-'+rnd(noun)+'-'+hex();sync();});}
-  ['pv-name','pv-size','pv-region','pv-image'].forEach(function(id){
+  ['pv-name','pv-size','pv-region','pv-image','pv-desktop'].forEach(function(id){
     var e=document.getElementById(id); if(e) e.addEventListener('input',sync);
   });
   var un=document.querySelector('[name=username]'); if(un) un.addEventListener('input',sync);

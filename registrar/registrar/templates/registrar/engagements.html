@@ -23,7 +23,7 @@
 <div class="eng">
   <a href="{{ url_for('registrar.dashboard') }}">Back to infrastructure</a>
   <h1 style="margin-top:14px">{{ name }}</h1>
-  <p>Everyone on a linked engagement can see this {{ 'server and connect to it' if kind == 'servers' else 'domain' }}.</p>
+  <p>Everyone on a linked engagement can see this {{ 'server, and its operators can connect to it' if kind == 'servers' else 'domain' }}.</p>
 
   <h2>Linked engagements</h2>
   {% if linked %}

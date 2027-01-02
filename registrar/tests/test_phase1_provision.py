@@ -6,18 +6,17 @@ libcloud driver proves the firewall adapter without apache-libcloud installed.
 
 from __future__ import annotations
 
-import inspect
 import json
 import uuid
 
 import pytest
 
-from registrar import service, tunnel
+from registrar import service
 from registrar.cloudinit import DEFAULT_INBOUND_PORTS, default_firewall_rules, render_cloud_init
 from registrar.deps import firewall_default_args, guacd_firewall_source
 from registrar.drivers import NullCompute, apply_do_firewall, get_compute
 from registrar.enums import Tier
-from registrar.guac import decode, encode, handshake
+from registrar.guac import decode, encode
 from registrar.models import StagedAction
 from registrar.service import _audit_detail, approve, stage
 
@@ -259,7 +258,7 @@ def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
     captured = {}
 
     class _Fake:
-        def __init__(self, key, secret, **kw):
+        def __init__(self, key, secret=None, **kw):
             captured["key"] = key
 
         def list_nodes(self):
@@ -269,7 +268,7 @@ def test_libcloud_reads_the_host_secret_before_the_environment(monkeypatch):
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}),
     )
     get_compute("digitalocean", secrets={"digitalocean_key": "from-host"})
     assert captured["key"] == "from-host"
@@ -280,14 +279,14 @@ def test_libcloud_falls_back_to_env_when_the_host_secret_is_absent(monkeypatch):
     captured = {}
 
     class _Fake:
-        def __init__(self, key, secret, **kw):
+        def __init__(self, key, secret=None, **kw):
             captured["key"] = key
 
     monkeypatch.setattr("registrar.drivers._LIBCLOUD_COMPUTE", True)
     monkeypatch.setattr("registrar.drivers._lc_compute_driver", lambda name: _Fake)
     monkeypatch.setattr(
         "registrar.drivers._LC_Compute",
-        type("P", (), {"DIGITALOCEAN": "DIGITALOCEAN"}),
+        type("P", (), {"DIGITAL_OCEAN": "DIGITAL_OCEAN"}),
     )
     get_compute("digitalocean", secrets={})
     assert captured["key"] == "from-env"
@@ -329,6 +328,7 @@ class _FakeImage:
     def __init__(self, id, name):
         self.id = id
         self.name = name
+        self.extra = {"public": True}
 
 
 class _FakeNode:
@@ -343,7 +343,7 @@ class _FakeLibcloudDriver:
     """Minimal apache-libcloud ``NodeDriver`` stand-in. Records the ``create_node`` call so a test can
     assert how ``LibcloudCompute`` resolved size/region/image and mapped the per-provider kwargs."""
 
-    def __init__(self, key, secret, **kw):
+    def __init__(self, key, secret=None, **kw):
         self.init_kw = kw
         self.create_kwargs = None
 
@@ -378,9 +378,9 @@ def _install_fake_libcloud(monkeypatch, provider_attrs):
 
 def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monkeypatch):
     """DigitalOcean: explicit size/region/image resolve to the matching libcloud objects; ssh keys,
-    user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_tags; NodeInfo carries the node's
+    user-data and tags map to ex_ssh_key_ids / ex_user_data / ex_create_attr; NodeInfo carries the node's
     fields."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "DIGITAL_OCEAN"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     info = driver.create_node(
@@ -393,11 +393,11 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
     assert call["size"].id == "s-4vcpu-8gb"         # explicit size resolved
     assert call["location"].id == "sfo3"            # explicit region resolved
     assert call["image"].id == "ubuntu-22-04-x64"   # explicit image resolved
-    # DigitalOcean -> ex_user_data (never ex_userdata), plus ex_ssh_key_ids and ex_tags.
+    # DigitalOcean -> ex_user_data (never ex_userdata), plus ex_ssh_key_ids, and tags in ex_create_attr.
     assert call["ex_user_data"] == "#cloud-config\nusers: []\n"
     assert "ex_userdata" not in call
     assert call["ex_ssh_key_ids"] == ["key-1", "key-2"]
-    assert call["ex_tags"] == ["eng-abc", "redirector"]
+    assert call["ex_create_attr"] == {"tags": ["eng-abc", "redirector"]}
     # NodeInfo mirrors the fake node.
     assert info.provider_ref == "do-droplet-42"
     assert info.name == "edge"
@@ -408,7 +408,7 @@ def test_libcloud_create_node_resolves_size_region_image_and_maps_do_kwargs(monk
 def test_libcloud_create_node_falls_back_to_ubuntu_22_and_default_size_region(monkeypatch):
     """image=None -> the ubuntu-22 image is chosen by NAME (not list position); size/region default to
     s-1vcpu-1gb / nyc1."""
-    _install_fake_libcloud(monkeypatch, {"DIGITALOCEAN": "DIGITALOCEAN"})
+    _install_fake_libcloud(monkeypatch, {"DIGITAL_OCEAN": "DIGITAL_OCEAN"})
     driver = get_compute("digitalocean", secrets={"digitalocean_key": "tok"})
 
     driver.create_node(name="edge")  # no size/region/image -> defaults + ubuntu-22 fallback
@@ -428,12 +428,12 @@ def test_libcloud_create_node_aws_maps_user_data_to_ex_userdata(monkeypatch):
         "aws", secrets={"aws_key": "ak", "aws_secret": "sk", "aws_region": "us-east-1"},
     )
 
-    driver.create_node(name="edge", user_data="#cloud-config\n", tags=["eng-xyz"])
+    driver.create_node(name="edge", image="debian-12-x64", user_data="#cloud-config\n", tags=["eng-xyz"])
 
     call = driver._driver.create_kwargs
     assert call["ex_userdata"] == "#cloud-config\n"
     assert "ex_user_data" not in call
-    assert call["ex_tags"] == ["eng-xyz"]
+    assert call["ex_metadata"] == {"eng-xyz": ""}
 
 
 # ── DigitalOcean firewall adapter (fake driver, no libcloud) ────────────────────────────────────────
@@ -513,25 +513,8 @@ def test_do_firewall_without_the_methods_raises():
 def test_guac_roundtrip():
     frame = encode("select", "ssh")
     got, rest = decode(frame)
-    assert rest == b""
+    assert rest == ""
     assert got == [("select", "ssh")]
-
-
-def test_guac_handshake_carries_protocol_and_viewport_not_a_logged_secret():
-    frames = handshake(
-        protocol="ssh", width=1280, height=800,
-        args={"hostname": "203.0.113.10", "port": "22", "username": "op",
-              "private-key": "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET"},
-    )
-    text = b"".join(frames).decode()
-    assert "4.ssh" in text or text.startswith("6.select")
-    decoded, _ = decode(b"".join(frames))
-    opcodes = [inst[0] for inst in decoded]
-    assert opcodes[0] == "select"
-    assert "ssh" in decoded[0]
-    assert opcodes[-1] == "connect"
-    # the key is inside the connect args, and nowhere else is it duplicated
-    assert decoded[-1][-1].startswith("-----BEGIN")
 
 
 def test_connect_audit_detail_has_no_credential():
@@ -653,17 +636,3 @@ def test_action_api_honors_an_explicit_caller_source(client, app, session_factor
     with session_factory() as db:
         args = json.loads(db.get(StagedAction, uuid.UUID(staged_id)).args_json)
     assert args["source"] == "0.0.0.0/0"  # explicit override wins over the setting
-
-
-# ── no secret in the SSH tunnel query string (margo must-fix #2) ──────────────────────────────────────
-
-
-def test_ssh_ws_never_reads_the_private_key_from_the_query_string():
-    """FIX #2: the private key is a secret; reading it from ``?key=`` leaks it to access/proxy logs and
-    the Referer header. The mounted path (ssh.html) passes credentials in the first client frame, so the
-    query read is a dev/null footgun with no consumer. Guard that the footgun stays removed."""
-    src = inspect.getsource(tunnel)
-    assert 'request.args.get("key")' not in src
-    assert 'private_key=""' in src  # the handshake carries no key on any path
-    # username is not a secret and is still read from the query
-    assert 'request.args.get("user")' in src

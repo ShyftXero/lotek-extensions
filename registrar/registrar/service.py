@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import socket
 import time
@@ -32,9 +33,11 @@ from registrar.cloudinit import (
     default_firewall_rules,
     ensure_relay_reach,
     render_cloud_init,
+    render_windows_user_data,
 )
 from registrar.drivers import get_compute, get_dns, get_sms, tier_of
 from registrar.enums import ServerKind, ServerState, Tier
+from registrar.images import is_windows
 from registrar.models import AuditRecord, Domain, Server, ServerEngagement, StagedAction
 
 
@@ -99,12 +102,13 @@ def _node_tags(args: dict) -> list:
 
 
 def provision_args(args: dict) -> dict:
-    """Fill the cloud-init and tag a ``create_node`` needs, without persisting any secret.
+    """Fill the user data and tag a ``create_node`` needs, without persisting any secret.
 
     When the caller passes an engagement user and an SSH public key, render the operator-baseline
-    cloud-init and tag the node ``eng-<engagement_id>`` so the engagement firewall covers it. A
-    caller that passes ``user_data`` directly keeps it. The public key is the only key material that
-    reaches the render; it is not copied into the audit projection.
+    cloud-init (with a desktop when ``desktop`` is set), or its Windows counterpart. The node is tagged
+    ``eng-<engagement_id>`` so the engagement firewall covers it. A caller that passes ``user_data``
+    directly keeps it. The public key is the only key material that reaches the render; it is not copied
+    into the audit projection.
     """
     out = dict(args)
     tags = _node_tags(args)
@@ -115,10 +119,12 @@ def provision_args(args: dict) -> dict:
     username = args.get("username")
     public_key = args.get("ssh_public_key")
     if username and public_key:
-        out["user_data"] = render_cloud_init(
-            username=str(username), ssh_public_key=str(public_key),
-            guacd_source=args.get("guacd_source") or None,
-        )
+        common = {"username": str(username), "ssh_public_key": str(public_key),
+                  "guacd_source": args.get("guacd_source") or None}
+        if is_windows(args):
+            out["user_data"] = render_windows_user_data(**common)
+        else:
+            out["user_data"] = render_cloud_init(**common, desktop=bool(args.get("desktop")))
     return out
 
 
@@ -352,6 +358,25 @@ def _persist_result(db: Session, *, verb: str, provider: str, args: dict, result
                     s.ip = node.get("ip")
 
 
+def fill_missing_ip(db: Session, server: Server, *, secrets: dict | None = None) -> None:
+    """Ask the provider for the address of a server that has none yet.
+
+    A cloud hands out the address while the box boots, after ``create_node`` has answered, so the new row
+    has none. Fail-soft: with the provider out of reach the row stays as it is.
+    """
+    if server.ip or not server.provider_ref or server.state is not ServerState.active:
+        return
+    try:
+        nodes = get_compute(server.provider, secrets=secrets).list_nodes()
+    except Exception:  # noqa: BLE001 - a provider failure must not break the page that asks
+        logging.getLogger("registrar").warning("no address for server %s: provider lookup failed", server.id)
+        return
+    ip = next((n.ip for n in nodes if n.provider_ref == server.provider_ref), None)
+    if ip:
+        server.ip = ip
+        db.commit()
+
+
 # Provider catalogs (sizes/images/regions) for the provision form. Probing a real provider is a network
 # round-trip and is rate-limited, and the catalog is provider-global (not per-operator), so it is cached by
 # provider name with a short TTL. The cache key is the provider only — secrets authenticate the probe but
@@ -443,7 +468,7 @@ def _configured_relay_ip() -> str | None:
 
 def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None,
                               extra_sources: list[str] | None = None, is_windows: bool = False,
-                              outbound_open: bool = True, resolve=None) -> dict:
+                              desktop: bool = False, outbound_open: bool = True, resolve=None) -> dict:
     """Resolve the relay host and compose the engagement firewall.
 
     Returns ``{"relay_ip": <ip|None>, "rules": [...]}``. When the relay cannot be resolved, ``relay_ip`` is
@@ -453,7 +478,7 @@ def build_engagement_firewall(*, relay_host: str, operator_ip: str | None = None
     resolve = resolve or resolve_relay_ip
     relay_ip = resolve(relay_host)
     rules = compose_firewall_rules(relay_ip=relay_ip, operator_ip=operator_ip,
-                                   extra_sources=extra_sources, is_windows=is_windows,
+                                   extra_sources=extra_sources, is_windows=is_windows, desktop=desktop,
                                    outbound_open=outbound_open)
     return {"relay_ip": relay_ip, "rules": rules}
 

@@ -9,11 +9,11 @@ shell. Two layers:
 * MOUNTED-INTEGRATION — with flask-sock registered, an actorless WS upgrade to
   ``/registrar/ws/ssh/<id>`` is CLOSED and never reaches guacd (never yields a shell), for both a
   bound and an unbound server. The same harness covers the handler's own user check and the
-  cross-tenant refusal (issue #461).
+  cross-tenant refusal (issue #461). SSH, RDP and VNC share the handler.
 
 A true end-to-end socket upgrade cannot be driven in-process: flask-sock registers ``websocket=True``
 rules and hijacks the raw socket, neither of which the Werkzeug test client provides. So the
-integration test drives the REAL flask-sock route wrapper and the REAL ``ssh_ws`` handler directly,
+integration test drives the REAL flask-sock route wrapper and the REAL session handler directly,
 faking only the socket object (recording close/send/receive) and tripwiring ``GuacdSocket`` so the
 test fails if the handler ever tries to open a shell. This is the gate-level fallback the issue
 allows, strengthened to exercise the actual handler up to the shell boundary.
@@ -21,6 +21,7 @@ allows, strengthened to exercise the actual handler up to the shell boundary.
 
 from __future__ import annotations
 
+import json
 import uuid
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from sqlalchemy import select
 from registrar.access import AccessDenied, resolve_server
 from registrar.deps import current_actor_is_admin, host_visible_engagement_ids
 from registrar.enums import ServerKind
+from registrar.guac import encode
 from registrar.models import AuditRecord, Server
 
 # ── (a) UNIT: the access gate denies every server for an actorless principal ──────────────────────────
@@ -88,9 +90,9 @@ class _FakeWS:
     def send(self, data):
         self.sent.append(data)
 
-    def receive(self, timeout=None):  # the bridge loop would call this; the deny path must not
+    def receive(self, timeout=None):  # the credentials, on the allow path; the deny path must not ask
         self.received += 1
-        return None
+        return json.dumps({"username": "op", "password": "pw"})
 
 
 class _GuacdTripwire:
@@ -117,7 +119,7 @@ def test_ws_ssh_route_registers_only_when_flask_sock_is_installed(app):
 @pytest.fixture
 def open_ws(app, monkeypatch):
     """Drive one upgrade to ``/registrar/ws/ssh/<id>`` and return the fake socket. The real flask-sock
-    wrapper and the real ``ssh_ws`` handler run. ``guacd`` replaces ``GuacdSocket``: by default a
+    wrapper and the real session handler run. ``guacd`` replaces ``GuacdSocket``: by default a
     tripwire that fails the test when the handler tries to open a shell."""
     flask_sock = pytest.importorskip("flask_sock")
     rule = _ws_rule(app)
@@ -128,7 +130,8 @@ def open_ws(app, monkeypatch):
         # The flask-sock wrapper constructs its ws via ``flask_sock.Server(request.environ, ...)``.
         monkeypatch.setattr(flask_sock, "Server", lambda environ, **kw: fake_ws)
         monkeypatch.setattr("registrar.tunnel.GuacdSocket", guacd)
-        with app.test_request_context(f"/registrar/ws/ssh/{server_id}"):
+        with app.test_request_context(f"/registrar/ws/ssh/{server_id}",
+                                      headers={"Origin": "http://localhost"}):
             app.view_functions[rule.endpoint](server_id=server_id)
         return fake_ws
 
@@ -164,8 +167,8 @@ def _guacd_down(*a, **k):
 
 
 def _assert_reached_guacd(fake_ws, session_factory):
-    assert fake_ws.sent == ["guacd unreachable"]
-    assert len(_connect_audits(session_factory)) == 1
+    assert fake_ws.sent == [encode("error", "guacd is not reachable", "515")]
+    assert [row.result for row in _connect_audits(session_factory)] == ["open", "close"]
 
 
 @pytest.mark.parametrize("bound", [True, False])
