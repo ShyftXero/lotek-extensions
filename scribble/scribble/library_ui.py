@@ -55,6 +55,7 @@ from flask import abort, jsonify, redirect, render_template, request, url_for
 from sqlalchemy import select
 
 from scribble.artifacts_api import _as_uuid  # one shared body-id parser (lotek#335)
+from scribble.authz import deny_without_write
 from scribble.content import schema
 from scribble.content.render_html import render_block
 from scribble.deps import current_actor_username, host_can_write, open_session, severity_enum
@@ -199,6 +200,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/templates")
     def create_template():
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         name = (payload.get("name") or "").strip()
         if not name:
@@ -240,6 +244,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/templates/<uuid:template_id>")
     def update_template(template_id: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         with open_session() as db:
             template = db.get(VulnerabilityTemplate, template_id)
@@ -282,6 +289,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/templates/<uuid:template_id>/duplicate")
     def duplicate_template(template_id: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         with open_session() as db:
             original = db.get(VulnerabilityTemplate, template_id)
             if original is None:
@@ -319,6 +329,9 @@ def register(api_bp, bp) -> None:
         Named ``/delete`` for the primary deactivate action, but toggles so the detail page's
         state-aware "Deactivate"/"Reactivate" button does the right thing in both directions.
         """
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         with open_session() as db:
             template = db.get(VulnerabilityTemplate, template_id)
             if template is None:
@@ -329,6 +342,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/templates/<uuid:template_id>/blocks/<string:block>")
     def save_template_block(template_id: int, block: str):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         doc = request.get_json(silent=True)
         if not schema.is_doc(doc):
             return (
