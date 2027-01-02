@@ -1,9 +1,9 @@
 """Remote sessions: the page, and the WebSocket that joins the browser to guacd.
 
-One page and one bridge serve SSH, RDP and VNC. The bridge resolves the server for the current principal,
-refuses one they may not operate on, opens the connection on guacd and then copies both ways. A session
-is not staged: it mutates nothing on a provider. It is audited as a ``connect`` event with no credential
-in the detail.
+One page and one bridge serve SSH, RDP and VNC. The bridge refuses a caller the host does not name, resolves
+the server for that principal, refuses one they may not operate on, opens the connection on guacd and then
+copies both ways. A session is not staged: it mutates nothing on a provider. It is audited as a ``connect``
+event with no credential in the detail.
 
 ``flask-sock`` is imported lazily so the rest of Registrar (and its tests) run without it. The routes are
 registered only when the package imports.
@@ -21,10 +21,11 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, abort, current_app, render_template, request
 
-from registrar.access import PORTS, AccessDenied, connect_params, resolve_server
+from registrar.access import PORTS, AccessDenied, connect_params, may_open_session, resolve_server
 from registrar.cloudinit import LINUX_PASSWORD_FILE, WINDOWS_PASSWORD_FILE
 from registrar.deps import (
     current_actor_is_admin,
+    current_actor_is_authenticated,
     current_actor_username,
     get_config,
     host_audit,
@@ -34,7 +35,7 @@ from registrar.deps import (
     provider_secrets,
     provision_defaults,
 )
-from registrar.enums import ServerState, Tier
+from registrar.enums import Tier
 from registrar.guac import GuacdError, GuacdSocket, decode, encode
 from registrar.models import Server
 from registrar.service import fill_missing_ip, record_audit
@@ -88,16 +89,17 @@ def _operable_server(db, server_id: uuid.UUID) -> Server:
     """The server, if the principal may open a session on it. Otherwise AccessDenied.
 
     Seeing a server is not enough: a session types into the box, so a read-only member of the engagement
-    is refused. An unbound server is already admin-only to see.
+    is refused. The user is checked here as well as in the host's session gate: the scope check trusts the
+    host's visible set, and a ``None`` set means "see everything".
     """
+    if not current_actor_is_authenticated():
+        raise AccessDenied("the host names no user")
     server = resolve_server(
         db, server_id, visible_engagement_ids=host_visible_engagement_ids(),
         is_admin=current_actor_is_admin(),
     )
-    if server.engagement_id is not None and not host_can_operate_on(server.engagement_id):
-        raise AccessDenied("not an operator on the server's engagement")
-    if server.state is ServerState.destroyed:
-        raise AccessDenied("the server is destroyed")  # its address may be somebody else's by now
+    if not may_open_session(server, can_operate_on=host_can_operate_on):
+        raise AccessDenied("the server is destroyed, or the principal operates on none of its engagements")
     return server
 
 

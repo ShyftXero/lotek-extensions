@@ -1,0 +1,66 @@
+{% extends registrar_base %}
+{% block title %}Engagements of {{ name }}{% endblock %}
+{% block appbar_title %}Engagements{% endblock %}
+{% block head_extra %}
+<style>
+  .eng{max-width:640px;margin:0 auto;padding:28px 20px;width:100%;box-sizing:border-box;font-size:13px}
+  .eng h1{font-size:20px;margin:0 0 4px;overflow-wrap:anywhere}
+  .eng h2{font-size:15px;margin:22px 0 6px}
+  .eng p{color:#7f93a3;margin:0 0 12px}
+  .eng ul{list-style:none;margin:0;padding:0}
+  .eng li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #16293a;overflow-wrap:anywhere}
+  .eng li form{flex:none}
+  .eng li small{display:block;color:#7f93a3;font-size:12px}
+  .eng-add{display:flex;gap:10px;flex-wrap:wrap}
+  .eng-add select,.eng-add input[name=engagement_id]{flex:1 1 240px;min-width:0;padding:8px 10px;border:1px solid #27455c;border-radius:6px;background:#0d1a26;color:#dfe9f0;font-size:13px}
+  .eng button{padding:8px 14px;border:1px solid #2f5a6b;background:#12283a;color:#8fd0f0;border-radius:6px;cursor:pointer;font-size:13px}
+  .eng button.danger{border-color:#6b2f3a;background:#3a1720;color:#ff9db0}
+  .eng button:focus-visible,.eng select:focus-visible,.eng input:focus-visible{outline:2px solid #37c9d6;outline-offset:2px}
+</style>
+{% endblock %}
+{% block content %}
+{% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() if csrf_token is defined else '' }}">{% endmacro %}
+<div class="eng">
+  <a href="{{ url_for('registrar.dashboard') }}">Back to infrastructure</a>
+  <h1 style="margin-top:14px">{{ name }}</h1>
+  <p>Everyone on a linked engagement can see this {{ 'server, and its operators can connect to it' if kind == 'servers' else 'domain' }}.</p>
+
+  <h2>Linked engagements</h2>
+  {% if linked %}
+  <ul>
+    {% for e in linked %}
+    <li>
+      <span>{{ e.label }}{% if e.firewall %}<small>Stays until the server is destroyed: its firewall belongs to this engagement.</small>{% endif %}</span>
+      {% if e.removable and not e.firewall and (kind == 'domains' or linked | length > 1) %}
+      <form method="post" action="{{ url_for('registrar.change_infra_engagements', kind=kind, item_id=item_id, change='unlink') }}">
+        {{ csrf() }}
+        <input type="hidden" name="engagement_id" value="{{ e.id }}">
+        <button type="submit" class="danger" aria-label="Remove {{ e.label }}">Remove</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>None. Only admins see it.</p>
+  {% endif %}
+
+  <h2>Link another engagement</h2>
+  {% if pickable and not choices %}
+  <p>It is linked to every engagement you operate on.</p>
+  {% else %}
+  <form method="post" class="eng-add" action="{{ url_for('registrar.change_infra_engagements', kind=kind, item_id=item_id, change='link') }}">
+    {{ csrf() }}
+    {% if pickable %}
+    <select name="engagement_id" aria-label="Engagement" required>
+      <option value="">Choose an engagement</option>
+      {% for c in choices %}<option value="{{ c.id }}">{{ c.label }}</option>{% endfor %}
+    </select>
+    {% else %}
+    <input name="engagement_id" aria-label="Engagement id" placeholder="Engagement id (UUID)" required>
+    {% endif %}
+    <button type="submit">Link</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

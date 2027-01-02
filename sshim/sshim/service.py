@@ -97,7 +97,8 @@ def _clean_name(name: str | None) -> str:
     return name
 
 
-def _clean_port(value, *, field: str, default: int = 22) -> int:
+def _clean_port[T: (int, None)](value, *, field: str, default: T) -> int | T:
+    """A port in 1..65535, or ``default`` when blank. ``None`` means "not pinned", never 22."""
     if value in (None, ""):
         return default
     try:
@@ -173,7 +174,7 @@ def profile_from_fields(
     name: str | None,
     topology: str | None,
     rendezvous_host: str | None = None,
-    rendezvous_port=22,
+    rendezvous_port=None,
     rendezvous_user: str | None = "",
     anchor_host: str | None = None,
     anchor_port=22,
@@ -188,16 +189,16 @@ def profile_from_fields(
         name=_clean_name(name),
         topology=topology,
         rendezvous_host=_clean_host(rendezvous_host, field="rendezvous_host"),
-        rendezvous_port=_clean_port(rendezvous_port, field="rendezvous_port"),
+        rendezvous_port=_clean_port(rendezvous_port, field="rendezvous_port", default=None),
         rendezvous_user=_clean_user(rendezvous_user),
         anchor_host=_clean_host(anchor_host, field="anchor_host"),
-        anchor_port=_clean_port(anchor_port, field="anchor_port"),
+        anchor_port=_clean_port(anchor_port, field="anchor_port", default=22),
         anchor_user=_clean_user(anchor_user),
         cidr=_clean_cidr(cidr),
     )
     # Topology-specific requirements (rendezvous for A/C, anchor for B/C) — plan owns that rule.
     try:
-        plan.render_plan(plan.mint(prof, ttl_minutes=1))
+        plan.validate_profile(prof)
     except ValueError as exc:
         raise Invalid(str(exc)) from None
     return prof
@@ -209,7 +210,7 @@ def profile_to_dataclass(row: models.Profile) -> plan.Profile:
         name=row.name,
         topology=row.topology,
         rendezvous_host=row.rendezvous_host,
-        rendezvous_port=row.rendezvous_port,
+        rendezvous_port=row.rendezvous_port or None,  # 0 = not pinned, see models.Profile
         rendezvous_user=row.rendezvous_user,
         anchor_host=row.anchor_host,
         anchor_port=row.anchor_port,
@@ -228,7 +229,7 @@ def create_profile(db, prof: plan.Profile, *, owner_id: uuid.UUID | None, standa
         name=prof.name,
         topology=prof.topology,
         rendezvous_host=prof.rendezvous_host,
-        rendezvous_port=prof.rendezvous_port,
+        rendezvous_port=prof.rendezvous_port or 0,  # 0 = not pinned, see models.Profile
         rendezvous_user=prof.rendezvous_user,
         anchor_host=prof.anchor_host,
         anchor_port=prof.anchor_port,

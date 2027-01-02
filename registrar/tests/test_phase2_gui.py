@@ -181,11 +181,11 @@ def test_the_installed_libcloud_accepts_how_its_driver_is_built(provider):
 
 # DigitalOcean's ids are numbers and its names leave the distribution out.
 DO_IMAGES = [
-    _Image("101", "24.04 (LTS) x64", distribution="Ubuntu", slug="ubuntu-24-04-x64"),
-    _Image("102", "WordPress on Ubuntu 22.04", distribution="Ubuntu", slug="wordpress"),
-    _Image("103", "22.04 (LTS) x64", distribution="Ubuntu", slug="ubuntu-22-04-x64"),
-    _Image("104", "12 x64", distribution="Debian", slug="debian-12-x64"),
-    _Image("105", "kali-2026.4", distribution="Unknown", slug=None),
+    _Image("101", "24.04 (LTS) x64", distribution="Ubuntu", public=True, slug="ubuntu-24-04-x64"),
+    _Image("102", "WordPress on Ubuntu 22.04", distribution="Ubuntu", public=True, slug="wordpress"),
+    _Image("103", "22.04 (LTS) x64", distribution="Ubuntu", public=True, slug="ubuntu-22-04-x64"),
+    _Image("104", "12 x64", distribution="Debian", public=True, slug="debian-12-x64"),
+    _Image("105", "kali-2026.4", distribution="Unknown", public=False, type="custom", slug=None),
 ]
 
 
@@ -206,6 +206,77 @@ def test_vultr_boots_windows_with_its_user_data(monkeypatch):
     driver.create_node(name="dc", image="windows-server", user_data="<powershell>", tags=["eng-1"])
     assert recorder.call["image"].id == "1"
     assert (recorder.call["ex_userdata"], recorder.call["ex_tag"]) == ("<powershell>", "eng-1")
+
+
+def _do_image(id, name, distribution, kind, *, public=False, slug=None):
+    """One image as DigitalOcean's API lists it."""
+    return {"id": id, "name": name, "distribution": distribution, "type": kind, "public": public,
+            "slug": slug, "regions": ["nyc1"], "min_disk_size": 25, "created_at": "2026-01-01T00:00:00Z"}
+
+
+# Disks of boxes the account runs. Each would win: by its version, by the same name, or by standing first.
+DO_DISKS = [
+    _do_image(900, "ubuntu-22-04-client-a", "Ubuntu", "snapshot"),
+    _do_image(901, "debian-20260101-client-a", "Debian", "snapshot"),
+    _do_image(902, "kali-2099.1-client-a", "Unknown OS", "backup"),
+    _do_image(903, "24.04 (LTS) x64", "Ubuntu", "snapshot"),
+    _do_image(904, "windows-2025-client-a", "Unknown OS", "snapshot"),
+    _do_image(905, "debian-20270101", "Debian", "a type nobody knows"),
+]
+DO_STOCK = [
+    _do_image(201, "24.04 (LTS) x64", "Ubuntu", "base", public=True, slug="ubuntu-24-04-x64"),
+    _do_image(202, "22.04 (LTS) x64", "Ubuntu", "snapshot", public=True, slug="ubuntu-22-04-x64"),
+    _do_image(203, "12 x64", "Debian", "base", public=True, slug="debian-12-x64"),
+    _do_image(204, "kali-2026.4", "Unknown OS", "custom"),
+    _do_image(205, "debian-20260202-hardened", "Debian", "custom"),
+]
+
+
+@pytest.fixture
+def digitalocean(monkeypatch):
+    """The real libcloud driver on the API's own answer: libcloud leaves the image type out."""
+    def _driver(listing):
+        driver = get_compute("digitalocean", secrets={"digitalocean_key": "token"})
+        do, booted = driver._driver, []
+        monkeypatch.setattr(do, "_paginated_request", lambda url, key: listing)
+        for catalog in ("list_sizes", "list_locations"):
+            monkeypatch.setattr(do, catalog, lambda: [CatalogOption("s", "s")])
+
+        def create_node(**kw):
+            booted.append(kw["image"].id)
+            return type("N", (), {"id": "1", "name": kw["name"], "public_ips": [], "state": "pending"})
+
+        monkeypatch.setattr(do, "create_node", create_node)
+        return driver, booted
+
+    return _driver
+
+
+@pytest.mark.parametrize("image, expected", [
+    ("ubuntu-lts", "201"), ("debian", "203"), ("kali", "204"),  # by OS name
+    (None, "202"),                                              # the default
+    ("debian-", "205"), ("ubuntu-22-04-x64", "202"),            # by a part of the name, by slug
+    ("205", "205"),                                             # an imported image by its id
+])
+@pytest.mark.parametrize("order", [1, -1])
+def test_digitalocean_never_boots_the_disk_of_another_box(digitalocean, image, expected, order):
+    driver, booted = digitalocean((DO_DISKS + DO_STOCK)[::order])
+    driver.create_node(name="edge", image=image)
+    assert booted == [expected]
+
+
+@pytest.mark.parametrize("image", [
+    "ubuntu-lts", "debian", "kali", "windows-server", None, "client-a", "901", "902"])
+def test_an_account_with_only_disks_of_boxes_has_no_image(digitalocean, image):
+    driver, booted = digitalocean(DO_DISKS)
+    with pytest.raises(ValueError, match="has no image"):
+        driver.create_node(name="edge", image=image)
+    assert booted == []
+
+
+def test_the_form_does_not_offer_the_disk_of_another_box(digitalocean):
+    driver, _ = digitalocean(DO_DISKS + DO_STOCK)
+    assert [o.id for o in driver.list_images()] == ["201", "202", "203", "204", "205"]
 
 
 @pytest.mark.parametrize("image", ["windows-server", "no-such-image"])
@@ -486,7 +557,7 @@ def host(app, hooks, monkeypatch, session_factory, server_id):
         return live["gate"]()
 
     with session_factory() as db:
-        engagement = db.get(Server, server_id).engagement_id
+        engagement = db.get(Server, server_id).engagement_ids[0]
     hooks["can_operate_on"] = lambda eid: g.rights["operates"]
     hooks["visible_engagement_ids"] = lambda: {engagement} if g.rights["sees"] else set()
 
@@ -639,6 +710,21 @@ def test_another_site_cannot_open_a_session(app, monkeypatch, server_id, origin)
     browser = FakeBrowser(OPENING)
     _open(app, monkeypatch, browser, server_id, origin=origin)
     assert browser.closed and browser.sent == ""
+
+
+def test_a_shared_server_opens_for_an_operator_on_any_of_its_engagements(
+        app, client, hooks, monkeypatch, session_factory, server_id):
+    with session_factory() as db:
+        server = db.get(Server, server_id)
+        first, second = server.engagement_ids[0], uuid.uuid4()
+        server.engagement_ids.append(second)
+        db.commit()
+    hooks["visible_engagement_ids"] = {first, second}
+    page = f"/registrar/server/{server_id}/rdp"
+    for operates_on, status in ((first, 200), (second, 200), (uuid.uuid4(), 404)):
+        hooks["can_operate_on"] = lambda eid, mine=operates_on: eid == mine
+        assert client.get(page).status_code == status
+        assert (page in client.get("/registrar/").text) is (status == 200)
 
 
 def test_a_read_only_member_sees_the_server_but_gets_no_session(app, client, hooks, monkeypatch, server_id):

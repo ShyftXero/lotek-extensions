@@ -156,9 +156,9 @@ This is the one genuinely new surface and the one real integration risk. The dec
   Registrar (Flask) is the entire control plane. This matches the issue and keeps the moving parts
   to: guacd container + one Flask WebSocket route + `guacamole-common-js` on a canvas.
 - **One WebSocket route per protocol,** on its own blueprint. For each connection Registrar:
-  1. refuses an upgrade from another origin, then resolves the target server through the **existing
-     tenancy scope** and the **operator capability** on its engagement (a session types into the box, so
-     read access is not enough);
+  1. refuses an upgrade from another origin and a caller the host does not name (standalone has one local
+     user), then resolves the target server through the **existing tenancy scope** and the **operator
+     capability** on one of its engagements (a session types into the box, so read access is not enough);
   2. assembles host/user/credential **in memory** (never logged, never in a `registrar_` row). The
      browser sends the credential as its first message, never in the URL;
   3. opens a TCP socket to guacd, performs the guacamole protocol handshake for the requested
@@ -215,7 +215,7 @@ Registrar-owned), unlike `engagement_id` which stays a soft ref to core.
 
 Unchanged from today's Registrar rules, reused, not rebuilt:
 
-- **Tenancy:** a transient server is bound to an `engagement_id`; every new action (provision, connect,
+- **Tenancy:** a transient server is linked to one or more engagements; every new action (provision, connect,
   firewall edit, DNS swap, IP rotation) resolves visibility through `host_visible_engagement_ids()` /
   `host_can_operate_on()`. The guac tunnel refuses a server outside the principal's visible set before
   it ever touches guacd. Static org infra stays admin-only. Standalone stays single local admin.

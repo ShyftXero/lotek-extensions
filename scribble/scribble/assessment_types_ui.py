@@ -43,6 +43,7 @@ from flask import jsonify, render_template, request, url_for
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from scribble.authz import deny_without_write
 from scribble.deps import open_session
 from scribble.models import AssessmentType, FindingGroup
 
@@ -77,6 +78,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/assessment-types")
     def create_assessment_type():
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         name = (payload.get("name") or "").strip()
         if not name:
@@ -116,6 +120,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/assessment-types/<uuid:type_id>")
     def update_assessment_type(type_id: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         payload = request.get_json(silent=True) or {}
         with open_session() as db:
             at = db.get(AssessmentType, type_id)
@@ -165,6 +172,9 @@ def register(api_bp, bp) -> None:
 
     @api_bp.post("/assessment-types/<uuid:type_id>/delete")
     def delete_assessment_type(type_id: int):
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         with open_session() as db:
             at = db.get(AssessmentType, type_id)
             if at is None:

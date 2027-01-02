@@ -97,6 +97,24 @@ def _image_names(image) -> list[str]:
     return [f"{distribution} {name}", name] if distribution else [name]
 
 
+def _keep_image_type(driver) -> None:
+    """Make libcloud's DigitalOcean driver keep the image ``type``, which it leaves out.
+
+    On the object, because libcloud picks the class itself and a subclass would get the wrong one. Without
+    a type an image the account owns is refused, see ``LibcloudCompute._images``.
+    """
+    to_image = getattr(driver, "_to_image", None)
+    if to_image is None:
+        return
+
+    def typed(data):
+        image = to_image(data)
+        image.extra["type"] = data.get("type")
+        return image
+
+    driver._to_image = typed
+
+
 class ComputeDriver(ABC):
     """Provision/track hosts.
 
@@ -500,6 +518,8 @@ class LibcloudCompute(ComputeDriver):
             secret = os.environ.get("REGISTRAR_AZURE_APP_SECRET", "")
         # DigitalOcean has a token and no secret, and libcloud refuses even an empty one.
         self._driver = cls(key, **kw) if provider == "digitalocean" else cls(key, secret, **kw)
+        if provider == "digitalocean":
+            _keep_image_type(self._driver)
         self.name = provider
         self._provider = provider
 
@@ -543,10 +563,23 @@ class LibcloudCompute(ComputeDriver):
         node = self._driver.create_node(name=name, size=sz, image=img, location=loc, **kw)
         return self._to_info(node)
 
+    def _images(self) -> list:
+        """The images a new box may boot from, the provider's own before the account's imports.
+
+        DigitalOcean lists the account's snapshots and backups among its images. Each holds the whole disk
+        of a box, so a server of one engagement would start with the files and keys of another. Only what
+        is public or was imported counts, and a type not known here does not.
+        """
+        images = self._driver.list_images()
+        if self._provider != "digitalocean":
+            return images
+        public = [i for i in images if i.extra.get("public") is True]
+        return public + [i for i in images if i not in public and i.extra.get("type") == "custom"]
+
     def _find_image(self, image: str | None):
         """The provider's image for a request: an OS name (``kali``), or the provider's own id, slug or
         name. An image that is asked for and not there is an error, never a different system."""
-        images = self._driver.list_images()
+        images = self._images()
         if self._provider == "aws":
             # Anyone can publish an AMI under any name, so a name is no way to choose one.
             found = next((i for i in images if i.id == image), None)
@@ -555,18 +588,23 @@ class LibcloudCompute(ComputeDriver):
             return found
         if not image:
             # prefer ubuntu 22.04 itself, not an app built on it; fallback to first available
-            return next((i for i in images for n in _image_names(i) if re.match(r"ubuntu\W{0,3}22", n, re.I)),
-                        images[0])
-        if image in OS_IMAGES:
-            by_name = {n: i for i in images for n in _image_names(i)}
-            name = match_os_image(image, by_name)
-            found = by_name[name] if name else None
+            jammy = (i for i in images for n in _image_names(i) if re.match(r"ubuntu\W{0,3}22", n, re.I))
+            found = next(jammy, images[0] if images else None)
+        elif image in OS_IMAGES:
+            # An import is named freely ("debian-20260101"), so it counts only where the provider has none.
+            stock = [i for i in images if (getattr(i, "extra", {}) or {}).get("type") != "custom"]
+            found = None
+            for pool in (stock, images):
+                by_name = {n: i for i in pool for n in _image_names(i)}
+                if name := match_os_image(image, by_name):
+                    found = by_name[name]
+                    break
         else:
             found = next(
                 (i for i in images if image in (i.id, (getattr(i, "extra", {}) or {}).get("slug"))), None,
             ) or next((i for i in images if image.lower() in i.name.lower()), None)
         if found is None:
-            raise ValueError(f"{self._provider} has no image {image!r} for this account")
+            raise ValueError(f"{self._provider} has no image {image or "ubuntu 22.04"!r} for this account")
         return found
 
     def destroy_node(self, provider_ref: str) -> bool:
@@ -614,13 +652,7 @@ class LibcloudCompute(ComputeDriver):
         return [CatalogOption(str(s.id), _size_label(s)) for s in self._driver.list_sizes()]
 
     def list_images(self) -> list[CatalogOption]:
-        imgs = self._driver.list_images()
-        if self._provider == "digitalocean":
-            # DO returns distributions + marketplace apps + the account's snapshots; the picker wants
-            # base distributions. Keep those when the provider tags them, else fall back to everything.
-            dist = [i for i in imgs if (getattr(i, "extra", {}) or {}).get("type") == "distribution"]
-            imgs = dist or imgs
-        return [CatalogOption(str(i.id), _image_names(i)[0] or str(i.id)) for i in imgs]
+        return [CatalogOption(str(i.id), _image_names(i)[0] or str(i.id)) for i in self._images()]
 
     def list_regions(self) -> list[CatalogOption]:
         return [CatalogOption(str(loc.id), _region_label(loc)) for loc in self._driver.list_locations()]
