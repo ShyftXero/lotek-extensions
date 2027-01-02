@@ -231,6 +231,7 @@ def old_db(tmp_path):
     with make_session_factory(engine)() as db:
         for topology in ("direct_socks", *plan.TOPOLOGIES):
             prof = plan.Profile(name=f"p-{topology}", topology=topology, rendezvous_host="vps.example",
+                                rendezvous_port=22,  # what that release stored for a blank port
                                 anchor_host="dmz.example", anchor_port=2222, cidr="192.168.7.0/24")
             service.create_profile(db, prof, owner_id=owner, standalone=False)
             db.add(models.Session(

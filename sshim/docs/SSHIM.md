@@ -18,9 +18,14 @@ Use Relay when both ends are behind NAT. Use a builder when you own the path and
 ## How to use Relay
 
 1. **Pick a rendezvous.** Phase 1: a 3rd-party box *you* control — a VPS or a tailnet node. **sshim
-   ships no rendezvous default**: the mint page opens with a blank host field and no fixed port, and
-   minting without one fails with "configure a rendezvous host". (An admin can pre-fill a default via
-   the `default_relay_host` setting; it is blank out of the box.)
+   ships no rendezvous default**: minting without a host fails with "Rendezvous host is required". (An
+   admin can pre-fill a default via the `default_relay_host` setting; it is blank out of the box.)
+   The **Port** is blank too. A fixed port is a choice you type:
+   - lotek starts a relay container: the container always gets a random high port. A typed
+     port does not change it, and the form says so.
+   - No container: both legs dial your own SSH server. sshim cannot choose its port, so a blank one is
+     refused with "Rendezvous port is required". The form, saved profiles and the machine API
+     (`rendezvous_port`) all follow this rule. None of them falls back to 22.
 2. **Mint a pivot** (`/sshim/mint`). Confirm the rendezvous, turn sshuttle on if you need a subnet, set a TTL (optionally a
    kill date). Every session gets its **own randomly generated SSH identity** — a fresh username and a
    fresh 18+ character password — and both are shown on the response page. Paste the password at the
@@ -102,6 +107,8 @@ plainly when a configuration departs from that, on **both** the mint page and th
 - the inbound (rendezvous) port is a fixed, well-known service port — 22, 443
   and friends — on a public host; and/or
 - the credentials are static: a reusable password, a saved profile carrying one, or a non-ephemeral key.
+
+A blank rendezvous port never raises it; a typed 22 or 443 does.
 
 It is silent for the secure default (random port, one-use 18-character ephemeral password) and it never
 blocks the action — it names the risk and lets the operator accept it. One predicate decides it

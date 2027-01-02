@@ -59,7 +59,7 @@
           {% for s in sessions %}
           {% set r = s.row %}
           {# Host, then port: zero-padded so the text key orders host-first within a host too. #}
-          {% set rv_key = (r.rendezvous_host or '') ~ ':' ~ ('%05d'|format(s.rendezvous_port or 22)) %}
+          {% set rv_key = (r.rendezvous_host or '') ~ ':' ~ ('%05d'|format(s.rendezvous_port or 0)) %}
           <tr>
             <td class="sshim-col-select">
               <input type="checkbox" class="pivot-select" name="ids" value="{{ r.id }}"

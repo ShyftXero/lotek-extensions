@@ -179,6 +179,8 @@ def test_a_corrected_mint_uses_the_rendezvous_the_page_shows(site, choice, mista
         port.fill("22022")
     elif choice == "profile":
         profile.select_option(label="acme-dmz")
+    else:
+        port.fill("2201")  # without a relay container nobody knows this host's sshd port
     chosen = profile.input_value()
     user.fill("a b" if mistake == "bad user" else "me")
     if mistake == "no anchor":
@@ -187,7 +189,7 @@ def test_a_corrected_mint_uses_the_rendezvous_the_page_shows(site, choice, mista
     page.locator("#form-error").wait_for()
 
     shown = (host.input_value(), port.input_value())
-    assert shown == (("127.0.0.1", "22") if choice == "lotek host" else ("vps.example", "22022"))
+    assert shown == (("127.0.0.1", "2201") if choice == "lotek host" else ("vps.example", "22022"))
     assert profile.input_value() == chosen
     user.fill("me")
     if mistake == "no anchor":
@@ -214,6 +216,7 @@ def test_the_controls_of_a_session_leg_stay_together_on_a_phone(site):
     page = site.page
     page.set_viewport_size({"width": 390, "height": 800})
     page.goto(f"{site.url}/mint")
+    page.locator("[name=rendezvous_port]").fill("22022")
     page.get_by_role("button", name="Mint").click()
     page.get_by_text("Operator leg").wait_for()
     for leg in ("operator", "anchor"):
