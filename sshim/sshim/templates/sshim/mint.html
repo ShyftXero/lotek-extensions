@@ -5,6 +5,8 @@
   <h1>Mint a pivot</h1>
   <p class="sub mono">operator → rendezvous ← anchor · no binary on disk · dies on TTL or disconnect</p>
 
+  {% set mode = "relay" %}{% include "sshim/_modes.html" %}
+
   {# Deviation-risk banner — same partial, same predicate as the session detail. Silent while the
      rendezvous is blank/randomly-ported; amber the moment a pinned well-known port is in the form. #}
   {% include "sshim/_risk.html" %}
@@ -35,28 +37,7 @@
       </label>
     </div>
 
-    <h2>Topology</h2>
-    <div class="topo-grid">
-      <label class="topo">
-        <input type="radio" name="topology" value="relay_reverse_socks"
-               {{ 'checked' if defaults.topology == 'relay_reverse_socks' }}>
-        <b>Relay</b><span>both ends behind NAT — you supply a rendezvous</span>
-      </label>
-      <label class="topo">
-        <input type="radio" name="topology" value="direct_socks"
-               {{ 'checked' if defaults.topology == 'direct_socks' }}>
-        <b>Direct</b><span>the anchor is reachable (public IP / tailnet)</span>
-      </label>
-      <label class="topo">
-        <input type="radio" name="topology" value="relay_sshuttle"
-               {{ 'checked' if defaults.topology == 'relay_sshuttle' }}>
-        <b>Relay + sshuttle</b><span>route the whole subnet, not one SOCKS port</span>
-      </label>
-    </div>
-
-    {# Only the addresses this topology actually needs are shown (see the script at the bottom).
-       Both groups render so the form still works without JS. #}
-    <div data-topo="relay_reverse_socks relay_sshuttle">
+    <div>
       <h2>Rendezvous <span class="sub mono">the always-on box both legs dial</span></h2>
       <div class="row">
         <label>Host <input type="text" name="rendezvous_host" value="{{ defaults.rendezvous_host }}"
@@ -74,7 +55,13 @@
         container brings its own, with a one-use private key; an external sshd only if you pin a real user here).</p>
     </div>
 
-    <div data-topo="direct_socks relay_sshuttle">
+    {# sshuttle is an option of Relay, not a mode. Off: no `topology` is sent and the server takes the
+       plain relay. Both groups below render, so the form still works without JS. #}
+    <label class="toggle"><input type="checkbox" name="topology" value="relay_sshuttle" id="shuttle"
+      {{ 'checked' if defaults.topology == 'relay_sshuttle' }}>
+      <span><b>sshuttle</b> route a whole subnet, not one SOCKS port</span></label>
+
+    <div data-shuttle>
       <h2>Anchor <span class="sub mono">your foothold inside the target network</span></h2>
       <div class="row">
         <label>Host <input type="text" name="anchor_host" value="{{ defaults.anchor_host }}"
@@ -85,7 +72,7 @@
       </div>
     </div>
 
-    <div data-topo="relay_sshuttle">
+    <div data-shuttle>
       <h2>Subnet <span class="sub mono">what sshuttle routes</span></h2>
       <div class="row">
         <label>CIDR <input type="text" name="cidr" value="{{ defaults.cidr }}" placeholder="10.10.5.0/24 (blank = auto-detect)"></label>
@@ -117,25 +104,15 @@
 (function(){
   var form = document.getElementById('mint-form');
 
-  // Show only the address groups the selected topology needs. A hidden group would be a field you
-  // cannot fill yet whose name still appears in a validation error — the old bug: picking Direct
-  // reported "requires anchor_host" while the anchor inputs sat collapsed in Advanced.
+  // Show the anchor and subnet only while sshuttle is on. A hidden field is disabled, so it is not sent.
+  var shuttle = document.getElementById('shuttle');
   function sync(){
-    var t = form.querySelector('input[name=topology]:checked');
-    t = t ? t.value : 'relay_reverse_socks';
-    form.querySelectorAll('[data-topo]').forEach(function(el){
-      var want = (el.dataset.topo || '').split(/\s+/);
-      var on = want.indexOf(t) !== -1;
-      el.style.display = on ? '' : 'none';
-      el.querySelectorAll('input,select,textarea').forEach(function(i){ i.disabled = !on; });
+    form.querySelectorAll('[data-shuttle]').forEach(function(el){
+      el.style.display = shuttle.checked ? '' : 'none';
+      el.querySelectorAll('input').forEach(function(i){ i.disabled = !shuttle.checked; });
     });
-    // an error belongs to whichever group is now visible; hide a stale one if its group is gone
-    var err = document.getElementById('form-error');
-    if (err) err.style.display = '';
   }
-  form.querySelectorAll('input[name=topology]').forEach(function(r){
-    r.addEventListener('change', sync);
-  });
+  shuttle.addEventListener('change', sync);
   sync();
 
   // A profile fills everything, so the common case is pick-a-profile → Mint.
@@ -144,8 +121,7 @@
     var o = pf && pf.selectedOptions[0]; if(!o) return;
     var d = o.dataset;
     if (!d.topology) return;
-    var radio = form.querySelector('input[name=topology][value="' + d.topology + '"]');
-    if (radio) radio.checked = true;
+    shuttle.checked = d.topology === shuttle.value;
     form.rendezvous_host.value = d.rhost; form.rendezvous_port.value = d.rport;
     form.rendezvous_user.value = d.ruser; form.anchor_host.value = d.ahost;
     form.anchor_port.value = d.aport; form.anchor_user.value = d.auser;

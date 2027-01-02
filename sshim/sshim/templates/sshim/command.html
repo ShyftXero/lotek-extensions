@@ -1,0 +1,47 @@
+{% extends sshim_base %}
+{% block title %}sshim: saved command{% endblock %}
+{% block content %}{% include "sshim/_style.html" %}
+{# Macros stand inside the block: at the top level, a name that the host base sets would replace them. #}
+{% macro who(id) %}{{ 'you' if id == me else (id or 'the local user') }}{% endmacro %}
+{# One version of the record: the text as it was generated, next to the inputs it came from. #}
+{% macro version(v) %}
+<div class="panes">
+  <div class="pane">
+    {% for c in v.commands %}
+    <div class="row command-head"><h3>{{ c.label }}</h3>
+      <button class="btn" type="button" aria-label="Copy {{ c.label }}"
+              onclick="sshimCopy(this.parentNode.nextElementSibling, this)">Copy</button></div>
+    <pre>{{ c.text }}</pre>
+    {% endfor %}
+  </div>
+  <div class="pane">
+    <h3>Inputs</h3>
+    <dl class="inputs">{% for name, value in v.inputs|dictsort if value not in ('', false) %}<dt>{{ name|replace('_', ' ') }}</dt><dd>{{ 'yes' if value is sameas true else value }}</dd>{% endfor %}</dl>
+    {% if v.note %}<h3>Note</h3><p class="saved-note">{{ v.note }}</p>{% endif %}
+  </div>
+</div>
+{% endmacro %}
+<div class="sshim">
+  <div class="toolbar">
+    <a class="btn btn-ghost" href="{{ url_for('sshim.commands') }}">← saved commands</a>
+    <h1 style="margin:0">{{ row.client or row.target_host }}</h1>
+  </div>
+  <p class="sub mono">{{ row.transport }} · {{ row.engagement or 'no engagement' }} · target {{ row.target_host }}
+    · created {{ row.created_at.strftime('%Y-%m-%d %H:%M') }} UTC by {{ who(row.owner_id) }}
+    · updated {{ row.updated_at.strftime('%Y-%m-%d %H:%M') }} UTC by {{ who(row.updated_by) }}</p>
+  {{ version(row) }}
+  <div class="toolbar" style="margin-top:16px">
+    <a class="btn btn-lime" href="{{ url_for('sshim.edit_command', command_id=row.id) }}">Edit</a>
+    <form method="post" action="{{ url_for('sshim.delete_command', command_id=row.id) }}"
+          onsubmit="return confirm('Delete this command and its history? This cannot be undone.')">
+      <button class="btn" type="submit">Delete</button></form>
+  </div>
+  {% if row.revisions %}
+  <h2>History <span class="sub mono">edited {{ row.revisions|length }} time{{ 's' if row.revisions|length != 1 }}</span></h2>
+  {% for r in row.revisions %}
+  <details><summary>until {{ r.replaced_at.strftime('%Y-%m-%d %H:%M') }} UTC, replaced by {{ who(r.replaced_by) }}</summary>{{ version(r) }}</details>
+  {% endfor %}
+  {% endif %}
+</div>
+{% include "sshim/_copy.html" %}
+{% endblock %}

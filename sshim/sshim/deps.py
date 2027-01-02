@@ -287,13 +287,13 @@ def relay_sides(session) -> dict:
     External and direct sessions have no managed relay to inspect. This accessor
     never changes lifetime, credentials, or the existing kill-confirmation behavior.
     """
-    from sshim import service
+    from sshim import plan, service
 
     unknown = service.observed_sides(None)
     handle = service.relay_handle(session.params)
     if (
         service.relay_mode(session.params) != service.RELAY_CONTAINER
-        or session.topology not in service.RELAY_TOPOLOGIES
+        or session.topology not in plan.TOPOLOGIES
         or handle is None
     ):
         return unknown

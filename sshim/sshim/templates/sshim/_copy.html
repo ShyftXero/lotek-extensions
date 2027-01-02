@@ -1,0 +1,13 @@
+<script>
+/* Copy a node's text. Over plain http the browser offers no clipboard, so select the text instead. */
+function sshimCopy(node, button) {
+  var before = button.dataset.before || (button.dataset.before = button.textContent);
+  function say(text) {
+    button.textContent = text;
+    setTimeout(function () { button.textContent = before; }, 1500);
+  }
+  function select() { window.getSelection().selectAllChildren(node); say("selected: press Ctrl+C"); }
+  if (!navigator.clipboard) return select();
+  navigator.clipboard.writeText(node.textContent).then(function () { say("copied ✓"); }, select);
+}
+</script>

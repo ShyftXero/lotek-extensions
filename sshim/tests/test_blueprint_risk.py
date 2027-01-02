@@ -15,6 +15,7 @@ it. A stub app proves the LOGIC — mounted tenancy/PAT lives in lotek's own sui
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 
 import pytest
 from flask import Flask
@@ -22,7 +23,9 @@ from sqlalchemy import create_engine
 
 import sshim
 from sshim import blueprint as BP
-from sshim.plan import WELL_KNOWN_SSH_PORTS, random_port
+from sshim import models
+from sshim.plan import WELL_KNOWN_SSH_PORTS, Profile, profile_params, random_port
+from sshim.service import now_utc
 
 BANNER = 'class="risk"'
 
@@ -111,29 +114,33 @@ def test_the_banner_survives_a_re_fetch_of_the_stored_session(client):
 # ── the mint form's reachability + primary profile ──────────────────────────
 #
 # Two reported defects, both page shape rather than logic:
-#   * picking `direct_socks` reported "requires anchor_host" while the anchor inputs lived inside a
-#     collapsed <details> — an error naming a field the form never showed;
+#   * a topology that needs the anchor reported "requires anchor_host" while the anchor inputs lived
+#     inside a collapsed <details> — an error naming a field the form never showed;
 #   * the primary rendezvous had to be hand-typed even though the lotek host IS an sshd.
 
 
 def test_anchor_fields_are_reachable_without_opening_advanced(client):
-    """The anchor inputs must exist OUTSIDE the Advanced disclosure, in a group the JS can show."""
+    """The anchor inputs must exist OUTSIDE the Advanced disclosure, in a group the toggle can show."""
     html = client.get("/sshim/mint").get_data(as_text=True)
-    anchor_at = html.find('name="anchor_host"')
-    details_at = html.find("<details>")
-    assert anchor_at != -1, "the anchor host field must be on the page"
-    assert -1 < anchor_at < details_at, (
-        "anchor_host must render BEFORE <details> — inside Advanced it is a field the Direct topology "
-        "needs but cannot show"
-    )
-    # the topology-to-fields wiring the JS drives
-    assert 'data-topo="direct_socks relay_sshuttle"' in html
+    group_at = html.find("<div data-shuttle>")
+    assert -1 < group_at < html.find('name="anchor_host"') < html.find("<details>")
 
 
-def test_topology_is_a_visible_choice_not_a_hidden_select(client):
+def test_sshuttle_is_a_toggle_of_relay_and_direct_is_not_minted_here(client):
     html = client.get("/sshim/mint").get_data(as_text=True)
-    assert 'name="topology" value="direct_socks"' in html, "topology must be a radio card"
-    assert "topo-grid" in html
+    assert re.search(r'type="checkbox" name="topology" value="relay_sshuttle"', html)
+    assert "direct_socks" not in html
+    modes = re.findall(r"<b>([^<]+)</b><span>", html)
+    assert modes == ["Relay", "Reverse / Callback", "Direct"], "the modes, in this order"
+    assert re.search(r'href="/sshim/mint" aria-current="page"', html)
+
+
+def test_the_toggle_decides_between_plain_relay_and_sshuttle(client):
+    off = {"rendezvous_host": "vps.example", "rendezvous_port": "22022"}
+    assert "sshuttle --dns" not in client.post("/sshim/mint", data=off).get_data(as_text=True)
+    on = {**off, "topology": "relay_sshuttle", "anchor_host": "pi.example", "cidr": "10.9.0.0/16"}
+    html = client.post("/sshim/mint", data=on).get_data(as_text=True)
+    assert "sshuttle --dns" in html and "10.9.0.0/16" in html
 
 
 def test_the_lotek_host_is_the_primary_profile(client):
@@ -308,11 +315,20 @@ def test_a_profile_saved_without_a_port_stays_without_one(client):
     assert option and option.group(1) == ""
 
 
-def test_a_direct_pivot_shows_no_made_up_rendezvous_port(client):
-    resp = _mint_form(client, host="", port="", topology="direct_socks",
-                      anchor_host="a.example", anchor_port="22022")
+def test_a_stored_direct_pivot_shows_no_made_up_rendezvous_port(client):
+    """Direct is no longer minted, but a session from before that still has its page."""
+    prof = Profile(name="t", topology="direct_socks", anchor_host="a.example", anchor_port=22022)
+    with client.application.extensions["sshim"].session_factory() as db:
+        row = models.Session(
+            profile_name="t", topology=prof.topology, socks_port=40001, jump_port=40002, ssh_user="pdeadbeef",
+            expires_at=now_utc() + timedelta(minutes=30), params=profile_params(prof),
+        )
+        db.add(row)
+        db.commit()
+        url = f"/sshim/sessions/{row.id}"
+    resp = client.get(url)
     html = resp.get_data(as_text=True)
-    assert resp.status_code == 201
+    assert resp.status_code == 200 and "-p 22022" in html
     assert "—:22" not in html and ":None" not in html
 
 

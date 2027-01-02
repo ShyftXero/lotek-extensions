@@ -1,14 +1,16 @@
-"""sshim data model — two tables: a saved target (``sshim_profiles``) and a minted pivot
-(``sshim_sessions``).
+"""sshim data model. Two tables for what lotek RUNS: a saved target (``sshim_profiles``) and a minted
+pivot (``sshim_sessions``). Two for what an operator WROTE DOWN: a command from a client-side builder
+(``sshim_saved_commands``) and its earlier versions (``sshim_command_revisions``). The second pair never
+points at the first, and has no status: a saved command is a note, not a thing lotek runs.
 
 ``owner_id`` is a **UUID soft reference** to a core ``User`` (no cross-schema FK; the core table is
 not known until mount time, and sshim may run standalone). It is ``sqlalchemy.Uuid``, never
 ``Integer``/``String``: core v2 keys every surrogate PK on UUIDv7, and an Integer core-ref column is
 INV-INTEGRITY-03's exact red path (``cannot cast type uuid to integer`` — it has taken production down).
 
-Tenancy: neither table carries an ``engagement_id`` — a pivot is operator infrastructure, not
+Tenancy: no table carries an ``engagement_id`` — a pivot is operator infrastructure, not
 engagement data. INV-TENANCY-06 allows that only under an *explicit declared platform rule* enforced in
-exactly one place (``sshim/service.py``): **a profile/session is visible to its owner, and to an admin,
+exactly one place (``sshim/service.py``): **a row is visible to its owner, and to an admin,
 and to nobody else, on any surface.**
 
 **The session row stores enough to REGENERATE the plan, plus this pivot's own SSH identity.**
@@ -42,13 +44,14 @@ from datetime import datetime
 from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from sshim.db import Base, TimestampMixin, UuidPk
+from sshim.db import Base, TimestampMixin, UuidPk, utcnow
 
 #: Bound the free-text fields server-side (the browser `maxlength` is a hint, not a control).
 MAX_NAME = 120
 MAX_HOST = 255
 MAX_USER = 64
 MAX_CIDR = 64
+MAX_NOTE = 2000
 
 
 class Profile(Base, UuidPk, TimestampMixin):
@@ -120,3 +123,44 @@ class Session(Base, UuidPk, TimestampMixin):
     params: Mapped[dict] = mapped_column(JSON, default=dict)
 
     profile: Mapped[Profile | None] = relationship(back_populates="sessions")
+
+
+class SavedCommand(Base, UuidPk, TimestampMixin):
+    """The literal text a builder generated, and the inputs it came from.
+
+    The text is stored, never re-derived: the generator may change, and the record must still show what
+    was pasted. ``client`` and ``engagement`` are the operator's own labels, not core references, so they
+    grant nothing. Never add a status, a start or a stop here.
+    """
+
+    __tablename__ = "sshim_saved_commands"
+
+    # The creator, and the tenancy key (the same rule as a profile). NULL only standalone.
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    transport: Mapped[str] = mapped_column(String(16))  # "reverse" | "direct"
+    client: Mapped[str] = mapped_column(String(MAX_NAME), default="")
+    engagement: Mapped[str] = mapped_column(String(MAX_NAME), default="")
+    target_host: Mapped[str] = mapped_column(String(MAX_HOST), default="")  # copy of inputs.anchor_host
+    commands: Mapped[list] = mapped_column(JSON)  # [{"label": str, "text": str}], text verbatim
+    inputs: Mapped[dict] = mapped_column(JSON)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+    revisions: Mapped[list[CommandRevision]] = relationship(
+        cascade="all, delete-orphan", order_by="CommandRevision.id.desc()", lazy="selectin"
+    )
+
+
+class CommandRevision(Base, UuidPk):
+    """What a saved command said before an edit, and who replaced it when."""
+
+    __tablename__ = "sshim_command_revisions"
+
+    command_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("sshim_saved_commands.id", ondelete="CASCADE"), index=True
+    )
+    commands: Mapped[list] = mapped_column(JSON)
+    inputs: Mapped[dict] = mapped_column(JSON)
+    note: Mapped[str] = mapped_column(Text, default="")
+    replaced_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    replaced_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

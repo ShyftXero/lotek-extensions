@@ -24,7 +24,7 @@
       {% for p in profiles %}
       <tr>
         <td>{{ p.name }}</td>
-        <td>{{ p.topology }}</td>
+        <td>{{ sshim_topology_labels.get(p.topology, p.topology) }}</td>
         <td>{{ (p.rendezvous_host or '—') }}{% if p.rendezvous_host %}{% if p.rendezvous_port %}:{{ p.rendezvous_port }}{% else %} · no fixed port{% endif %}{% endif %}</td>
         <td>{{ (p.anchor_host or '—') }}{% if p.anchor_host %}:{{ p.anchor_port }}{% endif %}</td>
         <td>
@@ -47,7 +47,7 @@
     <div class="row">
       <label>Name <input type="text" name="name" required placeholder="acme-dmz"></label>
       <label>Topology
-        <select name="topology">{% for t in sshim_topologies %}<option value="{{ t }}">{{ t }}</option>{% endfor %}</select>
+        <select name="topology">{% for t in sshim_topologies %}<option value="{{ t }}">{{ sshim_topology_labels[t] }}</option>{% endfor %}</select>
       </label>
     </div>
     <div class="row">

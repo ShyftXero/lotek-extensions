@@ -18,6 +18,9 @@
   .sshim a:hover{color:var(--lime)}
   .sshim h1{font-size:44px;font-weight:400;letter-spacing:-.5px;margin:0 0 4px}
   .sshim h2{font-size:22px;font-weight:400;margin:24px 0 8px}
+  /* Host and client names can be one long word. Let them break, or the page outgrows a phone. */
+  .sshim h1,.sshim h2,.sshim h3,.sshim p,.sshim .err{overflow-wrap:anywhere}
+  .sshim td.name{overflow-wrap:anywhere;min-width:9em}
   .sshim .sub{color:var(--dim);font-size:14px;margin:0 0 20px}
   .sshim .mono{font-family:var(--mono)}
   .sshim .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
@@ -78,17 +81,37 @@
   .sshim .risk ul{margin:4px 0 6px;padding-left:20px}
   .sshim .risk li{margin:2px 0}
   .sshim .risk .risk-continue{color:var(--dim)}
-  /* Topology picker: three radio "cards". Choosing the topology is the first decision, so it reads
-     as a choice, not a dropdown buried under a form. */
-  .sshim .topo-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:8px 0 4px}
-  @media(max-width:860px){.sshim .topo-grid{grid-template-columns:1fr}}
-  .sshim .topo{border:1px solid var(--border-2);border-radius:6px;padding:10px 12px;cursor:pointer;
-    display:flex;flex-direction:column;gap:3px;background:var(--panel);transition:border-color .12s}
-  .sshim .topo:hover{border-color:var(--lime-dark)}
-  .sshim .topo:has(input:checked){border-color:var(--lime);box-shadow:0 0 0 1px var(--lime) inset}
-  .sshim .topo input{margin:0 0 4px}
-  .sshim .topo b{font-family:var(--mono);font-size:14px;color:var(--text)}
-  .sshim .topo span{font-size:12px;color:var(--dim);line-height:1.35}
+  /* The three modes read as one choice. The current one is the page you are on. */
+  .sshim .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:8px 0 20px}
+  .sshim .modes a{border:1px solid var(--border-2);border-radius:6px;padding:10px 12px;background:var(--panel);
+    display:flex;flex-direction:column;gap:3px}
+  .sshim .modes a:hover{border-color:var(--lime-dark)}
+  .sshim .modes a[aria-current]{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime) inset}
+  .sshim .modes b{font-family:var(--mono);font-size:14px;color:var(--text)}
+  .sshim .modes span{font-size:12px;color:var(--dim);line-height:1.35}
+  @media(max-width:860px){.sshim .modes{grid-template-columns:1fr;gap:6px}}
+  .sshim .toggle{display:flex;gap:8px;align-items:center;margin:16px 0 4px;cursor:pointer}
+  .sshim .toggle input{accent-color:var(--lime)}
+  .sshim .toggle b{font-family:var(--mono);color:var(--text)}
+  /* Builder fields: equal columns with the label on top, one column on a phone. */
+  .sshim .fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px 16px;margin:8px 0 16px}
+  .sshim .field{display:flex;flex-direction:column;gap:4px}
+  .sshim .field input,.sshim .field textarea{width:100%;box-sizing:border-box}
+  .sshim .field.wide{grid-column:1/-1}
+  .sshim .field textarea{font:13px var(--mono);background:#000;color:var(--text);
+    border:1px solid var(--border-2);border-radius:4px;padding:6px 8px}
+  .sshim .field em{color:var(--lime-soft);font-style:normal}
+  .sshim .field [aria-invalid=true]{border-color:#b45454}
+  .sshim .field-error{color:#ffb4b4;font-size:12px}
+  .sshim .field-actions{align-items:end;margin:0}
+  .sshim .command{margin-bottom:12px}
+  .sshim .command .sub{margin:0}
+  .sshim .command-head{justify-content:space-between}
+  .sshim .btn:disabled{opacity:.45;cursor:not-allowed}
+  .sshim .inputs{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:8px 0 16px;font:13px var(--mono)}
+  .sshim .inputs dt{color:var(--dim)}
+  .sshim .inputs dd{margin:0;word-break:break-word}
+  .sshim .saved-note{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0}
   .sshim .err{color:#ffb4b4;font-size:13px;border-left:2px solid #b45454;padding:6px 10px;margin:10px 0;background:rgba(180,84,84,.08)}
   .sshim .secret{font-family:var(--mono);background:#000;border:1px solid var(--lime-dark);border-radius:4px;padding:10px;color:var(--lime-soft);word-break:break-all}
   .sshim .ttlbar{height:4px;background:var(--border);border-radius:2px;overflow:hidden;margin:4px 0 16px}
