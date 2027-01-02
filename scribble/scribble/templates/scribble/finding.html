@@ -7,6 +7,8 @@
   </a>
 </p>
 
+{% with back = "finding" %}{% include "scribble/_severity_proposals.html" %}{% endwith %}
+
 <div class="card">
   <h2>{{ finding.title }}</h2>
   <p class="muted">
@@ -221,13 +223,81 @@
   <div id="scribble-finding-preview-output" class="scribble-finding-preview muted" hidden></div>
 </div>
 
+{% if finding.cve_detail or kev_unchecked %}
+<div class="card" id="scribble-cve-detail">
+  <h3>CVE details</h3>
+  {% if finding.cve_detail %}
+  {% for cve, rec in finding.cve_detail.cves.items() %}
+  <p>{{ cve }}: from {{ rec.source }}, retrieved {{ (rec.retrieved_at or "")[:10] }}.
+    {% if rec.cvss_score %}CVSS {{ rec.cvss_score }}.{% endif %}</p>
+  {% else %}
+  <p>No details found on {{ finding.cve_detail.as_of }}.</p>
+  {% endfor %}
+  {% if failed_sources %}
+  <p class="scribble-lookup-failed">The lookup on {{ finding.cve_detail.as_of }} was not complete:
+    {% for name, status in failed_sources.items() %}{{ name }} is {{ status | replace('_', ' ') | replace('-', ' ') }}{% if not loop.last %}, {% endif %}{% endfor %}.
+    Missing details do not mean that the CVE is harmless.</p>
+  {% endif %}
+  {% endif %}
+  {% if kev_unchecked %}
+  <p class="scribble-lookup-failed">Not checked against CISA KEV: {{ kev_unchecked | join(', ') }}.
+    That does not mean that nobody exploits it. The next scan that finds it here asks again.</p>
+  {% endif %}
+</div>
+{% endif %}
+
 {% for block_name in blocks %}
 <div class="card{% if not scribble_can_write %} scribble-block-readonly{% endif %}">
   <h3>{{ block_name | capitalize }}</h3>
   {% set block = block_name %}
-  {% include "scribble/_editor.html" %}
+  <div class="{% if block in suggestions %}scribble-with-suggestion{% endif %}">
+    <div>{% include "scribble/_editor.html" %}</div>
+    {% if block in suggestions %}
+    <div class="scribble-suggestion">
+      <label for="scribble-suggestion-{{ block }}">Suggested {{ block }}, from the CVE details</label>
+      <textarea id="scribble-suggestion-{{ block }}" rows="10" readonly>{{ suggestions[block] }}</textarea>
+      <button type="button" class="btn btn-small" data-copy="scribble-suggestion-{{ block }}">Copy</button>
+      <span class="muted" role="status"></span>
+    </div>
+    {% endif %}
+  </div>
 </div>
 {% endfor %}
+
+{% if scribble_can_write %}
+<div class="card">
+  <h3>Vuln library</h3>
+  <p class="muted">Keep this description, remediation and references for other reports. The library is shared
+    by all clients, so take out names and hosts first. A new template also takes the category and rating. The
+    title, details, reproduction steps and pictures stay here.
+    {% if choose_cves %}The scan results behind this finding do not all have the same CVE. Tick those this text is about:
+    new scan findings with them will use it. With none ticked, nothing will match it by itself.
+    {% elif library_cves %}New scan findings with {{ library_cves | join(', ') }} will use it.
+    {% else %}This finding has no CVE, so nothing will match it by itself.{% endif %}</p>
+  <form method="post" class="scribble-library-save"
+        action="{{ url_for('scribble.save_finding_to_library', finding_id=finding.id) }}"
+        onsubmit="return confirm('The library is shared by all clients. Are the template name and this text free of client names and hosts?');">
+    <label>Template name
+      <input type="text" name="name" maxlength="512" required value="{{ '' if choose_cves else library_cves | first | default('') }}" />
+    </label>
+    {% if choose_cves %}
+    <fieldset>
+      <legend>CVEs this text is about</legend>
+      {% for cve in library_cves %}
+      <label><input type="checkbox" name="cve_ids" value="{{ cve }}" /> {{ cve }}</label>
+      {% endfor %}
+    </fieldset>
+    {% endif %}
+    <button type="submit" class="btn" name="mode" value="new">Save to library</button>
+    {% if finding.template %}
+    <button type="submit" class="btn" name="mode" value="update" formnovalidate>Update &ldquo;{{ finding.template.name }}&rdquo;</button>
+    {% if finding.template.machine_authored %}
+    <span class="muted">An agent wrote that template, so it is not matched by itself. Save a new one for that.</span>
+    {% endif %}
+    {% endif %}
+  </form>
+</div>
+{% endif %}
 
 <div class="card">
   {% include "scribble/_gallery.html" %}
@@ -294,6 +364,27 @@
   .scribble-host-badge.inc { background: var(--accent-wash, #e7f3ed); color: var(--accent-ink, #0a5b3d); }
   .scribble-host-badge.sup { background: var(--line, #e3e8ed); color: var(--muted, #6b7a89); }
   .scribble-host-actions { display: flex; gap: 6px; }
+  .scribble-lookup-failed { color: var(--danger, #ff6b6b); }
+  .scribble-with-suggestion { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+  @media (max-width: 900px) { .scribble-with-suggestion { grid-template-columns: minmax(0, 1fr); } }
+  .scribble-suggestion label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  .scribble-suggestion textarea {
+    display: block; width: 100%; box-sizing: border-box; margin-bottom: 8px; resize: vertical;
+    background: var(--field-bg); color: var(--ink); border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 8px 10px; font: inherit; line-height: 1.5;
+  }
+  .scribble-library-save { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin: 0; }
+  .scribble-library-save label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+  .scribble-library-save input {
+    background: var(--field-bg); color: var(--ink); border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 6px 10px; font: inherit; max-width: 100%;
+  }
+  .scribble-library-save fieldset {
+    display: flex; flex-wrap: wrap; gap: 4px 14px; flex-basis: 100%; min-width: 0; margin: 0; padding: 0; border: 0;
+  }
+  .scribble-library-save legend { padding: 0 0 4px; font-size: 13px; color: var(--muted); }
+  .scribble-library-save fieldset label { flex-direction: row; align-items: center; color: var(--ink); }
+  .scribble-library-save .btn { max-width: 100%; white-space: normal; text-align: left; }
   .scribble-host-actions form { margin: 0; }
   .btn-small { padding: 3px 10px; font-size: 12px; }
   .scribble-host-remove { color: var(--danger); }
@@ -305,6 +396,18 @@
 </style>
 
 <script>
+  document.querySelectorAll("[data-copy]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var box = document.getElementById(button.dataset.copy);
+      var say = function (text) { button.nextElementSibling.textContent = text; };
+      box.select();
+      // No clipboard API outside https: the text is selected, so the reader can copy it.
+      if (!navigator.clipboard) { say("Selected. Press Ctrl+C to copy."); return; }
+      navigator.clipboard.writeText(box.value).then(
+        function () { say("Copied."); },
+        function () { say("Selected. Press Ctrl+C to copy."); });
+    });
+  });
   (function () {
     var btn = document.getElementById("scribble-finding-preview-btn");
     if (!btn) return;
