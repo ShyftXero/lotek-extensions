@@ -67,7 +67,9 @@ class Profile(Base, UuidPk, TimestampMixin):
     name: Mapped[str] = mapped_column(String(MAX_NAME))
     topology: Mapped[str] = mapped_column(String(40), default="relay_reverse_socks")
     rendezvous_host: Mapped[str | None] = mapped_column(String(MAX_HOST), nullable=True)
-    rendezvous_port: Mapped[int] = mapped_column(Integer, default=22)
+    # 0 = no port pinned (`plan.Profile.rendezvous_port` is None). Not NULL: existing installs have a
+    # NOT NULL column and `db.create_all` only ever adds columns.
+    rendezvous_port: Mapped[int] = mapped_column(Integer, default=0)
     # "" = generate a fresh per-pivot identity at mint (a non-empty value is an operator's explicit pin).
     rendezvous_user: Mapped[str] = mapped_column(String(MAX_USER), default="")
     anchor_host: Mapped[str | None] = mapped_column(String(MAX_HOST), nullable=True)
