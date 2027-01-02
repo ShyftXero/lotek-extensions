@@ -23,6 +23,8 @@ dev = [
     "pytest>=8.0.0",
     # tests/test_confirm_page_dom.py drives the button page in Chromium. It skips without a browser.
     "playwright>=1.40.0",
+    # The same tests put the host's CSRF rule in front of the app.
+    "flask-wtf>=1.2.0",
     "ruff>=0.6.0",
     "pyrefly>=0.16.0",
 ]

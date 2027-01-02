@@ -7,9 +7,14 @@ no binary on disk, runs on a borrowed box. When both sides hang up, it's gone. *
 ## How to use it
 
 1. **Pick a rendezvous.** Phase 1: a 3rd-party box *you* control — a VPS or a tailnet node. **sshim
-   ships no rendezvous default**: the mint page opens with a blank host field and no fixed port, and
-   minting without one fails with "configure a rendezvous host". (An admin can pre-fill a default via
-   the `default_relay_host` setting; it is blank out of the box.)
+   ships no rendezvous default**: minting without a host fails with "Rendezvous host is required". (An
+   admin can pre-fill a default via the `default_relay_host` setting; it is blank out of the box.)
+   The **Port** is blank too. A fixed port is a choice you type:
+   - lotek starts a relay container: the container always gets a random high port. A typed
+     port does not change it, and the form says so.
+   - No container: both legs dial your own SSH server. sshim cannot choose its port, so a blank one is
+     refused with "Rendezvous port is required". The form, saved profiles and the machine API
+     (`rendezvous_port`) all follow this rule. None of them falls back to 22.
 2. **Mint a pivot** (`/sshim/mint`). Choose a topology, confirm the rendezvous, set a TTL (optionally a
    kill date). Every session gets its **own randomly generated SSH identity** — a fresh username and a
    fresh 18+ character password — and both are shown on the response page. Paste the password at the
@@ -42,8 +47,9 @@ SSH-only. No shell, no staged payload, no bind/reverse shell, no MSFVenom/meterp
 ## Residue
 
 `ssh` writes nothing to `known_hosts` (`UserKnownHostsFile=/dev/null`|`NUL`), accepts the host key on
-first use, and forwards loopback-only. The one residue on a borrowed box is **shell history** — the UI
-says so and offers the `powershell -EncodedCommand` renderer to keep the cleartext out of it.
+first use, and forwards loopback-only. Every pivot leaves **shell history** on a borrowed box: the UI
+says so and offers the `powershell -EncodedCommand` renderer to keep the cleartext out of it. A pivot over a
+core-hosted relay also leaves a **key file**, `~/.sshim-<port>.key`, until you delete it.
 
 ## Phase 2 (not built)
 
@@ -60,6 +66,8 @@ plainly when a configuration departs from that, on **both** the mint page and th
 - the inbound (rendezvous, or anchor for direct mode) port is a fixed, well-known service port — 22, 443
   and friends — on a public host; and/or
 - the credentials are static: a reusable password, a saved profile carrying one, or a non-ephemeral key.
+
+A blank rendezvous port never raises it; a typed 22 or 443 does.
 
 It is silent for the secure default (random port, one-use 18-character ephemeral password) and it never
 blocks the action — it names the risk and lets the operator accept it. One predicate decides it
@@ -81,8 +89,22 @@ rendezvous identity). A profile can still pin a real account — an **explicit**
 `anchor_user` wins over the generated one (`plan.rendezvous_identity` / `plan.anchor_identity` are the
 only places that decide this). Leave the user field blank on the mint form to get the generated one.
 
-No key generation: `ssh -i` needs a key file on the borrowed box, which defeats the point of a
-throwaway pivot.
+sshim generates no key: `ssh -i` needs a key file on the borrowed box, which is residue.
+
+### Core-hosted relay: a one-use private key
+
+When core hosts the relay, the relay **refuses passwords**. Core returns a user and an Ed25519 private key
+made for that one container, and sshim uses them instead of the generated user and password:
+
+- Both legs run `ssh -i ~/.sshim-<port>.key`, where `<port>` is the relay's public port. The sshuttle leg
+  passes the same key to its jump through `ProxyCommand`, because `ssh -J` cannot carry one.
+- Save the key at that path on **each** box before you run its leg. The detail page has a save command for
+  Linux (mode 0600) and one for Windows PowerShell. Neither puts the key on a command line.
+- The machine API returns it as `plan.ssh_private_key`, and the path as `plan.key_file`. `ssh_password` is
+  `null` for such a pivot.
+- `sshim_sessions.ssh_private_key` holds it sealed, by the rules below. The key stops working when core
+  removes the container (kill or TTL).
+- If core returns no private key, the mint fails. sshim never falls back to a password there.
 
 ### Where the password lives (it changed)
 
@@ -104,8 +126,7 @@ borrowed-box re-fetch case needs it back, so `sshim_sessions.ssh_password` holds
 A generated `ssh_user`/`ssh_password` only works if something **provisions that account** on the
 rendezvous host. **sshim does not create accounts.**
 
-- An **sshim-managed relay container** provisions it from the `USER_NAME` / `USER_PASSWORD` env vars —
-  the `lotek-pivot-sshd` image already supports this.
+- A **core-hosted relay container** does not use it: core provisions its own user, with a key (see above).
 - An **externally-owned rendezvous** (a VPS, the lotek host's own sshd) gets nothing from sshim: it
   cannot mint an account there. The operator must **pin a real user** in the profile (or accept that the
   pasted credential must already exist on that box).

@@ -32,7 +32,8 @@ from registrar.deps import (
     provision_defaults,
     resolve_staged_engagement,
 )
-from registrar.models import AuditRecord, StagedAction
+from registrar.enums import ServerKind
+from registrar.models import AuditRecord, Domain, Server, StagedAction
 from registrar.service import (
     FIREWALL_GRACE,
     ApprovalDenied,
@@ -40,12 +41,17 @@ from registrar.service import (
     _scope_included,
     approve,
     build_engagement_firewall,
+    covered_by_firewall_of,
     execute_self_serve,
     firewall_overdue_ids,
+    infra_visible,
+    link_engagement,
     provider_catalog,
     reject,
     stage,
+    unlink_engagement,
     visible_domains,
+    visible_links,
     visible_servers,
     visible_staged,
 )
@@ -78,26 +84,29 @@ def _client_ip() -> str:
     return xff or (request.remote_addr or "")
 
 
-def _visible_engagement_choices() -> list[dict]:
-    """Operable engagements for the by-NAME picker: ``[{"id": <uuid str>, "label": "<client> — <eng>"}]``.
-
-    Built from the host ``engagement_summaries`` hook (id + engagement name + client name), filtered to the
-    ones the initiator can actually operate on — ``resolve_staged_engagement`` requires operator capability,
-    so an un-operable choice would only 403 at submit. Engagement name is unique only per client, so the
-    globally-unique client name is the label's disambiguator. ``None`` (standalone / no host) -> empty list,
-    and the template falls back to a free id field."""
-    summaries = host_visible_engagements()
-    if not summaries:
-        return []
-    choices = []
-    for e in summaries:
+def _engagement_labels() -> dict[uuid.UUID, str]:
+    """``{id: "<client> — <eng>"}`` for every engagement the caller may see, from the host
+    ``engagement_summaries`` hook. Engagement name is unique only per client, so the globally-unique client
+    name is the disambiguator. Empty standalone (no host): a caller then shows the bare id."""
+    labels = {}
+    for e in host_visible_engagements() or []:
         eid = e.get("id")
-        if eid is None or not host_can_operate_on(eid):
+        if eid is None:
             continue
         client = (e.get("client_name") or "").strip()
         name = (e.get("name") or "").strip()
-        label = f"{client} — {name}" if client else (name or str(eid))
-        choices.append({"id": str(eid), "label": label})
+        labels[eid] = f"{client} — {name}" if client else (name or str(eid))
+    return labels
+
+
+def _visible_engagement_choices() -> list[dict]:
+    """Operable engagements for the by-NAME picker: ``[{"id": <uuid str>, "label": ...}]``.
+
+    Filtered to the ones the initiator can actually operate on: ``resolve_staged_engagement`` requires
+    operator capability, so an un-operable choice would only 403 at submit. Standalone -> empty list, and
+    the template falls back to a free id field."""
+    choices = [{"id": str(eid), "label": label} for eid, label in _engagement_labels().items()
+               if host_can_operate_on(eid)]
     choices.sort(key=lambda c: c["label"].lower())
     return choices
 
@@ -227,17 +236,21 @@ def dashboard():
     cfg = get_config()
     is_admin = current_actor_is_admin()
     visible = host_visible_engagement_ids()
+    labels = _engagement_labels()
     with cfg.session_factory() as db:
         server_rows = visible_servers(db, visible_engagement_ids=visible, is_admin=is_admin)
         overdue = firewall_overdue_ids(db, server_rows)
         servers = [
             {"id": str(s.id), "kind": s.kind.value, "state": s.state.value, "name": s.name,
              "provider": s.provider, "provider_ref": s.provider_ref, "ip": s.ip or "-",
-             "role": s.role or "-", "firewall_overdue": s.id in overdue}
+             "role": s.role or "-", "firewall_overdue": s.id in overdue,
+             "engagements": [labels.get(e, str(e)) for e in visible_links(s, visible)],
+             "linkable": s.kind is not ServerKind.static}
             for s in server_rows
         ]
         domains = [
-            {"name": d.name, "provider": d.provider, "registered": d.registered}
+            {"id": str(d.id), "name": d.name, "provider": d.provider, "registered": d.registered,
+             "engagements": [labels.get(e, str(e)) for e in visible_links(d, visible)]}
             for d in visible_domains(db, visible_engagement_ids=visible, is_admin=is_admin)
         ]
         # Pending staged (confirm-tier) actions the actor may see — the human half of the approve
@@ -440,3 +453,59 @@ def reject_staged_ui(staged_id):
             return redirect(url_for("registrar.dashboard", notice="Staged action rejected."))
         except (ApprovalDenied, ConfirmationRequired) as e:
             return redirect(url_for("registrar.dashboard", error=str(e)))
+
+
+_INFRA_MODELS: dict[str, type[Server] | type[Domain]] = {"servers": Server, "domains": Domain}
+
+
+def _load_visible_infra_or_404(db, kind, item_id, *, lock=False):
+    """Fetch a server or a domain the current actor is allowed to see, or 404. ``lock`` holds the row, so
+    two changes to the links of one item run one after the other."""
+    item = db.get(_INFRA_MODELS[kind], item_id, with_for_update=lock)
+    if item is None or not infra_visible(
+        item, visible_engagement_ids=host_visible_engagement_ids(), is_admin=current_actor_is_admin(),
+    ):
+        abort(404)
+    return item
+
+
+@bp.get("/<any(servers, domains):kind>/<uuid:item_id>/engagements")
+def infra_engagements(kind, item_id):
+    """The page that links one server or domain to engagements."""
+    if not host_can_write():
+        abort(403)
+    labels = _engagement_labels()
+    with get_config().session_factory() as db:
+        item = _load_visible_infra_or_404(db, kind, item_id)
+        linked = [{"id": str(e), "label": labels.get(e, str(e)), "removable": host_can_operate_on(e),
+                   "firewall": isinstance(item, Server) and covered_by_firewall_of(item, e)}
+                  for e in visible_links(item, host_visible_engagement_ids())]
+        name = item.name
+    taken = {e["id"] for e in linked}
+    choices = _visible_engagement_choices()
+    return render_template("registrar/engagements.html", kind=kind, item_id=item_id, name=name,
+                           linked=linked, pickable=bool(choices),
+                           choices=[c for c in choices if c["id"] not in taken])
+
+
+@bp.post("/<any(servers, domains):kind>/<uuid:item_id>/engagements/<any(link, unlink):change>")
+def change_infra_engagements(kind, item_id, change):
+    """Link or unlink one engagement (no-JS form). The service holds the rules and writes the audit."""
+    if not host_can_write():
+        abort(403)
+    with get_config().session_factory() as db:
+        item = _load_visible_infra_or_404(db, kind, item_id, lock=True)
+        try:
+            engagement_id = resolve_staged_engagement(request.form.get("engagement_id", "").strip())
+            if engagement_id is None:
+                raise ValueError("choose an engagement")
+            if change == "link":
+                link_engagement(db, item, engagement_id, can_operate_on=host_can_operate_on,
+                                is_admin=current_actor_is_admin(), actor=current_actor_username(),
+                                host_audit=host_audit())
+            else:
+                unlink_engagement(db, item, engagement_id, can_operate_on=host_can_operate_on,
+                                  actor=current_actor_username(), host_audit=host_audit())
+        except (PermissionError, ValueError) as e:
+            return redirect(url_for("registrar.dashboard", error=f"{item.name}: {e}"))
+        return redirect(url_for("registrar.dashboard", notice=f"Engagements of {item.name} updated."))

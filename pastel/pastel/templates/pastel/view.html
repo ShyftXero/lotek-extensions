@@ -7,7 +7,7 @@
 {# A link to content that counts as a read. A read-limited paste answers only a POST, so it gets a button. #}
 {% macro read_link(href, label, class='') %}
 {%- if paste.max_reads -%}
-<form class="px-inline" method="post" action="{{ href }}">{{ csrf() }}<button type="submit" class="px-linkbtn {{ class }}" title="Uses one read">{{ label }}</button></form>
+<form class="px-inline" data-px-read method="post" action="{{ href }}">{{ csrf() }}<button type="submit" class="px-linkbtn {{ class }}" title="Uses one read">{{ label }}</button></form>
 {%- else -%}
 <a href="{{ href }}"{% if class %} class="{{ class }}"{% endif %}>{{ label }}</a>
 {%- endif -%}
@@ -205,6 +205,7 @@
 {% endblock %}
 
 {% block body_extra %}
+{% if paste.max_reads %}{% include "pastel/_read_forms.html" %}{% endif %}
 <script>
   // #382: upgrade the edit textarea to CodeMirror (line numbers + markdown highlighting).
   // fromTextArea auto-syncs edited content back into the textarea on submit, so the plain-textarea

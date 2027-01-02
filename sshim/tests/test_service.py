@@ -83,7 +83,7 @@ def test_plan_regenerates_the_stored_password_for_the_owner(db, owner, key_path)
     # the row stores CIPHERTEXT: neither the profile snapshot nor the column carries the cleartext
     assert secret not in str(row.params)
     assert row.ssh_password and secret not in row.ssh_password
-    assert service.reveal_password(row, secret_key_path=key_path) == secret
+    assert service.reveal_secret(row, secret_key_path=key_path) == secret
     regenerated = plan_for(row, secret_key_path=key_path)
     assert regenerated.session.ssh_password == secret
     # …and the password still never reaches a command
@@ -96,8 +96,8 @@ def test_an_unreadable_key_fails_closed_instead_of_showing_garbage(db, owner, ke
     """No key / wrong key => `None` (the surface offers a re-mint). It must never print a wrong secret."""
     row, secret = _mint(db, owner, key_path)
     foreign = secretbox.key_path(tmp_path / "someone-elses-instance")
-    assert service.reveal_password(row, secret_key_path=foreign) is None
-    assert service.reveal_password(row, secret_key_path=tmp_path / "missing-dir" / "nope.key") is None
+    assert service.reveal_secret(row, secret_key_path=foreign) is None
+    assert service.reveal_secret(row, secret_key_path=tmp_path / "missing-dir" / "nope.key") is None
     payload = service.plan_to_dict(plan_for(row, secret_key_path=foreign))
     assert payload["secret_available"] is False
     assert payload["ssh_password"] is None
@@ -160,6 +160,21 @@ def test_kill_others_session_denied(db, owner, other, key_path):
 def test_bad_topology_is_invalid():
     with pytest.raises(Invalid):
         profile_from_fields(name="t", topology="nope", rendezvous_host="x")
+
+
+def test_an_unpinned_port_survives_saving_a_profile(db, owner):
+    prof = profile_from_fields(name="t", topology="relay_reverse_socks", rendezvous_host="vps.example")
+    row = service.create_profile(db, prof, owner_id=owner, standalone=False)
+    assert row.rendezvous_port == 0
+    assert service.profile_to_dataclass(row).rendezvous_port is None
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "ssh"])
+def test_an_unusable_rendezvous_port_is_rejected(port):
+    with pytest.raises(Invalid, match="rendezvous_port"):
+        profile_from_fields(
+            name="t", topology="relay_reverse_socks", rendezvous_host="v", rendezvous_port=port,
+        )
 
 
 def test_relay_without_rendezvous_is_invalid():

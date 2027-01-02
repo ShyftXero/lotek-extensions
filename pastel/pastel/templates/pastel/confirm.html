@@ -19,7 +19,7 @@
 <div class="px-wrap">
   <h1>This paste is read-limited</h1>
   <p>It can be opened only a set number of times. Opening it now uses one read.</p>
-  <form class="px-open" method="post" action="{{ url_for('pastel.public_view', guid=guid) }}">
+  <form class="px-open" data-px-read method="post" action="{{ url_for('pastel.public_view', guid=guid) }}">
     {% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
     <button type="submit">Open paste</button>
     <button type="submit" class="px-second" formaction="{{ url_for('pastel.public_raw', guid=guid) }}">Open raw</button>
@@ -28,16 +28,5 @@
 {% endblock %}
 
 {% block body_extra %}
-<script>
-  // A double click would send two POSTs and spend two reads, so a second submit right after the first is
-  // dropped. The block ends by itself (a stopped request gets no answer) and when Back restores this page.
-  (function () {
-    var form = document.querySelector('.px-open'), sentAt = null;
-    form.addEventListener('submit', function (e) {
-      if (sentAt !== null && e.timeStamp - sentAt < 2000) e.preventDefault();
-      else sentAt = e.timeStamp;
-    });
-    window.addEventListener('pageshow', function () { sentAt = null; });
-  })();
-</script>
+{% include "pastel/_read_forms.html" %}
 {% endblock %}

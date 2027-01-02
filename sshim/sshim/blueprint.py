@@ -4,9 +4,10 @@ Every route resolves authorization + liveness through ``sshim.service`` / ``sshi
 functions the PAT machine API uses, so the rules cannot drift between the two surfaces. A session/profile
 the caller may not see is **404, never 403** (INV-TENANCY-01, no existence oracle).
 
-The pivot's SSH identity (user + password) is shown on the mint RESPONSE page, and again on the session
-DETAIL page for its owner/admin — the password is stored sealed (``sshim.secretbox``) precisely so the
-borrowed-box re-fetch works. Neither page puts it in a cookie, and a killed session refuses it.
+The pivot's SSH identity (user + password, or a relay's private key) is shown on the mint RESPONSE
+page, and again on the session DETAIL page for its owner/admin: the secret is stored sealed
+(``sshim.secretbox``) precisely so the borrowed-box re-fetch works. Neither page puts it in a cookie,
+and a killed session refuses it.
 
 There is no core reaper in Phase 1, so :func:`_sweep_hook` runs a throttled ``before_request`` sweep
 (``service.SWEEP_INTERVAL_SECONDS``) that notices sshim's own expiries on any page load.
@@ -70,16 +71,15 @@ _log = logging.getLogger(__name__)
 
 bp = Blueprint("sshim", __name__, template_folder="templates")
 
-# Mint-page defaults (topology A, Windows target ssh.exe, Linux operator ssh, 22, 30min TTL). There is
-# NO rendezvous default: the host comes from the admin setting via `default_relay_host()`, which ships
-# empty, so the page opens with a blank field the operator must fill with their own box.
+# Mint-page defaults (topology A, Windows target ssh.exe, Linux operator ssh, 30min TTL). There is
+# NO rendezvous default, host or port. The host comes from the admin setting via `default_relay_host()`,
+# which ships empty, so the page opens with a blank field the operator must fill with their own box.
 DEFAULT_TTL_MINUTES = 30
 DEFAULT_ANCHOR_RENDERER = "ssh_exe"   # TARGET/anchor leg = Windows
 DEFAULT_OPERATOR_RENDERER = "posix"   # OPERATOR/operator leg = Linux
-#: sshd's own port — what the rendezvous/anchor form fields fall back to when the operator leaves them
-#: blank. Not a rendezvous *default*: it is the standard sshd port, and :func:`plan.deviation_risks`
-#: flags it as a pinned well-known port when it lands on a public host.
-DEFAULT_SSH_PORT = 22
+#: What the ANCHOR port field falls back to: the foothold's own sshd. The rendezvous port has no such
+#: default. Blank stays blank, and only a typed port is a pin.
+DEFAULT_ANCHOR_PORT = 22
 
 
 @bp.context_processor
@@ -123,8 +123,8 @@ def _require_write() -> None:
         abort(403)
 
 
-def _split_host_port(value: str) -> tuple[str, int]:
-    """`host:port` -> (host, port); bare host -> (host, 22); blank -> ("", 22).
+def _split_host_port(value: str) -> tuple[str, int | None]:
+    """`host:port` -> (host, port); bare host -> (host, None); blank -> ("", None).
 
     Best-effort for the admin `default_relay_host` setting, which ships blank."""
     if value and value.count(":") == 1:
@@ -132,8 +132,8 @@ def _split_host_port(value: str) -> tuple[str, int]:
         try:
             return host, int(port)
         except ValueError:
-            return value, DEFAULT_SSH_PORT
-    return value, DEFAULT_SSH_PORT
+            return value, None
+    return value, None
 
 
 def _actor_kw() -> dict:
@@ -214,20 +214,24 @@ def session_state(session_id: uuid.UUID):
 #: the zero-setup rendezvous for an operator who has an account there.
 PRIMARY_PROFILE_ID = "__lotek_host__"
 PRIMARY_PROFILE_LABEL = "lotek host (this dashboard)"
-PRIMARY_RELAY_PORT = 22
 
 
-def primary_relay() -> tuple[str, int]:
+def primary_relay() -> tuple[str, int | None]:
     """``(host, port)`` of the lotek host acting as the rendezvous.
 
     The admin ``default_relay_host`` setting wins when an operator pinned one (a smaller public face, a
-    different sshd); otherwise the host the request arrived on IS the rendezvous. Port 22 is the
-    dashboard host's own sshd, and `deviation_risks` flags it as a well-known port on every surface —
-    the convenience is loud, never silent.
+    different sshd); otherwise the host the request arrived on IS the rendezvous. The port is
+    ``None`` unless that setting names one: sshim does not guess the port of an sshd it does not run.
     """
-    configured, cport = _split_host_port(default_relay_host())
+    configured, port = _split_host_port(default_relay_host())
     host = configured or (request.host or "").split(":")[0]
-    return host, (cport or PRIMARY_RELAY_PORT)
+    return host, port
+
+
+def _shown_admin_port(port: int | None) -> int | str:
+    """The admin setting's port as the mint form may show it. Blank when a relay is offered: a relay
+    container brings its own port, so showing the admin's would claim one it ignores."""
+    return "" if exclusive_container_acquire() else (port or "")
 
 
 def _mint_defaults(form=None) -> dict:
@@ -239,13 +243,14 @@ def _mint_defaults(form=None) -> dict:
     if form is None:
         host, port = _split_host_port(default_relay_host())
         return {
+            "profile_id": PRIMARY_PROFILE_ID,
             "topology": "relay_reverse_socks",
             "rendezvous_host": host,
-            "rendezvous_port": port,
+            "rendezvous_port": _shown_admin_port(port),
             "rendezvous_user": "",   # "" = generate a fresh identity per pivot
             "name": "",
             "anchor_host": "",
-            "anchor_port": DEFAULT_SSH_PORT,
+            "anchor_port": DEFAULT_ANCHOR_PORT,
             "anchor_user": "",
             "cidr": "",
             "ttl_minutes": DEFAULT_TTL_MINUTES,
@@ -254,13 +259,14 @@ def _mint_defaults(form=None) -> dict:
             "operator_renderer": DEFAULT_OPERATOR_RENDERER,
         }
     return {
+        "profile_id": (form.get("profile_id") or "").strip(),
         "topology": (form.get("topology") or "").strip() or "relay_reverse_socks",
         "rendezvous_host": (form.get("rendezvous_host") or "").strip(),
-        "rendezvous_port": _int(form.get("rendezvous_port"), DEFAULT_SSH_PORT),
+        "rendezvous_port": (form.get("rendezvous_port") or "").strip(),
         "rendezvous_user": (form.get("rendezvous_user") or "").strip(),
         "name": (form.get("name") or "").strip(),
         "anchor_host": (form.get("anchor_host") or "").strip(),
-        "anchor_port": _int(form.get("anchor_port"), DEFAULT_SSH_PORT),
+        "anchor_port": _int(form.get("anchor_port"), DEFAULT_ANCHOR_PORT),
         "anchor_user": (form.get("anchor_user") or "").strip(),
         "cidr": (form.get("cidr") or "").strip(),
         "ttl_minutes": _int(form.get("ttl_minutes"), DEFAULT_TTL_MINUTES),
@@ -277,9 +283,9 @@ def _candidate_profile(defaults: dict) -> Profile:
         name=defaults.get("name") or "",
         topology=defaults.get("topology") or "relay_reverse_socks",
         rendezvous_host=defaults.get("rendezvous_host") or None,
-        rendezvous_port=_int(defaults.get("rendezvous_port"), DEFAULT_SSH_PORT),
+        rendezvous_port=_int(defaults.get("rendezvous_port"), None),
         anchor_host=defaults.get("anchor_host") or None,
-        anchor_port=_int(defaults.get("anchor_port"), DEFAULT_SSH_PORT),
+        anchor_port=_int(defaults.get("anchor_port"), DEFAULT_ANCHOR_PORT),
     )
 
 
@@ -298,6 +304,8 @@ def _render_mint(db, error: str | None = None, *, defaults: dict | None = None):
         max_ttl=max_ttl_minutes(),
         primary_host=_primary_host,
         primary_port=_primary_port,
+        # Whether this host can start a relay container: only then does a blank port mean "random".
+        relay_offered=exclusive_container_acquire() is not None,
         primary_label=PRIMARY_PROFILE_LABEL,
         primary_id=PRIMARY_PROFILE_ID,
     )
@@ -315,6 +323,7 @@ def mint():
     """Mint a pivot and render its detail page with the identity that was just generated for it."""
     _require_write()
     form = request.form
+    shown = form    # what a rejected mint puts back on the page
     profile_id = None
     saved_id = (form.get("profile_id") or "").strip()
     with get_config().session_factory() as db:
@@ -325,7 +334,10 @@ def mint():
             # server-side so a submit works even with JS off, and so the host is whatever this
             # deployment actually answers on rather than a name shipped in the package.
             _ph, _pp = primary_relay()
-            form = {**form, "rendezvous_host": _ph, "rendezvous_port": str(_pp)}
+            # A typed port wins over the admin setting's; with neither it stays blank.
+            typed = form.get("rendezvous_port")
+            form = {**form, "rendezvous_host": _ph, "rendezvous_port": typed or str(_pp or "")}
+            shown = {**form, "rendezvous_port": typed or str(_shown_admin_port(_pp))}
         elif saved_id:
             try:
                 pid = uuid.UUID(saved_id)
@@ -340,17 +352,17 @@ def mint():
                 name=form.get("name") or form.get("rendezvous_host") or "pivot",
                 topology=form.get("topology"),
                 rendezvous_host=form.get("rendezvous_host"),
-                rendezvous_port=form.get("rendezvous_port") or DEFAULT_SSH_PORT,
+                rendezvous_port=form.get("rendezvous_port"),
                 rendezvous_user=form.get("rendezvous_user"),
                 anchor_host=form.get("anchor_host"),
-                anchor_port=form.get("anchor_port") or DEFAULT_SSH_PORT,
+                anchor_port=form.get("anchor_port") or DEFAULT_ANCHOR_PORT,
                 anchor_user=form.get("anchor_user"),
                 cidr=form.get("cidr") or "",
             )
             # Phase 2: when the host provides exclusive_container_acquire, request a core-hosted single-use
             # relay here instead of emitting a command to an operator's own box (lotek#1747; the accessor
             # is deps.exclusive_container_acquire, and Phase 1 deliberately never calls it).
-            row, _ssh_password = mint_session(
+            row, _secret = mint_session(
                 db, prof,
                 owner_id=current_actor_id(), standalone=is_standalone(),
                 ttl_minutes=_int(form.get("ttl_minutes"), DEFAULT_TTL_MINUTES),
@@ -367,7 +379,7 @@ def mint():
         except Invalid as exc:
             # Re-render the form with the operator's own values and the reason, instead of a bare 400
             # page: a blank rendezvous must read as "configure a rendezvous host", not as a stack trace.
-            return _render_mint(db, str(exc), defaults=_mint_defaults(form)), 400
+            return _render_mint(db, str(exc), defaults=_mint_defaults(shown)), 400
         except Denied as exc:
             abort(403, str(exc))
         return _render_detail(db, row), 201
@@ -377,7 +389,7 @@ def mint():
 def session_detail(session_id: uuid.UUID):
     """Re-fetch surface: regenerate BOTH legs' full plan, plus this pivot's own identity.
 
-    The password is unsealed for the owner/admin here (``service.plan_for`` -> ``reveal_password``), which
+    The secret is unsealed for the owner/admin here (``service.plan_for``), which
     is the whole reason the row stores it sealed; a killed session renders its death instead."""
     with get_config().session_factory() as db:
         row = _load_session_or_404(db, session_id)
@@ -517,10 +529,10 @@ def create_profile_route():
                 name=form.get("name"),
                 topology=form.get("topology"),
                 rendezvous_host=form.get("rendezvous_host"),
-                rendezvous_port=form.get("rendezvous_port") or DEFAULT_SSH_PORT,
+                rendezvous_port=form.get("rendezvous_port"),
                 rendezvous_user=form.get("rendezvous_user"),
                 anchor_host=form.get("anchor_host"),
-                anchor_port=form.get("anchor_port") or DEFAULT_SSH_PORT,
+                anchor_port=form.get("anchor_port") or DEFAULT_ANCHOR_PORT,
                 anchor_user=form.get("anchor_user"),
                 cidr=form.get("cidr") or "",
             )
@@ -546,7 +558,7 @@ def delete_profile_route(profile_id: uuid.UUID):
     return redirect(url_for("sshim.profiles"))
 
 
-def _int(value, default: int) -> int:
+def _int[T: (int, None)](value, default: T) -> int | T:
     try:
         return int(value)
     except (TypeError, ValueError):

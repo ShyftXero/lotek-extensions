@@ -70,6 +70,14 @@ def test_the_settings_keys_are_what_deps_reads():
     assert keys == {"default_relay_host", "max_ttl_minutes"}
 
 
+def test_the_relay_image_is_not_the_password_build():
+    """533144219762 accepts password logins. A tag must stay, because core runs the name as it stands."""
+    (relay,) = DATA["service_containers"]
+    name, _, tag = relay["image"].partition(":")
+    assert name == "lotek-pivot-sshd"
+    assert tag and tag != "533144219762"
+
+
 def test_the_rendezvous_default_is_blank_everywhere():
     """No rendezvous default ships. A fixed host on a well-known inbound port is the exposure this tool
     exists to warn about, and Phase 1's rendezvous is the operator's OWN box — so the shipped default is
@@ -82,6 +90,20 @@ def test_the_rendezvous_default_is_blank_everywhere():
     # No port literal survives as a pre-filled rendezvous default either (the mint page opens blank).
     assert not re.search(r"\d{2,5}", setting["default"])
     assert "shyft.us" not in setting["default"]
+
+
+def test_no_rendezvous_port_default_is_22():
+    """A default of 22 in any layer would pin a port the operator never chose."""
+    import inspect
+
+    from sshim import blueprint, models, plan, service
+
+    assert plan.Profile(name="t", topology="relay_reverse_socks").rendezvous_port is None
+    fields = inspect.signature(service.profile_from_fields).parameters
+    assert fields["rendezvous_port"].default is None
+    assert models.Profile.__table__.c.rendezvous_port.default.arg == 0  # 0 = not pinned
+    assert blueprint._split_host_port("relay.example") == ("relay.example", None)
+    assert blueprint._split_host_port("") == ("", None)
 
 
 def test_the_core_ref_columns_are_uuid_typed():

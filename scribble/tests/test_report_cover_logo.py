@@ -112,10 +112,15 @@ def test_upload_adds_to_library_and_uses_it(client, session_factory):
         assert db.get(fm.ReportBoard, eng_id).cover_logo_id == logos[0].id  # upload-and-use
 
 
-def test_upload_rejects_non_image(client):
-    resp = client.post(f"{UI}/report/logos", data={"file": (io.BytesIO(b"not an image"), "x.txt")},
-                       content_type="multipart/form-data")
+def test_upload_rejects_non_image(client, session_factory):
+    # A valid report, so only the file type can be the reason for the 400.
+    eng_id = _eng(session_factory)
+    resp = client.post(f"{UI}/report/logos", data={
+        "engagement_id": str(eng_id), "file": (io.BytesIO(b"not an image"), "x.txt"),
+    }, content_type="multipart/form-data")
     assert resp.status_code == 400
+    with session_factory() as db:
+        assert db.query(fm.ScribbleReportLogo).count() == 0
 
 
 def test_serve_library_logo_raw_is_inline_nosniff(client, session_factory):

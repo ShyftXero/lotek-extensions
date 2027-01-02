@@ -34,7 +34,7 @@ host provides PAT authentication.
 
 ## UI surface
 
-Registrar declares a single nav entry (`⌘ Registrar`) pointing at one page:
+Registrar declares a single nav entry (`⌘ Registrar`) pointing at the dashboard:
 
 **`/registrar/` — Infrastructure dashboard.** Four tables — three read-only, plus the staged-action
 approval queue:
@@ -46,10 +46,13 @@ approval queue:
   Reject are scoped by the read rule below and are audited (`executed` / `rejected`). Rows are
   admin-only when unbound to an engagement, engagement-scoped otherwise.
 - **Servers** — name, kind (`static`/`transient`), state (`planned`/`active`/`missing`/`destroyed`),
-  provider, IP, role. Scoped by the read rule below. A server with no provider firewall after 30 minutes
-  shows **no firewall** and its provider ref (see *Servers without a firewall*).
-- **Domains** — name, provider, registered (yes/no).
+  provider, IP, role, engagements. Scoped by the read rule below. A server with no provider firewall after
+  30 minutes shows **no firewall** and its provider ref (see *Servers without a firewall*).
+- **Domains** — name, provider, registered (yes/no), engagements.
 - **Recent actions** — the last 10 audit rows (time, verb, tier, result).
+
+The **Manage** link in a server or domain row opens the page that links it to more engagements or
+takes one off. See [Several engagements](#several-engagements).
 
 There is still no create/destroy *button* — an outward change is STAGED through the API's tiered
 `action` flow (below) and only ever executed by a second human clicking **Approve** here. A `can_write`
@@ -63,15 +66,17 @@ a human approves.
 ## Data model
 
 All tables are `registrar_`-prefixed and live in the shared host database. Every surrogate PK is a
-**UUIDv7** (application-generated, monotonic — `ORDER BY id` sorts by creation). `engagement_id` /
-`checked_out_to` are **UUID soft references** to a core lotek `Engagement`: **no cross-schema FK**
+**UUIDv7** (application-generated, monotonic — `ORDER BY id` sorts by creation). `engagement_id`
+is a **UUID soft reference** to a core lotek `Engagement`: **no cross-schema FK**
 (Registrar can run standalone), just the UUID recorded on the row. Registrar stores **no authorization
 data and no `client_id`** — tenancy is the host's, resolved per request through the host seam.
 
 | Table | Holds | Key columns / relationships |
 |---|---|---|
-| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `firewall_tag` (the `eng-<id>` tag the node was created with), `engagement_id` (soft ref; transient hosts are engagement-bound, static float to null), `destroyed_at` |
-| `registrar_domains` | Domain inventory | `name` (unique), `provider`, `registered`, `checked_out_to` (engagement soft ref; null = available) |
+| `registrar_servers` | Tracked hosts | `kind` (static/transient), `state`, `name`, `provider`, `provider_ref`, `ip`, `role`, `firewall_tag` (the `eng-<id>` tag the node was created with), `destroyed_at` |
+| `registrar_server_engagements` | The engagements a server is used for, one row each | `server_id` → `registrar_servers` (FK, `ON DELETE CASCADE`), `engagement_id` (soft ref), unique together |
+| `registrar_domains` | Domain inventory | `name` (unique), `provider`, `registered` |
+| `registrar_domain_engagements` | The engagements a domain is checked out to, one row each (none = available) | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `engagement_id` (soft ref), unique together |
 | `registrar_dns_records` | DNS records under a domain | `domain_id` → `registrar_domains` (FK, `ON DELETE CASCADE`), `rtype`, `name`, `value`, `ttl` |
 | `registrar_staged_actions` | Confirm-tier actions awaiting human approval | `verb`, `provider`, `args_json` (real args, needed to execute — never in the audit), `engagement_id`, `initiator_id`, `status` (pending/executed/rejected), `confirmed_by`, `confirmed_at` |
 | `registrar_audit` | Append-only local trail | `at`, `actor`, `verb`, `provider`, `tier`, `detail` (secret-free projection), `result` (executed/staged/error) — **insert-only**, never updated or deleted |
@@ -81,10 +86,38 @@ data and no `client_id`** — tenancy is the host's, resolved per request throug
 
 ### Read rule
 
-- **Transient** servers are scoped to the engagements the caller may read (via the host
-  `visible_engagement_ids` seam; for a PAT that resolves from the token principal).
-- **Static (org) infra is admin-only.**
+- **Transient** servers and domains are scoped to the engagements the caller may read (via the host
+  `visible_engagement_ids` seam; for a PAT that resolves from the token principal). One readable
+  engagement among several is enough.
+- **Static (org) infra is admin-only**, on the lists and on the SSH page. So is anything with no
+  engagement.
+- A list or a page names only those engagements of an item that the caller may read.
 - Standalone (no host actor) is treated as a single local admin — nothing is scoped out.
+
+### Several engagements
+
+A provisioned server starts with one engagement: the chosen one, or the shared `lotek-adhoc`. More can be
+linked from the dashboard. Each change is audited (`link_engagement` / `unlink_engagement`).
+
+- **Link:** you operate on the new engagement and on every engagement that holds the item already. An item
+  with no engagement needs an admin. A static server cannot be linked.
+- **Remove:** you operate on the engagement you remove. The last engagement of a server stays. So does
+  the one whose firewall covers the server, until the server is destroyed.
+- **Act on a shared item** (destroy, start, stop, restart, change DNS): the human who executes it operates
+  on every engagement it is linked to.
+- **Firewall:** a link does not retag the server. It stays under the firewall of the engagement it was
+  provisioned for. To change that firewall, you operate on every engagement of every server under it. So
+  sharing one server also limits who changes the firewall for the others. To move a server to another
+  engagement for good, destroy it and provision a new one there.
+- **No tag on record:** a server from before `firewall_tag` was stored counts as under the firewall of its
+  oldest engagement.
+
+`GET .../servers` and `GET .../domains` return `engagement_ids`. The former single fields `engagement_id`
+(server) and `checked_out_to` (domain) stay, and hold the oldest engagement the caller may read.
+
+**Upgrade:** the first start copies the former `registrar_servers.engagement_id` and
+`registrar_domains.checked_out_to` into the link tables. The old columns stay in the database, unread. An
+older version that is put back does not know the links made since.
 
 ---
 
@@ -123,7 +156,7 @@ on the dashboard, and as `firewall_overdue: true` in both server lists.
 - The flag clears when a `set_firewall_rules` for the node's tag (`eng-<engagement_id>`) executes. A
   firewall that was applied before the node was created counts too, because it attaches by tag.
 - A node that is created under the ref of a destroyed or missing one is a new node. It takes over the
-  inventory row with its own engagement, role, IP and 30 minutes. Of the old
+  inventory row with its own engagement, role, IP and 30 minutes. Every other link is dropped. Of the old
   node, the audit log keeps the ref and when it was created and destroyed, not its role or IP.
 - A node created without the tag stays flagged, because no engagement firewall can reach it.
 - Registrar never destroys a flagged node by itself. To tear it down, stage `destroy_node` with
@@ -140,7 +173,8 @@ A staged (`confirm`-tier) action executes through **one path only** — the cook
 2. a **confirmer different from the initiator**,
 3. **live write authorization**, and
 4. for an engagement-bound action, the confirmer's **own operator capability on that engagement**,
-   re-checked at execution time (never inherited from the initiator).
+   re-checked at execution time (never inherited from the initiator). When the target is shared, this
+   holds for every engagement it is linked to.
 
 There is deliberately **no approve route on the machine API** — see below.
 
@@ -243,6 +277,8 @@ so its row is marked destroyed.
 - **Tenancy is the host's.** Registrar stores no authorization data. Transient servers are
   engagement-scoped through the host seam; static org infra is admin-only. A mounted host-hook failure
   fails **closed** (empty visibility, no operate capability); standalone degrades to a single local admin.
+- **The SSH WebSocket authenticates for itself.** When mounted, it closes before any lookup unless the
+  host names a user. It then applies the same read rule as the SSH page.
 - **`registrar_audit` is insert-only** — no UPDATE, no DELETE path exists in code.
 - **Reconcile flags drift, it does not reconcile destructively.** A transient server missing from the
   provider is marked `missing`; it is never auto-destroyed on an unreachable provider.
