@@ -190,9 +190,9 @@ class ReportBoard(Base, TimestampMixin):
     # column, create_all adds it too, and every read coerces None to the default.
     section_order: Mapped[list | None] = mapped_column(JSON, nullable=True, default=None)
     # Cover LOGO: which library logo (ScribbleReportLogo) this report's cover shows. NULL = the stock lotek
-    # mark (report_templates/lotek_mark.png). Org-wide library + per-report pick (#Q3): the same operator can
-    # brand clientA's report one week and clientB's the next by switching this. ON DELETE SET NULL so
-    # removing a library logo falls reports back to the default rather than dangling.
+    # mark (report_templates/lotek_mark.png). One library + per-report pick (#Q3); an operator picks among
+    # the logos of the clients they may see. ON DELETE SET NULL so removing a library logo falls reports
+    # back to the default rather than dangling.
     cover_logo_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("scribble_report_logos.id", ondelete="SET NULL"), nullable=True
     )
@@ -1108,16 +1108,21 @@ class ScribbleSettings(Base, TimestampMixin):
 
 
 class ScribbleReportLogo(Base, TimestampMixin):
-    """A cover logo in the ORG-WIDE library — upload once, pick per report (ReportBoard.cover_logo_id).
-    Available to every operator ("clientA this week, clientB the next", #Q3). Small brand images only;
-    the bytes live INLINE here rather than in the object store, because a logo is not engagement-scoped and
-    so has no tenancy anchor (INV-OBJSTORE-01 requires a core_engagement_id for object-store blobs) — unlike
+    """A cover logo: upload once, pick per report (ReportBoard.cover_logo_id).
+
+    It belongs to the client of the report it was uploaded for (``client_id``), and only people who may see
+    that client see it (``authz.can_view_client_id``). ``client_id`` NULL = an old logo whose client is not
+    known: the host refuses it like a client-less Report Board. Reports that use it still render it.
+
+    Small brand images only; the bytes live INLINE here rather than in the object store, because a logo is
+    not engagement-scoped (INV-OBJSTORE-01 requires a core_engagement_id for object-store blobs), unlike
     finding evidence. NULL ``ReportBoard.cover_logo_id`` => the stock lotek mark, not a row here."""
 
     __tablename__ = "scribble_report_logos"
 
     id: Mapped[uuid.UUID] = mapped_column(ScribbleUuid, primary_key=True, default=uuid.uuid7)
     label: Mapped[str] = mapped_column(String(120))
+    client_id: Mapped[int | uuid.UUID | None] = mapped_column(SoftHostId)
     content_type: Mapped[str] = mapped_column(String(80), default="image/png")
     data: Mapped[bytes] = mapped_column(LargeBinary)
     created_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
