@@ -41,6 +41,9 @@ def test_severity_from_cvss_rejects_unusable_scores():
     assert severity_from_cvss(True) is None   # a bool is not a score
     assert severity_from_cvss(-1) is None
     assert severity_from_cvss(10.1) is None
+    assert severity_from_cvss(float("nan")) is None
+    assert severity_from_cvss(float("inf")) is None
+    assert severity_from_cvss(10 ** 400) is None  # too large for a float
     assert severity_from_cvss("nope") is None  # type: ignore[arg-type]
 
 
@@ -84,10 +87,15 @@ def test_propose_is_idempotent_per_finding_and_source(session_factory):
                         suggested=Severity.critical, reason="cvss 9.1", source="src-a")
         assert first is not None
         assert again is first  # the pending row is returned, NOT a second stacked proposal
+        assert (first.suggested_severity, first.reason) == (Severity.critical, "cvss 9.1")  # up to date
         # a DIFFERENT source may stand its own proposal for the same finding
         other = propose(db, finding_id=fid, engagement_id=eng.id, current=Severity.medium,
                         suggested=Severity.high, reason="y", source="src-b")
         assert other is not None and other is not first
+        # nor is a row of another board taken for this one's
+        elsewhere = propose(db, finding_id=fid, engagement_id=uuid.uuid7(), current=Severity.medium,
+                            suggested=Severity.high, reason="z", source="src-a")
+        assert elsewhere is not None and elsewhere is not first
 
 
 def test_propose_again_after_decision_is_a_fresh_row(session_factory):

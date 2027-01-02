@@ -8,7 +8,7 @@ are the SECURITY plumbing around that call:
   * CONSENT (INV-EGRESS-02): a per-engagement flag, default OFF, FORCED OFF for internal engagements.
     OFF ⇒ NO lookup (the hook is never called) and NO audit row.
   * AUDIT (INV-EGRESS-02): one audit row per LOOKUP (consent ON + hook called) carrying the engagement,
-    the driver, the CVE count and the health map.
+    the driver, the CVEs and the health map.
   * DEGRADATION (INV-DEPLOY-02 / INV-DATA-07): a degraded/empty feed leaves ``threat_intel`` None — a
     degraded control never reads as a clean "nothing exploitable" — and the audit records the health.
 
@@ -85,8 +85,7 @@ def test_a_consent_on_with_mock_feed_populates_threat_intel(app, stub_host, sess
         app.extensions["scribble"].extras["verdicts_for_cves"] = hook
         with session_factory() as db:
             finding = db.get(BoardFinding, fid)
-            snap = ThreatIntelDriver().propose(db, finding)
-            ThreatIntelDriver().apply(db, finding, snap)
+            ThreatIntelDriver().enrich(db, finding.engagement, [finding])
             db.commit()
         with session_factory() as db:
             ti = db.get(BoardFinding, fid).threat_intel
@@ -98,7 +97,7 @@ def test_a_consent_on_with_mock_feed_populates_threat_intel(app, stub_host, sess
     action, kw = stub_host.audit_calls[0]
     assert action == "ext:scribble:threat_intel_lookup"  # the seam namespaces every scribble verb
     assert kw["after"]["health"] == {"kev": "ok", "epss": "ok"}
-    assert kw["after"]["cve_count"] == 1
+    assert kw["after"]["cves"] == ["CVE-2021-44228"] and kw["after"]["cve_count"] == 1
     assert kw["after"]["driver"] == "exploiteer"
 
 
@@ -108,7 +107,8 @@ def test_b_exploiteer_absent_yields_none_without_error_or_audit(app, stub_host, 
         # no verdicts_for_cves hook wired -> exploiteer unmounted -> degrade to no snapshot
         with session_factory() as db:
             finding = db.get(BoardFinding, fid)
-            assert ThreatIntelDriver().propose(db, finding) is None
+            ThreatIntelDriver().enrich(db, finding.engagement, [finding])
+            assert finding.threat_intel is None
     assert stub_host.audit_calls == []  # no lookup happened -> nothing to audit
 
 
@@ -119,7 +119,8 @@ def test_c_consent_off_makes_no_lookup_and_no_audit(app, stub_host, session_fact
         app.extensions["scribble"].extras["verdicts_for_cves"] = hook
         with session_factory() as db:
             finding = db.get(BoardFinding, fid)
-            assert ThreatIntelDriver().propose(db, finding) is None
+            ThreatIntelDriver().enrich(db, finding.engagement, [finding])
+            assert finding.threat_intel is None
     assert hook.calls == []             # consent off -> the hook is NEVER called (no egress attempt)
     assert stub_host.audit_calls == []  # and nothing is audited
 
@@ -132,8 +133,7 @@ def test_d_degraded_feed_leaves_threat_intel_none_but_audits_health(app, stub_ho
         app.extensions["scribble"].extras["verdicts_for_cves"] = hook
         with session_factory() as db:
             finding = db.get(BoardFinding, fid)
-            snap = ThreatIntelDriver().propose(db, finding)
-            ThreatIntelDriver().apply(db, finding, snap)
+            ThreatIntelDriver().enrich(db, finding.engagement, [finding])
             db.commit()
         with session_factory() as db:
             ti = db.get(BoardFinding, fid).threat_intel
@@ -166,6 +166,7 @@ def test_e_internal_engagement_forces_consent_off(app, stub_host, session_factor
         app.extensions["scribble"].extras["verdicts_for_cves"] = hook
         with session_factory() as db:
             finding = db.get(BoardFinding, fid)
-            assert ThreatIntelDriver().propose(db, finding) is None
+            ThreatIntelDriver().enrich(db, finding.engagement, [finding])
+            assert finding.threat_intel is None
     assert hook.calls == []
     assert stub_host.audit_calls == []
