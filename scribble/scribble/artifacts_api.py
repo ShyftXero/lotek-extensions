@@ -58,7 +58,7 @@ from scribble.artifacts_storage import (
     guess_content_type,
     persist_bytes,
 )
-from scribble.authz import can_view_engagement
+from scribble.authz import can_view_engagement, deny_without_write
 from scribble.deps import current_actor, current_actor_username, open_session
 from scribble.enums import ArtifactKind, ArtifactPlacement
 from scribble.models import Artifact, BoardFinding, ReportBoard
@@ -158,6 +158,9 @@ def register(api_bp, bp) -> None:  # noqa: ARG001 - `bp` reserved for future UI 
 
     @api_bp.post("/artifacts")
     def create_artifact():
+        denied = deny_without_write()
+        if denied is not None:
+            return denied
         caption: str | None
         kind_raw: str | None
         placement_raw: str | None

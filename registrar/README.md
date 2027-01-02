@@ -22,7 +22,9 @@ installed package.
 - **UUIDv7 PKs**; `engagement_id` is a **UUID soft reference** to a core `Engagement`, no cross-schema FK.
 - **No authorization data** — tenancy is core's. Read rule: transient servers are **engagement-scoped**
   (via the host `visible_engagement_ids` seam); static (org) infra is **admin-only**.
-- Tables `registrar_*`: `registrar_servers`, `registrar_domains`, `registrar_dns_records`,
+- A server or a domain belongs to **any number of engagements**, one row in a link table for each.
+- Tables `registrar_*`: `registrar_servers`, `registrar_server_engagements`, `registrar_domains`,
+  `registrar_domain_engagements`, `registrar_dns_records`,
   `registrar_staged_actions`, `registrar_audit`.
 
 ## Drivers (minimal, like scribble/vector)

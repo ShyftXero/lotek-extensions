@@ -94,6 +94,7 @@
         {{ sortth("Provider") }}
         {{ sortth("IP") }}
         {{ sortth("Role") }}
+        {{ sortth("Engagements") }}
         <th></th>
       </tr></thead>
       <tbody>
@@ -106,7 +107,11 @@
           <td>{{ s.provider }}</td>
           <td>{{ s.ip }}</td>
           <td>{{ s.role }}</td>
-          <td><a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH</a></td>
+          <td>{{ s.engagements | join(", ") or "-" }}</td>
+          <td style="white-space:nowrap">
+            <a href="{{ url_for('registrar_tunnel.ssh_page', server_id=s.id) }}">SSH</a>
+            {% if can_write and s.linkable %}&nbsp; <a href="{{ url_for('registrar.infra_engagements', kind='servers', item_id=s.id) }}" aria-label="Manage engagements of {{ s.name }}">Manage</a>{% endif %}
+          </td>
         </tr>
       {% endfor %}
       </tbody>
@@ -127,6 +132,8 @@
         {{ sortth("Domain") }}
         {{ sortth("Provider") }}
         {{ sortth("Registered") }}
+        {{ sortth("Engagements") }}
+        {% if can_write %}<th></th>{% endif %}
       </tr></thead>
       <tbody>
       {% for d in domains %}
@@ -134,6 +141,8 @@
           <td>{{ d.name }}</td>
           <td>{{ d.provider }}</td>
           <td>{{ 'yes' if d.registered else 'no' }}</td>
+          <td>{{ d.engagements | join(", ") or "-" }}</td>
+          {% if can_write %}<td><a href="{{ url_for('registrar.infra_engagements', kind='domains', item_id=d.id) }}" aria-label="Manage engagements of {{ d.name }}">Manage</a></td>{% endif %}
         </tr>
       {% endfor %}
       </tbody>
