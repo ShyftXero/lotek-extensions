@@ -12,7 +12,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from jinja2 import TemplateError, Undefined
+from jinja2 import Undefined
 from jinja2.sandbox import SandboxedEnvironment
 
 from scribble.content import schema
@@ -124,8 +124,9 @@ def resolve_text(text: str, ctx: dict[str, Any]) -> str:
     """Render a single string's ``{{ }}`` against the context.
 
     Returns the text unchanged if it is not a valid template — imported seed content can carry foreign
-    tokens (e.g. ``{{.pass_pol}}``) that are not valid Jinja; those must survive verbatim, not crash — or
-    if it exceeds ``_MAX_TEMPLATE_LEN`` (W-12 DoS bound).
+    tokens (e.g. ``{{.pass_pol}}``) that are not valid Jinja; those must survive verbatim, not crash. The
+    same goes for one that is valid and fails when it runs (``{{7/0}}`` in a scanner's text), and for text
+    that exceeds ``_MAX_TEMPLATE_LEN`` (W-12 DoS bound).
     """
     if not text or "{{" not in text:
         return text
@@ -137,7 +138,7 @@ def resolve_text(text: str, ctx: dict[str, Any]) -> str:
     render_ctx = {k: v for k, v in ctx.items() if not is_unpopulated(v)}
     try:
         return _ENV.from_string(text).render(**render_ctx)
-    except TemplateError:
+    except Exception:  # noqa: BLE001 -- an expression can raise anything, and one text must not fail the report
         return text
 
 

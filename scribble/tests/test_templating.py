@@ -209,6 +209,12 @@ def test_foreign_token_blocks_resolution_of_whole_string(session_factory):
         assert resolve_text("{{COMPANY_NAME}}", ctx) == "Acme Corp"  # in isolation, it resolves fine
 
 
+@pytest.mark.parametrize("text", ["Payload {{7/0}} end", "{{''+1}}", "{{[][0:'a']}}"])
+def test_an_expression_that_raises_survives_verbatim(text):
+    """Any text a scanner wrote can look like a template: one that fails must not fail the report."""
+    assert resolve_text(text, {}) == text
+
+
 # --------------------------------------------------------------------------- lint
 
 

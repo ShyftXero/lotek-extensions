@@ -31,7 +31,10 @@ from typing import Any
 REF_SOURCE_TEMPLATE = "template"   # the matched library VulnerabilityTemplate.references
 REF_SOURCE_SCAN = "scan"           # the scan finding's DTO.references
 REF_SOURCE_AUTHOR = "author"       # added/edited by a human in the finding editor
-_REF_SOURCES = frozenset({REF_SOURCE_TEMPLATE, REF_SOURCE_SCAN, REF_SOURCE_AUTHOR})
+REF_SOURCE_CVE_DETAIL = "cve_detail"  # looked up by CVE at promotion (scribble.enrichment)
+_REF_SOURCES = frozenset(
+    {REF_SOURCE_TEMPLATE, REF_SOURCE_SCAN, REF_SOURCE_AUTHOR, REF_SOURCE_CVE_DETAIL}
+)
 
 # Bound on a finding's stored references. The authoring surfaces cap the INPUT before they call in (api_pat
 # `_REFERENCE_LIST_MAX`), but ``merge_references`` also runs at PROMOTE time on ``DTO.references`` — scan
@@ -297,7 +300,8 @@ def build_threat_intel(cve_ids: Any, feed: Any, *, as_of: str, source: str) -> d
         entry = feed.get(cve) if isinstance(feed, dict) else None
         if not isinstance(entry, dict):
             continue
-        rec: dict[str, Any] = {"kev": bool(entry.get("kev"))}
+        kev = entry.get("kev")
+        rec: dict[str, Any] = {"kev": None if kev is None else bool(kev)}  # None: nobody checked
         if entry.get("kev_date_added"):
             rec["kev_date_added"] = str(entry["kev_date_added"])
         epss = entry.get("epss")
@@ -314,14 +318,16 @@ def build_threat_intel(cve_ids: Any, feed: Any, *, as_of: str, source: str) -> d
 
 def threat_intel_display(threat_intel: Any) -> dict | None:
     """Reduce a ``threat_intel`` snapshot to what a renderer needs: ``{kev, epss, as_of, source}`` where
-    ``kev`` is true if ANY of the finding's CVEs is KEV-listed and ``epss`` is the MAX EPSS across them
-    (the finding's worst case). ``None`` when there is nothing to show — the chips are omitted."""
+    ``kev`` is true if ANY of the finding's CVEs is KEV-listed (``None`` if none is, but one of them was not
+    checked) and ``epss`` is the MAX EPSS across them (the finding's worst case). ``None`` when there is
+    nothing to show, and the chips are omitted."""
     if not isinstance(threat_intel, dict):
         return None
     cves = threat_intel.get("cves")
     if not isinstance(cves, dict) or not cves:
         return None
-    kev = any(isinstance(c, dict) and c.get("kev") for c in cves.values())
+    listed = [c.get("kev") for c in cves.values() if isinstance(c, dict)]
+    kev = any(listed) or (None if None in listed else False)
     # a bool is not an EPSS score -- mirror build_threat_intel's exclusion.
     epss_values = [c["epss"] for c in cves.values()
                    if isinstance(c, dict) and isinstance(c.get("epss"), (int, float))

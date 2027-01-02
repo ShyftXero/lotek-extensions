@@ -99,5 +99,11 @@ def plain_text(doc: dict[str, Any] | None) -> str:
     return "".join(out)
 
 
+def has_content(doc: dict[str, Any] | None) -> bool:
+    """Does this block hold anything a reader would see? An image counts, blank paragraphs do not."""
+    images = (INLINE_IMAGE, FIGURE, IMAGE)
+    return bool(plain_text(doc).strip()) or any(n.get("type") in images for n in iter_nodes(doc))
+
+
 def is_doc(value: Any) -> bool:
     return isinstance(value, dict) and value.get("type") == DOC
