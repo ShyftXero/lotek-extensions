@@ -75,6 +75,8 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from scribble import host
+from scribble.authz import host_is_mounted, resolve_engagement
 from scribble.collab import pm_yjs
 from scribble.content.render_html import render_block
 from scribble.deps import get_config, open_session
@@ -230,25 +232,39 @@ def _artifact_url(artifact_id: int) -> str:
     return f"{prefix}/api/artifacts/{artifact_id}/raw"
 
 
-def authorize_connection(finding_id: int, block: str) -> bool:
-    """Gate a websocket connection (W5). Rejects invalid block names, then consults an optional host
-    hook ``get_config().extras['collab_authorize']`` — a ``(finding_id, block) -> bool`` callable the
-    embedding app (e.g. Lotek) sets to enforce its own auth/RBAC. Absent a hook, connections are allowed
-    (the route still inherits whatever session/CSRF the host mounts in front of it, and
-    :meth:`RoomManager.open_room` still refuses to create a room for a nonexistent finding)."""
+def _may_operate_on_finding(finding_id: uuid.UUID) -> bool:
+    """Whether the caller is an operator on the engagement that owns this finding (INV-TENANCY-05).
+
+    Standalone Scribble has no host authorization model, so it allows. Under a host, an unknown finding
+    and a host without the ``can_operate_on`` hook are both refused."""
+    if not host_is_mounted():
+        return True
+    with open_session() as db:
+        _, engagement = resolve_engagement(db, {"finding_id": finding_id})
+        return engagement is not None and host.can_operate_on(engagement.core_engagement_id)
+
+
+def authorize_connection(finding_id: uuid.UUID, block: str) -> bool:
+    """Gate a websocket connection (W5). All of these must hold:
+
+    - ``block`` is a valid block name.
+    - The caller is an operator on the finding's engagement. A room writes to its finding when it closes,
+      so joining one is a write. The upgrade is a GET, so the blueprint gate checks only view for it.
+    - The optional host hook ``extras['collab_authorize']``, a ``(finding_id, block) -> bool`` callable,
+      does not refuse. It can only narrow access: lotek wires it to the global write flag, which knows
+      nothing about the finding.
+
+    A check that raises denies the connection. It never crashes the socket."""
     if not is_valid_block(block):
         return False
     try:
-        hook = get_config().extras.get("collab_authorize")
-    except RuntimeError:  # pragma: no cover - defensive; no app context
-        hook = None
-    if hook is not None:
-        try:
-            return bool(hook(finding_id, block))
-        except Exception:  # noqa: BLE001 - a throwing host hook denies, never crashes the socket
-            logger.exception("[collab] collab_authorize hook raised; denying connection")
+        if not _may_operate_on_finding(finding_id):
             return False
-    return True
+        hook = host.host_hook("collab_authorize")
+        return hook is None or bool(hook(finding_id, block))
+    except Exception:  # noqa: BLE001 - a throwing check denies, never crashes the socket
+        logger.exception("[collab] authorization check raised; denying connection")
+        return False
 
 
 class RoomManager:

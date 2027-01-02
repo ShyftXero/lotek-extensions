@@ -121,6 +121,7 @@ Read this before promising it to a team:
   Yjs's Rust core) is served over `flask-sock` at `/scribble/ws/findings/<id>/blocks/<block>`, speaking
   the real Yjs sync + awareness wire protocol. Room state persists to `scribble_collab_docs` and is
   reconciled back into the finding's `content_json`/`content_html` on room close.
+  Joining a room needs operator rights on the finding's engagement. Seeing the finding is not enough.
   `GET /scribble/api/findings/<id>/blocks/<block>/collab-status` reports whether a room is live and how
   many clients are attached.
 - **A real vendored Yjs browser client ships** in the package (`scribble/static/collab.js` plus

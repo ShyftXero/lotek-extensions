@@ -174,6 +174,7 @@ _NON_SCOPED_ENDPOINTS = frozenset(
 # `finding_id` resolution with `collab_status` below (identical view arg, identical resolver), which IS
 # exercised, so this is a gap in "real HTTP request" coverage, not in the gate's classification logic
 # (it's still required to appear in `_RECOGNIZED_KEYS`, and does, via `finding_id`).
+# `tests/test_collab_ws_authz.py` covers the route itself, over a real socket.
 _UNTESTABLE_VIA_HTTP = frozenset({"scribble.collab_ws"})
 
 
