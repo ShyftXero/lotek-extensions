@@ -10,6 +10,7 @@ Read that file first. Do not copy it here.
 
 - Each extension is its own subproject. Run its tests in that subproject: `cd cream && uv run --extra dev pytest -q`.
 - Add a mounted test in lotek core when a behavior must work inside lotek: `lotek/tests/test_<ext>_extension.py`.
+- Check each table at 1280 pixels beside the lotek sidebar (1008 pixels of room) with a long URL and a long name in it. No button may be cut off and no ordinary word may break: give a cell with `overflow-wrap: anywhere` a `min-width`.
 - Check style with `uvx ruff check <ext>` and `cd <ext> && uv run --extra dev pyrefly check`.
 - Read `README.md` for the extension list and the local dev flow.
 
