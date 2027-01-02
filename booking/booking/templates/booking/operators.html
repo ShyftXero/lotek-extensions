@@ -1,0 +1,24 @@
+{% extends booking_base %}
+{% from "booking/_macros.html" import csrf %}
+{% block title %}Operators and capacity{% endblock %}
+{% macro fields(op, button) %}
+  {{ csrf() }}
+  <label>Name <input name="name" value="{{ op.name if op else '' }}" maxlength="{{ max_name }}" required autocomplete="off"></label>
+  <label>Account ID ({% if op and op.user_id %}linked to {{ account_login(op.user_id) or "an unknown account" }}{% else %}optional{% endif %}) <input name="user_id" value="{{ op.user_id or '' if op else '' }}" autocomplete="off"></label>
+  <label>Capacity <input type="number" name="capacity" value="{{ op.capacity if op else '' }}" min="1" max="{{ max_capacity }}" required></label>
+  <label class="check"><input type="checkbox" name="active" value="1"{% if not op or op.active %} checked{% endif %}> Can be booked</label>
+  <button{% if not op %} class="primary"{% endif %}>{{ button }}</button>
+{% endmacro %}
+{% block content %}{% include "booking/_style.html" %}
+<div class="bk">
+  <div class="bar"><h1>Operators and capacity</h1><a class="button" href="{{ url_for('booking.board') }}">Back to bookings</a></div>
+  {% if error %}<p class="note error" role="alert">{{ error }}</p>{% endif %}
+  <p class="note">Capacity is how many engagements one operator can run at the same time. It warns and never blocks a booking. An account ID lets that account see and decide on the bookings of its operator.</p>
+  {% for op in operators %}
+  <section><form method="post" action="{{ url_for('booking.save_operator', operator_id=op.id) }}" class="fields" aria-label="{{ op.name }}">{{ fields(op, "Save") }}</form></section>
+  {% else %}<p class="muted">No operators yet.</p>
+  {% endfor %}
+  <section><h2>Add an operator</h2>
+    <form method="post" action="{{ url_for('booking.save_operator') }}" class="fields">{{ fields(none, "Add operator") }}</form></section>
+</div>
+{% endblock %}

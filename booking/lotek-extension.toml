@@ -1,0 +1,37 @@
+# How this extension mounts into a host (lotek). Named [mount], not [extension]: the host may emit its own
+# [extension] table, and TOML forbids a duplicate table.
+[mount]
+name = "booking"
+label = "Booking"
+entrypoint = "booking"
+url_prefix = "/booking"
+
+[[nav]]
+label = "Bookings"
+path = "/"
+group = "operate"
+icon = "▦"
+
+[host]
+# The operator roster (capacity per operator). The host links it from its admin Extensions page.
+config_path = "/operators"
+docs = "docs/BOOKING.md"
+docs_title = "Booking (engagement capacity)"
+
+# The audit verbs this extension emits. tests/test_manifest.py compares them with the code.
+[audit]
+verbs = ["create_booking", "set_status", "save_operator"]
+
+[[settings]]
+key = "timezone"
+label = "Timezone that defines a day"
+type = "str"
+default = "UTC"
+group = "Dates"
+help = """IANA name, for example America/Chicago. One zone for everybody: it decides which day is \
+"today" on the board. Bookings are whole days and carry no time. An unknown name falls back to UTC."""
+
+# Tables this extension owns.
+[db]
+base = "booking.models:Base"
+table_prefix = "booking_"

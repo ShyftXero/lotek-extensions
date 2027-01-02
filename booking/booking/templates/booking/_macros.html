@@ -1,0 +1,13 @@
+{# `csrf_token` is a Jinja global that the host's flask-wtf installs. Standalone there is none. #}
+{% macro csrf() %}{% if csrf_token is defined %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}{% endmacro %}
+
+{% macro span(b) %}<time datetime="{{ b.start_date }}">{{ b.start_date }}</time> to <time datetime="{{ b.end_date }}">{{ b.end_date }}</time>{% endmacro %}
+
+{% set verbs = {"confirmed": "Confirm", "declined": "Decline", "cancelled": "Cancel", "completed": "Complete"} %}
+{% macro actions(b, transitions) %}
+<form method="post" action="{{ url_for('booking.set_status', booking_id=b.id) }}" class="actions">{{ csrf() }}
+  {% for status in transitions[b.status] %}<button name="status" value="{{ status }}" aria-label="{{ verbs[status] }} {{ b.client_name }}">{{ verbs[status] }}</button>{% endfor %}
+</form>
+{% endmacro %}
+
+{% macro overload(b, over) %}{{ b.operator.name }} {{ "is" if b.status == "confirmed" else "would be" }} over capacity on {{ over.days }} {{ "day" if over.days == 1 else "days" }} of it, from {{ over.first }}: up to {{ over.peak }} of {{ b.operator.capacity }}.{% endmacro %}

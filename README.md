@@ -5,12 +5,13 @@ top of the [lotek](https://github.com/ShyftXero/lotek-core) framework. One repo,
 
 | Extension | `/prefix` | What |
 |---|---|---|
+| **booking** | `/booking` | Date-range engagement bookings in a month calendar, with the load per operator and day (staff only; mounts once lotek pins it) |
 | **cream** | `/cream` | Client quoting + invoicing (SOW/quotes + invoices; no payment processing) |
 | **registrar** | `/registrar` | Offensive-infra inventory + control (servers/domains/DNS, provider-agnostic) |
 | **scribble** | `/scribble` | Pentest reporting + the vuln-enrichment proposal seam |
 | **vector** | `/vector` | Attack-path (kill-chain) diagram editor + HTML deliverable |
 
-Each is **bundled with lotek and enabled by default** — a fresh lotek install mounts all four out of the
+Apart from booking, each is **bundled with lotek and enabled by default** — a fresh lotek install mounts all four out of the
 box (opt out per extension with `[extensions] <name> = false` or the admin Settings → Extensions toggle).
 
 ## Layout
@@ -22,6 +23,7 @@ the wheel and rendered on lotek's in-app Docs page):
 ```
 lotek-extensions/
   cream/       pyproject.toml · lotek-extension.toml · README.md · docs/CREAM.md · cream/       (the package)
+  booking/     …               · …                    · …         · docs/…        · booking/
   registrar/   …               · …                    · …         · docs/…        · registrar/
   scribble/    …
   vector/      …
