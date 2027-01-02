@@ -49,6 +49,7 @@ from scribble.reporting.context import (
     ReportContext,
     figure_caption,
 )
+from scribble.reporting.theme_registry import ResolvedTheme
 
 ArtifactBytes = Callable[[str], "bytes | None"]
 
@@ -438,8 +439,12 @@ def _build_context(ctx: ReportContext, *, tpl: DocxTemplate, artifact_bytes: Art
     # statement — one shared constant with the HTML so the two deliverables can't drift (#Q4).
     from scribble.reporting.render_html import _LIMITATIONS
     if ctx.scope_limitations_text:
-        scope_limitations = [_xml_safe(p.strip()) for p in ctx.scope_limitations_text.split("\n\n")
-                             if p.strip()]
+        from scribble.prose import prose_document, prose_plain_text
+        try:
+            scope_text = prose_plain_text(prose_document(ctx.scope_limitations_text))
+        except ValueError:
+            scope_text = ctx.scope_limitations_text
+        scope_limitations = [_xml_safe(p.strip()) for p in scope_text.split("\n\n") if p.strip()]
     else:
         scope_limitations = list(_LIMITATIONS)
     return {
@@ -447,6 +452,11 @@ def _build_context(ctx: ReportContext, *, tpl: DocxTemplate, artifact_bytes: Art
         "engagement_name": ctx.engagement_name,
         "cover_logo": cover_logo,
         "scope_limitations": scope_limitations,
+        "methodology_rich": html_to_richtext(
+            ctx.methodology_html, tpl=tpl, image_resolver=_make_image_resolver(artifact_bytes)),
+        "scope_limitations_rich": html_to_richtext(
+            ctx.scope_limitations_html or _scope_html(ctx), tpl=tpl,
+            image_resolver=_make_image_resolver(artifact_bytes)),
         "client_name": ctx.client_name or "",
         "scope_type": ctx.scope_type or "",
         "assessor": ctx.assessor or "",
@@ -1196,27 +1206,41 @@ def _append_activity_appendix(doc, ctx: ReportContext) -> None:
         _r.italic = True
 
 
-def _append_methodology(doc, ctx: ReportContext) -> None:
+def _scope_html(ctx: ReportContext) -> str:
+    from scribble.prose import render_prose
+    from scribble.reporting.render_html import _LIMITATIONS
+
+    return render_prose(ctx.scope_limitations_text) if ctx.scope_limitations_text else "".join(
+        "<p>" + _html_escape(text) + "</p>" for text in _LIMITATIONS)
+
+
+def _append_rich_prose(doc, rich) -> None:
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    if not rich or not rich.xml:
+        return
+    root = parse_xml(
+        '<w:body ' + nsdecls('w', 'r', 'wp', 'a', 'pic') + '><w:p>' + rich.xml + '</w:p></w:body>')
+    for paragraph in root:
+        doc.element.body.insert_element_before(paragraph, "w:sectPr")
+
+
+def _append_methodology(doc, ctx: ReportContext, *, rich=None) -> None:
     """Append the standing Methodology section (phases + per-section-type framing) — the docx half of
     ``render_html``'s Methodology section, which the .docx was missing. Reuses render_html's shared standing
     constants so the two deliverables can't drift. The severity RATINGS are a separate movable block now
     (:func:`_append_severity_ratings`, #Q1)."""
     from docx.shared import RGBColor
 
-    from scribble.reporting.render_html import _METHODOLOGY_FRAMING, _METHODOLOGY_PHASES
+    from scribble.reporting.render_html import _METHODOLOGY_FRAMING, _METHODOLOGY_LEAD, _METHODOLOGY_PHASES
 
     doc.add_heading("Methodology", level=1)
     # The operator's per-report Methodology override (#Q4) replaces the generated standing prose.
     if ctx.methodology_text:
-        for para in ctx.methodology_text.split("\n\n"):
-            if para.strip():
-                doc.add_paragraph(_xml_safe(para.strip()))
+        _append_rich_prose(doc, rich)
         return
-    doc.add_paragraph(
-        "An assessment of this kind is conducted in the phases below, each feeding the next. This is a "
-        "standing description of method, not a log of what was done on this engagement — what a given "
-        "engagement covered is recorded on its coverage record and on the findings themselves."
-    )
+    doc.add_paragraph(_METHODOLOGY_LEAD)
     for name, text in _METHODOLOGY_PHASES:
         p = doc.add_paragraph()
         head = p.add_run(f"{_xml_safe(name)} — ")
@@ -1419,6 +1443,8 @@ def render_report_docx(
     body_font: str | None = None,
     code_font: str | None = None,
     theme: ResolvedTheme | None = None,
+    layout: str | None = None,
+    template: str | None = None,
 ) -> bytes:
     """Render ``ctx`` to a ``.docx`` document (bytes) using ``report_templates/default.docx``.
 
@@ -1443,6 +1469,10 @@ def render_report_docx(
     tpl.current_rendering_part = tpl.docx.part
 
     context = _build_context(ctx, tpl=tpl, artifact_bytes=artifact_bytes)
+    if ctx.methodology_text and not ctx.methodology_html:
+        from scribble.prose import render_prose
+        context["methodology_rich"] = html_to_richtext(
+            render_prose(ctx.methodology_text), tpl=tpl, image_resolver=_make_image_resolver(artifact_bytes))
     tpl.render(context)
     doc = tpl.docx
     # The template rendered the marked cover/toc/summary/findings sections; now append the rest, each
@@ -1452,7 +1482,13 @@ def render_report_docx(
     # nothing (its appender short-circuits) leaves an empty marked group and is a harmless no-op.
     from scribble.report_templates.build_default_docx import add_section_marker
 
+    declared_sections = {_section_marker_key(el) for el in doc.element.body}
+    bundled = tpl_path == _TEMPLATE_PATH
+
     def _section(key: str, render) -> None:
+        # Custom templates opt in with section markers. Do not add omitted sections.
+        if not bundled and key not in declared_sections:
+            return
         add_section_marker(doc, key)
         render()
 
@@ -1464,12 +1500,17 @@ def render_report_docx(
     _section("strategic", lambda: _append_strategic_recommendations(doc, ctx))  # #623
     # methodology = the standing method text + the coverage/compliance checklists (one movable section;
     # the DOCX splits authoring across two appenders, unlike the HTML which folds checklists in).
-    _section("methodology", lambda: (_append_methodology(doc, ctx), _append_checklists(doc, ctx)))
+    _section("methodology", lambda: (
+        _append_methodology(doc, ctx, rich=context["methodology_rich"]), _append_checklists(doc, ctx)))
     _section("evidence", lambda: _append_evidence_appendix(doc, ctx, artifact_bytes=artifact_bytes))
     _section("host_appendix", lambda: _append_host_appendix(doc, ctx))  # ext#254, opt-in host inventory
     _section("activity_log", lambda: _append_activity_appendix(doc, ctx))  # opt-in audit trail
 
-    _reorder_sections(doc, ctx.section_order)
+    from scribble.reporting.render_html import _effective_layout
+    from scribble.reporting.selection import resolve_selection
+    selected, _ = resolve_selection(layout=layout, template=template)
+    effective = _effective_layout(ctx, selected, layout=layout, template=template)
+    _reorder_sections(doc, effective.blocks)
 
     # Operator report-font selection: swap the template's baked default faces for the chosen ones across
     # the whole document (styles + runs), so the PDF bakes them in with no raw-docx editing.

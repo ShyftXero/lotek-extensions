@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.orm import object_session
 
-from scribble import finding_grouping_adapter, findings_service, host, metadata
+from scribble import finding_grouping_adapter, findings_service, host, metadata, prose
 from scribble.enums import (
     DISPOSITION_LIVE,
     DISPOSITIONS,
@@ -350,6 +350,8 @@ class ReportContext:
     # text. "" => use the generated standing text; a value REPLACES it. Both renderers branch on these.
     methodology_text: str = ""
     scope_limitations_text: str = ""
+    methodology_html: str = ""
+    scope_limitations_html: str = ""
 
 
 def _order_findings(group_findings, order_mode: OrderMode):
@@ -1051,6 +1053,11 @@ def build_report_context(engagement, *, artifact_url=None) -> ReportContext:
         section_order=enabled_section_keys(getattr(engagement, "section_order", None)),
         cover_logo=_cover_logo[0],
         cover_logo_content_type=_cover_logo[1],
-        methodology_text=(engagement.methodology_text or ""),
-        scope_limitations_text=(engagement.scope_limitations_text or ""),
+        methodology_text=prose.resolve_override(
+            engagement.methodology_text, prose.methodology_default_text()),
+        scope_limitations_text=prose.resolve_override(
+            engagement.scope_limitations_text, prose.scope_limitations_default_text()),
+        methodology_html=prose.render_prose(engagement.methodology_text, artifact_url=artifact_url),
+        scope_limitations_html=prose.render_prose(
+            engagement.scope_limitations_text, artifact_url=artifact_url),
     )
