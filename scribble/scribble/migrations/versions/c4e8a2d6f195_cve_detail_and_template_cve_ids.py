@@ -8,7 +8,7 @@ Additive. A row from before this revision reads NULL, and every read handles tha
 built from the models and stamped at head, so this only reaches an existing one. Idempotent.
 
 Revision ID: c4e8a2d6f195
-Revises: a3f1c9d4e072
+Revises: b9d3e7f1a5c2
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "c4e8a2d6f195"
-down_revision: str | tuple[str, ...] | None = "a3f1c9d4e072"
+down_revision: str | tuple[str, ...] | None = "b9d3e7f1a5c2"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
